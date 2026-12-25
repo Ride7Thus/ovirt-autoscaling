@@ -398,3 +398,9 @@ A new migration: `alembic revision --autogenerate -m "..."` with
 `OVIRT_AUTOSCALING__DATABASE__URL` pointing to a database at the newest revision. Use the types
 of `ovirt_autoscaling/db/types.py`, so it works on all three databases, and check it with
 `alembic check` on each of them.
+
+## License
+
+GNU General Public License, version 2 ([LICENSE](LICENSE)). The authorization plugins in
+`ovirt_autoscaling/auth` are ported from ovirt-provider-ovn (GPLv2 or later) and keep its
+copyright notice.
