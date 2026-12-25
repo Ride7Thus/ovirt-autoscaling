@@ -1,8 +1,8 @@
 import uuid
-from sqlalchemy import Column, String, Integer, ForeignKey, DECIMAL, TIMESTAMP, func, Boolean
+from sqlalchemy import JSON, Column, String, Integer, ForeignKey, DECIMAL, TIMESTAMP, func, Boolean
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import relationship
-from db.database import Base
+from ovirt_autoscaling.db.database import Base
 
 
 class ScalingRule(Base):
@@ -44,7 +44,8 @@ class AutoScalingGroup(Base):
     name = Column(String, nullable=False)
     template_id = Column(PG_UUID(as_uuid=True), nullable=False)
     marked_for_deletion = Column(Boolean, nullable=False, default=False)
-    ansible_role = Column(String, nullable=False)
+    # Free-form key/value labels of the group (passed on to hooks and VM metadata)
+    tags = Column(JSON, nullable=False, default=dict)
     soft_scale_down_enabled = Column(Boolean, nullable=False, default=True)
     kubernetes_node = Column(Boolean, nullable=False, default=False)
     vm_cpu = Column(Integer, nullable=True)

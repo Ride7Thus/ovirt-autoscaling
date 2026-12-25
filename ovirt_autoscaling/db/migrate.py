@@ -1,13 +1,13 @@
 """
-Brings the database to the newest migration; the deploys run it instead of `alembic upgrade head`:
+Brings the database to the newest migration; installations run it instead of `alembic upgrade head`:
 
-    python3 -m db.migrate
+    ovirt-autoscaling-setup db upgrade
 
-Some hosts were set up while alembic/versions was not in git, so their database carries a revision
-generated on the host itself, or no revision at all, and `alembic upgrade head` cannot start from
-there. lon2, for one, has 35c68715c330: a single "initial" migration with everything up to
-cbb4e00bd076. For such a database the newest revision of alembic/versions whose tables and columns
-all exist is stamped first, and then the migrations after it are applied.
+Some 1.x installations were set up while the migrations were not in git, so their database carries
+a revision generated on the host itself, or no revision at all, and `alembic upgrade head` cannot
+start from there (one has 35c68715c330: a single "initial" migration with everything up to
+cbb4e00bd076). For such a database the newest known revision whose tables and columns all exist
+is stamped first, and then the migrations after it are applied.
 """
 import ast
 import asyncio
@@ -20,7 +20,17 @@ from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-import config
+from ovirt_autoscaling import config
+
+
+def alembic_config() -> Config:
+    """
+    Alembic configuration of the installed package: no alembic.ini is needed (it exists only
+    for `alembic revision` in a checkout) and the logging setup of the service is kept
+    """
+    cfg = Config()
+    cfg.set_main_option("script_location", str(Path(__file__).resolve().parent / "alembic"))
+    return cfg
 
 
 def created_objects(path) -> set[tuple[str, str]]:
@@ -87,7 +97,7 @@ def _inspect(conn):
 
 
 def migrate(cfg: Config | None = None) -> None:
-    cfg = cfg or Config("alembic.ini")
+    cfg = cfg or alembic_config()
     script = ScriptDirectory.from_config(cfg)
     tables, revisions = asyncio.run(_read_state(config.DATABASE_URL))
     known = {revision.revision for revision in script.walk_revisions()}

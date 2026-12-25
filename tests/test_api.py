@@ -2,9 +2,9 @@ import uuid
 
 import httpx
 
-import main
-from db import crud
-from db.database import get_db
+from ovirt_autoscaling.api import app as main
+from ovirt_autoscaling.db import crud
+from ovirt_autoscaling.db.database import get_db
 from tests.conftest import make_controller, make_group, make_instance, requires_db, run_with_db, settle
 
 pytestmark = requires_db
@@ -26,8 +26,8 @@ def group_payload(profile_id, **overrides):
         "min_size": 1,
         "max_size": 5,
         "desired_capacity": 1,
-        "naming_template": "lon2-tvbs-runner",
-        "ansible_role": "tvbs-runner",
+        "naming_template": "web",
+        "tags": {"team": "ci"},
         "soft_scale_down_enabled": True,
     }
     payload.update(overrides)
@@ -98,12 +98,8 @@ def test_delete_group_marks_it():
     api(scenario)
 
 
-def hostname(group, inst):
-    return f"{group.naming_template}-{str(inst.id)[-6:]}"
-
-
 def test_scale_down_chosen_instance(monkeypatch):
-    """drain + decrement: the group shrinks by exactly this VM, deleted by the controller once idle"""
+    """drain + decrement: the group shrinks by exactly this VM, deleted by the controller once drained"""
     controller = make_controller()
     monkeypatch.setattr(main, "controller", controller)
 
@@ -117,7 +113,6 @@ def test_scale_down_chosen_instance(monkeypatch):
         resp = await client.delete(f"/instances/{chosen.instance_id}", params=params)
         assert resp.status_code == 202
         assert resp.json()["status"] == "terminating" and resp.json()["termination_requested"] == "drain"
-        assert controller.job_checker.disabled == [hostname(group, chosen)]  # no new builds from now on
         assert controller._deleting == set()
 
         # a repeated request does not shrink the group twice
@@ -182,7 +177,7 @@ def test_delete_on_standby_is_stored_for_the_active_controller(monkeypatch):
         resp = await client.delete(f"/instances/{inst.instance_id}")
         assert resp.status_code == 202 and resp.json()["termination_requested"] == "immediate"
         assert controller._deleting == set()
-        assert controller.job_checker.disabled == [hostname(group, inst)]
+        assert controller.ovirt.destroyed == []
 
     api(scenario)
 

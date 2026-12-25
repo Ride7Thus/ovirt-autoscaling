@@ -5,8 +5,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-import config
-from k8s_client import (
+from ovirt_autoscaling import config
+from ovirt_autoscaling.k8s import (
     SCALE_DOWN_DISABLED_ANNOTATION,
     KubernetesClient,
     KubernetesError,

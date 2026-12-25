@@ -11,9 +11,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-import config
-import scaling_policy as policy
-from db.crud import (
+from ovirt_autoscaling import config
+from ovirt_autoscaling.controller import policy
+from ovirt_autoscaling.db.crud import (
     cancel_instance_drain,
     count_instances_created_since,
     create_instance,
@@ -36,13 +36,11 @@ from db.crud import (
     update_autoscaling_group,
     update_instance,
 )
-from db.database import get_db
-from jenkins_monitor import JenkinsMonitor
-from job_checker import JobChecker
-from k8s_client import KubernetesClient, is_ready, share_after_removal
-from metrics_service import MetricsAnalyzer
-from notification_service import Notifier
-from ovirt_client import OVirtClient, VmNotFound, new_instance_name, vm_status
+from ovirt_autoscaling.db.database import get_db
+from ovirt_autoscaling.k8s import KubernetesClient, is_ready, share_after_removal
+from ovirt_autoscaling.metrics.service import MetricsAnalyzer
+from ovirt_autoscaling.events import Notifier
+from ovirt_autoscaling.ovirt import OVirtClient, VmNotFound, new_instance_name, vm_status
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +48,7 @@ FAILED = "failed"
 TERMINATING = "terminating"
 
 # Removal requested via API (Instance.termination_requested)
-DRAIN = "drain"          # delete once it has no running jobs
+DRAIN = "drain"          # delete once drained (Kubernetes: pods evicted)
 IMMEDIATE = "immediate"  # delete right away
 
 
@@ -96,14 +94,13 @@ class GroupInfo:
     name: str
     template_id: str
     naming_template: str
-    ansible_role: str
     kubernetes_node: bool = False
     vm_cpu: int | None = None
     vm_ram: int | None = None
 
     @classmethod
     def of(cls, group) -> "GroupInfo":
-        return cls(str(group.id), group.name, str(group.template_id), group.naming_template, group.ansible_role,
+        return cls(str(group.id), group.name, str(group.template_id), group.naming_template,
                    bool(group.kubernetes_node), group.vm_cpu, group.vm_ram)
 
 
@@ -122,12 +119,9 @@ class ScalingController:
         self.k8s = KubernetesClient()
         self.metrics = MetricsAnalyzer(kubernetes=self.k8s)
         self.notifier = Notifier(self.ovirt, origin="Scaling Controller")
-        self.jenkins_monitor = JenkinsMonitor()
-        self.job_checker = JobChecker()
 
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
         self._deleting: set[str] = set()                           # oVirt ids being deleted
-        self._unreachable_since: dict[str, float] = {}             # draining oVirt id -> first failed job check
         self._drain_started: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()                     # background tasks (kept referenced)
         self._keyed_tasks: dict[str, asyncio.Task] = {}            # at most one running task per key
@@ -156,10 +150,6 @@ class ScalingController:
         missing = config.missing_required()
         if missing:
             logger.error(f"[controller] Missing required configuration: {', '.join(missing)}")
-        missing = config.missing_recommended()
-        if missing:
-            logger.warning(f"[controller] Not configured: {', '.join(missing)} (needed for VM provisioning)")
-        logger.info(f"[controller] Provisioning job: {config.JENKINS_URL} {config.JOB_NAME}")
         self._main_task = asyncio.create_task(self.run(), name="scaling-controller")
 
     async def stop(self):
@@ -171,7 +161,6 @@ class ScalingController:
             await asyncio.wait(list(self._critical), timeout=30)
         await self._cancel_background_work()
         await self.notifier.drain()
-        await self.job_checker.close()
         await self.metrics.close()
         await self.k8s.close()
         await self._release_leadership()
@@ -179,12 +168,11 @@ class ScalingController:
         logger.info("[controller] Stopped")
 
     async def _cancel_background_work(self):
-        """Cancel evaluations, deletions, VM bring-ups and Jenkins monitors (resumed by the next leader)"""
+        """Cancel evaluations, deletions and VM bring-ups (resumed by the next leader)"""
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await self.jenkins_monitor.stop()
 
     def _spawn(self, coro, name: str) -> asyncio.Task:
         task = asyncio.create_task(coro, name=name)
@@ -341,7 +329,7 @@ class ScalingController:
     async def _end_read(db):
         """
         End the read transaction: the session gives its connection back to the pool
-        instead of holding it while we wait for oVirt, Prometheus or Jenkins
+        instead of holding it while we wait for oVirt, Prometheus or Kubernetes
         (objects stay loaded, expire_on_commit=False).
         """
         await db.commit()
@@ -691,7 +679,7 @@ class ScalingController:
 
     async def _bring_up(self, info: GroupInfo, ovirt_id: str, name: str, resume: bool):
         """
-        Start the VM, wait for its IP and run the Jenkins provisioning job.
+        Start the VM and wait for its IP, then the instance is in service.
         Every failure marks the instance 'failed', so the watchdog replaces it.
         """
         ctx = f"[{info.name}:{name}]"
@@ -724,10 +712,11 @@ class ScalingController:
 
             vm_name, vm_ip = result
             if ovirt_id in self._deleting:
-                logger.info(f"{ctx} The instance is being deleted, the Jenkins job is not started")
+                logger.info(f"{ctx} The instance is being deleted, it is not put in service")
                 return
-            logger.info(f"{ctx} VM ready at {vm_ip}, triggering Jenkins job with role={info.ansible_role}")
-            self.jenkins_monitor.start_monitoring(ovirt_id, vm_name, vm_ip, info.ansible_role, resume=resume)
+            if not await self._mark_in_service(ovirt_id, ctx):
+                return
+            logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
             if not resume:
                 self.notifier.send_info(f"[{info.name}] New VM {vm_name} ready at {vm_ip}")
 
@@ -741,6 +730,28 @@ class ScalingController:
             logger.exception(f"{ctx} Bring-up failed: {e}")
             await self._mark_failed(ovirt_id, ctx, str(e))
 
+    async def _mark_in_service(self, ovirt_id: str, ctx: str, attempts: int = 6) -> bool:
+        """
+        Retried: if this write is lost, the healthy VM looks stuck in provisioning
+        and the watchdog would replace it
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                async with get_db() as db:
+                    await update_instance(
+                        db, ovirt_id, {"provisioned": True, "provisioned_at": datetime.now(timezone.utc)}
+                    )
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if attempt == attempts:
+                    logger.error(f"{ctx} Could not mark the instance as in service: {e}")
+                    return False
+                logger.warning(f"{ctx} Could not mark the instance as in service ({e}), retrying")
+                await asyncio.sleep(min(2 ** attempt, 30))
+        return False
+
     async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str):
         logger.error(f"{ctx} Marking instance as failed: {reason}")
         try:
@@ -752,7 +763,6 @@ class ScalingController:
     async def recover_inflight_instances(self):
         """
         After a restart, continue bringing up instances that were still being provisioned
-        (running Jenkins builds are awaited instead of being started again).
         """
         async with get_db() as db:
             instances = await get_unprovisioned_instances(db)
@@ -761,7 +771,7 @@ class ScalingController:
         for inst in instances:
             ovirt_id = str(inst.instance_id)
             group = groups.get(str(inst.autoscaling_group_id))
-            if group is None or group.marked_for_deletion or self.jenkins_monitor.is_monitoring(ovirt_id):
+            if group is None or group.marked_for_deletion or ovirt_id in self._deleting:
                 continue
             name = await self._vm_name(inst, group.naming_template)
             logger.info(f"[{group.name}:{name}] Resuming provisioning after restart")
@@ -774,8 +784,8 @@ class ScalingController:
     async def _start_drain(self, db, group, state: GroupState, amount: int, metric_name: str,
                            share_limits: dict[str, float] | None = None) -> int:
         """
-        Phase 1: pick idle instances (lowest load, then oldest), take their Jenkins agents
-        offline and mark them 'terminating'. Returns the number of instances drained.
+        Phase 1: pick removable instances (lowest load, then oldest), take them out of
+        service and mark them 'terminating'. Returns the number of instances drained.
         """
         candidates = [i for i in state.provisioned if str(i.instance_id) not in self._deleting]
         if not candidates:
@@ -786,16 +796,15 @@ class ScalingController:
         if group.kubernetes_node:
             idle = await self._removable_nodes(group, candidates, names)
         else:
-            idle = await self._idle_workers(group, candidates, names)
+            idle = candidates
 
         if not idle:
             logger.warning(
-                f"[{group.name}] No idle instances available for draining. "
-                f"All {len(candidates)} are busy or unreachable."
+                f"[{group.name}] No instances available for draining. "
+                f"All {len(candidates)} nodes are protected or cannot be checked."
             )
-            busy = "nodes are protected or cannot be checked" if group.kubernetes_node else "instances busy with active jobs"
             self.notifier.send_warning(
-                f"[{group.name}] Scale down postponed: all {busy}",
+                f"[{group.name}] Scale down postponed: all nodes are protected or cannot be checked",
                 throttle_key=f"{group.id}:busy"
             )
             return 0
@@ -824,11 +833,11 @@ class ScalingController:
                     continue
             if not await self._take_out_of_service(group, hostname):
                 logger.warning(f"[{group.name}] Could not {self._out_of_service_action(group)} {hostname}, not draining it")
-                # some agents may already be offline: bring them back, the instance keeps serving
+                # the instance keeps serving: undo a partial change
                 await self._return_to_service(group, hostname)
                 continue
             if iid in self._deleting or not await mark_instance_draining(db, iid):
-                continue  # removed via API meanwhile (its agents stay offline)
+                continue  # removed via API meanwhile (it stays out of service)
             drained.append(hostname)
             logger.info(
                 f"[{group.name}] Instance {hostname} marked as 'terminating' "
@@ -839,23 +848,9 @@ class ScalingController:
             self.notifier.reset(f"{group.id}:busy")
             self.notifier.send_info(
                 f"[{group.name}] Started graceful drain of {', '.join(drained)}; "
-                f"instances are removed once idle"
+                f"instances are removed once drained"
             )
         return len(drained)
-
-    async def _idle_workers(self, group, candidates: list, names: dict[str, str]) -> list:
-        job_data = await self.job_checker.check_multiple_instances(list(names.items()))
-        idle = []
-        for inst in candidates:
-            iid = str(inst.instance_id)
-            jobs, worker_type = job_data.get(iid, (None, None))
-            if jobs == 0:
-                idle.append(inst)
-            elif jobs is None:
-                logger.warning(f"[{group.name}] Instance {names[iid]} job check failed, treating as busy")
-            else:
-                logger.info(f"[{group.name}] Instance {names[iid]} ({worker_type}): {jobs} active job(s), keeping")
-        return idle
 
     async def _removable_nodes(self, group, candidates: list, names: dict[str, str]) -> list:
         try:
@@ -890,17 +885,18 @@ class ScalingController:
 
     @staticmethod
     def _out_of_service_action(group) -> str:
-        return "cordon node" if group.kubernetes_node else "disable Jenkins agents of"
+        return "cordon node" if group.kubernetes_node else "take out of service"
 
     async def _take_out_of_service(self, group, hostname: str) -> bool:
+        """Kubernetes nodes are cordoned; other instances have nothing to take offline (yet)"""
         if group.kubernetes_node:
             return await self.k8s.set_unschedulable(hostname, True)
-        return await self.job_checker.disable_jenkins_agents(hostname)
+        return True
 
     async def _return_to_service(self, group, hostname: str) -> bool:
         if group.kubernetes_node:
             return await self.k8s.set_unschedulable(hostname, False)
-        return await self.job_checker.enable_jenkins_agents(hostname)
+        return True
 
     async def _drain_nodes(self, group, candidates: list, names: dict[str, str]) -> dict[str, int | None]:
         results = await asyncio.gather(
@@ -933,7 +929,7 @@ class ScalingController:
                 logger.warning(f"[{group.name}] Could not return {hostname} to service, keeping it draining")
                 continue
             if iid in self._deleting or not await cancel_instance_drain(db, iid):
-                # deleted or removal requested via API meanwhile: take the agents offline again
+                # deleted or removal requested via API meanwhile: take it out of service again
                 await self._take_out_of_service(group, hostname)
                 continue
             self._drain_started.pop(iid, None)
@@ -946,7 +942,8 @@ class ScalingController:
 
     async def _reap_drained(self, group, draining: list):
         """
-        Phase 2 (every cycle): delete drained instances that have no running jobs.
+        Phase 2 (every cycle): delete drained instances. Kubernetes nodes are deleted once
+        their pods are evicted, other instances right away.
         Immediate removals requested via API are deleted by _schedule_requested_terminations.
         """
         candidates = [
@@ -959,34 +956,17 @@ class ScalingController:
         names = await self._vm_names(candidates, group.naming_template)
         if group.kubernetes_node:
             remaining = await self._drain_nodes(group, candidates, names)
-            job_data = {iid: (count, "kubernetes") for iid, count in remaining.items()}
         else:
-            for inst in candidates:
-                if inst.termination_requested == DRAIN:
-                    # The API takes the agents offline on a best effort basis; make sure they get no new builds
-                    hostname = names[str(inst.instance_id)]
-                    if not await self.job_checker.disable_jenkins_agents(hostname):
-                        logger.warning(f"[{group.name}] Could not take Jenkins agents of {hostname} offline, retrying")
-
-            job_data = await self.job_checker.check_multiple_instances(
-                [(str(i.instance_id), names[str(i.instance_id)]) for i in candidates if i.provisioned]
-            )
+            remaining = {str(i.instance_id): 0 for i in candidates}
 
         for inst in candidates:
             iid = str(inst.instance_id)
             hostname = names[iid]
-            if group.kubernetes_node:
-                jobs = job_data.get(iid, (None, None))[0]
-            else:
-                # an instance that never finished provisioning runs no CI jobs
-                jobs = job_data.get(iid, (None, None))[0] if inst.provisioned else 0
-
+            jobs = remaining.get(iid)
             if jobs is None:
-                jobs = await self._jobs_when_check_failed(group, iid, hostname)
+                jobs = await self._pods_when_check_failed(group, iid, hostname)
                 if jobs is None:
                     continue
-            else:
-                self._unreachable_since.pop(iid, None)
 
             if jobs == 0:
                 logger.info(f"[{group.name}] Drained instance {hostname} is idle, deleting")
@@ -998,10 +978,8 @@ class ScalingController:
                     self._spawn_delete(group.name, iid, hostname, reason="drained",
                                        notify=f"[{group.name}] Terminated drained instance {hostname}",
                                        kubernetes_node=group.kubernetes_node)
-            elif group.kubernetes_node:
-                self._warn_slow_drain(group, iid, hostname, jobs)
             else:
-                logger.info(f"[{group.name}] Drained instance {hostname} still has {jobs} active job(s)")
+                self._warn_slow_drain(group, iid, hostname, jobs)
 
     def _warn_slow_drain(self, group, ovirt_id: str, hostname: str, pods: int):
         started = self._drain_started.setdefault(ovirt_id, time.monotonic())
@@ -1014,35 +992,20 @@ class ScalingController:
                 throttle_key=f"{ovirt_id}:drain"
             )
 
-    async def _jobs_when_check_failed(self, group, ovirt_id: str, hostname: str) -> int | None:
+    async def _pods_when_check_failed(self, group, ovirt_id: str, hostname: str) -> int | None:
         """
-        The jobs of a draining instance could not be checked. 0 if it surely has none
-        (VM gone or down) or the check has been failing for DRAIN_UNREACHABLE_TIMEOUT_MINUTES,
-        None to keep waiting.
+        The pods of a draining node could not be checked: 0 if it surely has none
+        (VM gone or down), None to keep waiting
         """
         try:
             vm = await self.ovirt.get_vm(ovirt_id)
         except Exception as e:
-            logger.warning(f"[{group.name}] Drained instance {hostname}: job check and VM lookup failed: {e}")
+            logger.warning(f"[{group.name}] Drained node {hostname}: drain check and VM lookup failed: {e}")
             return None
         if vm is None or vm_status(vm) == "down":
             return 0
-        if group.kubernetes_node:
-            logger.warning(f"[{group.name}] Drained node {hostname}: the Kubernetes check failed, waiting")
-            return None
-
-        first_failure = self._unreachable_since.setdefault(ovirt_id, time.monotonic())
-        waited = time.monotonic() - first_failure
-        if waited < config.DRAIN_UNREACHABLE_TIMEOUT_MINUTES * 60:
-            logger.warning(
-                f"[{group.name}] Drained instance {hostname}: job check failed "
-                f"(VM {vm_status(vm) or 'unknown'}), waiting"
-            )
-            return None
-        logger.warning(
-            f"[{group.name}] Drained instance {hostname}: jobs unknown for {waited / 60:.0f} min, deleting"
-        )
-        return 0
+        logger.warning(f"[{group.name}] Drained node {hostname}: the Kubernetes check failed, waiting")
+        return None
 
     def _claim(self, ovirt_id: str) -> bool:
         """Reserve an instance for deletion; False if it is already being deleted"""
@@ -1052,32 +1015,25 @@ class ScalingController:
         return True
 
     def _spawn_delete(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                      notify: str | None = None, warn: bool = False, disable_agents: bool = False,
-                      kubernetes_node: bool = False) -> bool:
+                      notify: str | None = None, warn: bool = False, kubernetes_node: bool = False) -> bool:
         if not self._claim(ovirt_id):
             return False
         self._spawn(
-            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, disable_agents, kubernetes_node),
+            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, kubernetes_node),
             name=f"delete:{hostname}"
         )
         return True
 
     async def _delete_claimed(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                              notify: str | None = None, warn: bool = False, disable_agents: bool = False,
-                              kubernetes_node: bool = False) -> bool:
+                              notify: str | None = None, warn: bool = False, kubernetes_node: bool = False) -> bool:
         """Delete a claimed instance: VM in oVirt, then its DB row. Releases the claim."""
         ctx = f"[{group_name}:{hostname}]"
         try:
-            self.jenkins_monitor.cancel(ovirt_id)
-            if disable_agents:
-                await self.job_checker.disable_jenkins_agents(hostname)
             if not await self.ovirt.destroy_vm(ovirt_id, ctx):
                 logger.error(f"{ctx} VM deletion failed, will retry later")
                 return False
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
-            self.job_checker.forget(ovirt_id)
-            self._unreachable_since.pop(ovirt_id, None)
             self._drain_started.pop(ovirt_id, None)
             if kubernetes_node:
                 await self._remove_node(ctx, hostname)
@@ -1113,16 +1069,16 @@ class ScalingController:
 
     # Removal requested via API (DELETE /instances/{id}). The request is stored with the
     # instance (termination_requested) by any API instance; only the active controller deletes
-    # VMs: 'drain' ones in _reap_drained once idle, 'immediate' ones right away.
+    # VMs: 'drain' ones in _reap_drained once drained, 'immediate' ones right away.
 
     async def on_termination_requested(self, inst, group):
         """
         Called by the API once the request is stored: the active controller starts an immediate
-        deletion right away; otherwise the Jenkins agents are taken offline now, so the VM gets
-        no new builds (best effort: the active controller does it as well).
+        deletion right away; otherwise the instance is taken out of service now (a Kubernetes node
+        is cordoned; best effort: the active controller drains it as well).
         """
         if inst.termination_requested == IMMEDIATE and self.terminate_instance(str(inst.instance_id)):
-            return  # the deletion takes the agents offline first
+            return
         if group is None:
             return
         hostname = await self._vm_name(inst, group.naming_template)
@@ -1155,7 +1111,7 @@ class ScalingController:
             raise
         await self._delete_claimed(group_name, ovirt_id, hostname, reason="deleted via API",
                                    notify=f"[{group_name}] Instance {hostname} deleted via API",
-                                   disable_agents=True, kubernetes_node=bool(group and group.kubernetes_node))
+                                   kubernetes_node=bool(group and group.kubernetes_node))
 
     # ------------------------------------------------------------------
     # Group deletion and garbage collection
@@ -1177,7 +1133,7 @@ class ScalingController:
             logger.info(f"[{group.name}] Group marked for deletion: removing {len(instances)} instance(s)")
             names = await self._vm_names(instances, group.naming_template)
             deletions = [
-                self._delete_claimed(group.name, iid, names[iid], reason="group deleted", disable_agents=True,
+                self._delete_claimed(group.name, iid, names[iid], reason="group deleted",
                                      kubernetes_node=bool(group.kubernetes_node))
                 for iid in names if self._claim(iid)
             ]
@@ -1221,8 +1177,6 @@ class ScalingController:
         logger.info(f"[watchdog] Cleaning up {len(stuck)} failed/stuck instances")
         for inst in stuck:
             iid = str(inst.instance_id)
-            if self.jenkins_monitor.is_monitoring(iid):
-                continue
             group = groups.get(str(inst.autoscaling_group_id))
             group_name = group.name if group else "unknown"
             hostname = await self._vm_name(inst, group.naming_template) if group else iid
@@ -1301,7 +1255,6 @@ class ScalingController:
             "leader": self.is_leader,
             "last_loop_seconds_ago": None if self.last_loop_at is None else round(now - self.last_loop_at, 1),
             "background_tasks": len(self._tasks),
-            "provisioning_jobs": len(self.jenkins_monitor.active_jobs),
         }
 
     def render_metrics(self) -> str:

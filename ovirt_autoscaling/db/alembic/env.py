@@ -5,8 +5,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from alembic import context
 
-import config as app_config
-from db.models import Base
+from ovirt_autoscaling import config as app_config
+from ovirt_autoscaling.db.models import Base
 
 config = context.config
 

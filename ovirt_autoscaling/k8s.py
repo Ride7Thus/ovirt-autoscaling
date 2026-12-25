@@ -7,8 +7,8 @@ from urllib.parse import quote
 
 import aiohttp
 
-import config
-from scaling_policy import REQUEST_METRICS
+from ovirt_autoscaling import config
+from ovirt_autoscaling.controller.policy import REQUEST_METRICS
 
 logger = logging.getLogger(__name__)
 

@@ -20,28 +20,28 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+# Tests read no configuration of the host and never talk to real oVirt / Prometheus
+for _name in [name for name in os.environ if name.startswith("OVIRT_AUTOSCALING")]:
+    del os.environ[_name]
+os.environ["OVIRT_AUTOSCALING_CONF_DIR"] = os.environ["OVIRT_AUTOSCALING_RUN_DIR"] = "/nonexistent"
 if TEST_DATABASE_URL:
-    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-# Tests never talk to real oVirt / Jenkins / Prometheus
-for _name in ("OS_AUTH_URL", "OS_USERNAME", "OS_PASSWORD", "OS_CACERT", "JENKINS_USER", "JENKINS_TOKEN", "JOB_NAME"):
-    os.environ.pop(_name, None)
-os.environ["JENKINS_URL"] = "http://jenkins.invalid"
-os.environ["PROMETHEUS_URL"] = "http://prometheus.invalid"
+    os.environ["OVIRT_AUTOSCALING__DATABASE__URL"] = TEST_DATABASE_URL
+os.environ["OVIRT_AUTOSCALING__PROMETHEUS__URL"] = "http://prometheus.invalid"
 
 from sqlalchemy import func  # noqa: E402
 
-from db import crud  # noqa: E402
-from db.models import Instance  # noqa: E402
-from ovirt_client import VmNotFound  # noqa: E402
-from scaling_policy import RuleEval  # noqa: E402
+from ovirt_autoscaling.db import crud  # noqa: E402
+from ovirt_autoscaling.db.models import Instance  # noqa: E402
+from ovirt_autoscaling.ovirt import VmNotFound  # noqa: E402
+from ovirt_autoscaling.controller.policy import RuleEval  # noqa: E402
 
 requires_db = pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL is not set")
 
 
 def run_with_db(scenario):
     """Run `await scenario()` on a fresh schema; the engine is disposed on the same event loop"""
-    from db import database
-    from db.models import Base
+    from ovirt_autoscaling.db import database
+    from ovirt_autoscaling.db.models import Base
 
     async def runner():
         async with database.engine.begin() as conn:
@@ -59,7 +59,7 @@ def run_with_db(scenario):
 # DB factories
 # ---------------------------------------------------------------------------
 
-async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="dal2-gitlab-runner",
+async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners", kubernetes_node=False,
                      vm_cpu=None, vm_ram=None):
     profile = await crud.create_cluster_configuration_profile(db, {"cpu_max": cpu_max, "ram_max": ram_max})
@@ -71,7 +71,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="dal2-git
         "max_size": max_size,
         "desired_capacity": desired,
         "naming_template": naming,
-        "ansible_role": "tvbs-runner",
+        "tags": {"team": "ci"},
         "soft_scale_down_enabled": soft,
         "kubernetes_node": kubernetes_node,
         "vm_cpu": vm_cpu,
@@ -194,34 +194,6 @@ class FakeMetrics:
         pass
 
 
-class FakeJobChecker:
-    def __init__(self):
-        self.jobs: dict[str, int | None] = {}  # hostname -> active jobs (default 0)
-        self.disabled: list[str] = []
-        self.enabled: list[str] = []
-        self.disable_ok = True
-
-    async def check_multiple_instances(self, targets):
-        return {iid: (self.jobs.get(host, 0), "gitlab") for iid, host in targets}
-
-    async def get_active_jobs(self, instance_id, hostname, ip_address=None):
-        return self.jobs.get(hostname, 0), "gitlab"
-
-    async def disable_jenkins_agents(self, hostname):
-        self.disabled.append(hostname)
-        return self.disable_ok
-
-    async def enable_jenkins_agents(self, hostname):
-        self.enabled.append(hostname)
-        return True
-
-    def forget(self, instance_id):
-        pass
-
-    async def close(self):
-        pass
-
-
 class FakeKubernetes:
     def __init__(self):
         self.protected: dict[str, str] = {}
@@ -270,37 +242,15 @@ class FakeKubernetes:
         pass
 
 
-class FakeMonitor:
-    def __init__(self):
-        self.started = []
-        self.cancelled = []
-        self.active_jobs = {}
-
-    def is_monitoring(self, vm_id):
-        return vm_id in self.active_jobs
-
-    def start_monitoring(self, vm_id, vm_name, vm_ip, role, resume=False):
-        self.started.append({"vm_id": vm_id, "vm_name": vm_name, "vm_ip": vm_ip, "role": role, "resume": resume})
-
-    def cancel(self, vm_id):
-        if self.active_jobs.pop(vm_id, None) is not None:
-            self.cancelled.append(vm_id)
-
-    async def stop(self):
-        pass
-
-
-def make_controller(ovirt=None, metrics=None, jobs=None, k8s=None):
-    from notification_service import Notifier
-    from scaling_controller import ScalingController
+def make_controller(ovirt=None, metrics=None, k8s=None):
+    from ovirt_autoscaling.events import Notifier
+    from ovirt_autoscaling.controller.scaling import ScalingController
 
     controller = ScalingController()
     controller.ovirt = ovirt or FakeOVirt()
     controller.notifier = Notifier(controller.ovirt)
     controller.metrics = metrics or FakeMetrics()
-    controller.job_checker = jobs or FakeJobChecker()
     controller.k8s = k8s or FakeKubernetes()
-    controller.jenkins_monitor = FakeMonitor()
     return controller
 
 

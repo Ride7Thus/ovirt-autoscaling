@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -13,6 +13,10 @@ TerminationMode = Literal["drain", "immediate"]
 
 
 NULLABLE_GROUP_FIELDS = {"vm_cpu", "vm_ram"}
+
+TagKey = Annotated[str, Field(min_length=1, max_length=128)]
+TagValue = Annotated[str, Field(max_length=256)]
+Tags = dict[TagKey, TagValue]
 
 
 def check_min_max(min_size: Optional[int], max_size: Optional[int]) -> None:
@@ -67,7 +71,7 @@ class AutoScalingGroupBase(BaseModel):
     max_size: int
     desired_capacity: int
     naming_template: str
-    ansible_role: str
+    tags: Tags = Field(default_factory=dict)
     soft_scale_down_enabled: bool = True
     kubernetes_node: bool = False
     vm_cpu: Optional[int] = None
@@ -98,7 +102,7 @@ class AutoScalingGroupUpdate(BaseModel):
     max_size: Optional[int] = Field(default=None, ge=0)
     desired_capacity: Optional[int] = Field(default=None, ge=0)
     naming_template: Optional[str] = Field(default=None, min_length=1)
-    ansible_role: Optional[str] = None
+    tags: Optional[Tags] = None
     soft_scale_down_enabled: Optional[bool] = None
     kubernetes_node: Optional[bool] = None
     vm_cpu: Optional[int] = Field(default=None, gt=0)

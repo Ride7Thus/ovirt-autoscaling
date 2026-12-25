@@ -8,8 +8,8 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import config
-from db.crud import (
+from ovirt_autoscaling import __version__, config
+from ovirt_autoscaling.db.crud import (
     Conflict,
     create_autoscaling_group,
     create_cluster_configuration_profile,
@@ -31,10 +31,10 @@ from db.crud import (
     update_instance,
     update_scaling_rule,
 )
-from db.database import get_session
-from db.models import ClusterConfigurationProfile as ClusterConfigModel
-from db.models import ScalingRule as ScalingRuleModel
-from db.schemas import (
+from ovirt_autoscaling.db.database import get_session
+from ovirt_autoscaling.db.models import ClusterConfigurationProfile as ClusterConfigModel
+from ovirt_autoscaling.db.models import ScalingRule as ScalingRuleModel
+from ovirt_autoscaling.db.schemas import (
     AutoScalingGroupCreate,
     AutoScalingGroupResponse,
     AutoScalingGroupUpdate,
@@ -50,7 +50,7 @@ from db.schemas import (
     NULLABLE_GROUP_FIELDS,
     check_min_max,
 )
-from scaling_controller import DRAIN, IMMEDIATE, ScalingController
+from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
 
 logging.basicConfig(
     level=config.LOG_LEVEL,
@@ -72,7 +72,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="oVirt AutoScaling API + Controller",
-    version="1.1.0",
+    version=__version__,
     lifespan=lifespan
 )
 
@@ -339,8 +339,8 @@ async def api_delete_instance(
     Remove this instance instead of one the controller would choose. With
     drain=true&decrement_desired_capacity=true the group is scaled down by exactly this VM.
 
-    - drain=true: its Jenkins agents are taken offline and the VM is deleted once it has no
-      running jobs; drain=false: the VM is deleted right away, running jobs are interrupted
+    - drain=true: the instance is taken out of service (a Kubernetes node is cordoned and
+      drained) and deleted once drained; drain=false: the VM is deleted right away
     - decrement_desired_capacity=true: desired_capacity is lowered by one (409 at min_size);
       otherwise the group creates a replacement
 
@@ -357,17 +357,7 @@ async def api_delete_instance(
         raise HTTPException(status_code=404, detail="Instance not found")
 
     group = await get_autoscaling_group(db, sa.autoscaling_group_id) if sa.autoscaling_group_id else None
-    await db.commit()  # do not hold the connection during the Jenkins calls
+    await db.commit()  # do not hold the connection during the Kubernetes calls
     await controller.on_termination_requested(sa, group)
     return sa
 
-
-if __name__ == "__main__":
-    import uvicorn
-    # Passing the app object keeps a single module (and controller) instance; reload needs an import string
-    uvicorn.run(
-        "main:app" if config.API_RELOAD else app,
-        host=config.API_HOST,
-        port=config.API_PORT,
-        reload=config.API_RELOAD
-    )

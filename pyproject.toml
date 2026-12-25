@@ -1,6 +1,42 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ovirt-autoscaling"
+dynamic = ["version"]
+description = "Auto scaling groups of oVirt VMs: API and controller"
+readme = "README.md"
+requires-python = ">=3.12"
+# Exact versions are pinned in requirements.txt
+dependencies = [
+    "aiohttp>=3.9",
+    "alembic>=1.13",
+    "asyncpg>=0.29",
+    "fastapi>=0.110",
+    "ovirt-engine-sdk-python>=4.6",
+    "pydantic>=2.6",
+    "SQLAlchemy>=2.0.30",
+    "uvicorn>=0.29",
+]
+
+[project.scripts]
+ovirt-autoscaling = "ovirt_autoscaling.__main__:main"
+ovirt-autoscaling-setup = "ovirt_autoscaling.setup_tool:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "ovirt_autoscaling.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["ovirt_autoscaling*"]
+
+[tool.setuptools.package-data]
+"ovirt_autoscaling.db" = ["alembic/script.py.mako", "alembic/README", "alembic/versions/*.py"]
+
 [tool.ruff]
 line-length = 120
-target-version = "py313"
+target-version = "py312"
+extend-exclude = [".venv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

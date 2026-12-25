@@ -1,15 +1,13 @@
-"""Controller scenarios against a real Postgres; oVirt, Prometheus and Jenkins are faked."""
+"""Controller scenarios against a real Postgres; oVirt, Prometheus and Kubernetes are faked."""
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-import config
-from db import crud
-from db.database import get_db
+from ovirt_autoscaling.db import crud
+from ovirt_autoscaling.db.database import get_db
 from tests.conftest import (
-    FakeJobChecker,
     FakeMetrics,
     FakeOVirt,
     make_controller,
@@ -58,7 +56,7 @@ def test_scale_up_wins_when_rules_disagree():
         assert group.desired_capacity == 4
         assert len(controller.ovirt.created) == 2
         assert "terminating" not in statuses(instances)
-        assert len(controller.jenkins_monitor.started) == 2
+        assert all(i.provisioned for i in instances)
 
     run_with_db(scenario)
 
@@ -82,17 +80,16 @@ def test_prometheus_outage_does_not_scale_down():
     run_with_db(scenario)
 
 
-def test_soft_scale_down_drains_one_idle_instance():
+def test_soft_scale_down_drains_the_least_loaded_instance():
     async def scenario():
         async with get_db() as db:
             group = await make_group(db, desired=3)
             await make_rule(db, group, "cpu", ">", 70)
             instances = [await make_instance(db, group) for _ in range(3)]
 
-        jobs = FakeJobChecker()
-        controller = make_controller(metrics=FakeMetrics({"cpu": 2.0}), jobs=jobs)
+        loads = {f"{group.naming_template}-{str(i.id)[-6:]}": 40.0 for i in instances[:2]}
+        controller = make_controller(metrics=FakeMetrics({"cpu": 2.0}, loads=loads))
         name_vms(controller.ovirt, group, instances)
-        jobs.jobs = {f"{group.naming_template}-{str(i.id)[-6:]}": 1 for i in instances[:2]}  # two are busy
 
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
@@ -101,42 +98,16 @@ def test_soft_scale_down_drains_one_idle_instance():
         assert group.desired_capacity == 2
         drained = [i for i in current if i.status == "terminating"]
         assert [i.id for i in drained] == [instances[2].id]
-        assert jobs.disabled == [f"{group.naming_template}-{str(instances[2].id)[-6:]}"]
         async with get_db() as db:
             timer = await crud.get_autoscaling_timer(db, group.id)
         assert timer.not_before_down > datetime.now(timezone.utc)
 
-        # the next cycle deletes it once idle; cooldown blocks a second scale-down
+        # the next cycle deletes it; cooldown blocks a second scale-down
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
         group, current = await load(group.id)
         assert len(current) == 2 and statuses(current) == ["up", "up"]
         assert controller.ovirt.destroyed == [str(instances[2].instance_id)]
-
-    run_with_db(scenario)
-
-
-def test_scale_down_not_started_when_agents_cannot_be_disabled():
-    async def scenario():
-        async with get_db() as db:
-            group = await make_group(db, desired=2)
-            await make_rule(db, group, "cpu", ">", 70)
-            for _ in range(2):
-                await make_instance(db, group)
-
-        jobs = FakeJobChecker()
-        jobs.disable_ok = False
-        controller = make_controller(metrics=FakeMetrics({"cpu": 1.0}), jobs=jobs)
-        await controller.evaluate_and_scale(str(group.id))
-        await settle(controller)
-
-        group, instances = await load(group.id)
-        assert group.desired_capacity == 2
-        assert statuses(instances) == ["up", "up"]
-        # agents taken offline before the failure are brought back
-        assert jobs.enabled == jobs.disabled and len(jobs.enabled) == 2
-        async with get_db() as db:
-            assert await crud.get_autoscaling_timer(db, group.id) is None
 
     run_with_db(scenario)
 
@@ -169,33 +140,23 @@ def test_profile_ram_limit_bounds_scale_up_to_whole_instances():
     run_with_db(scenario)
 
 
-def test_reconcile_drain_does_not_cascade_while_instance_is_busy():
+def test_reconcile_drains_the_excess_instance_and_deletes_it_next_cycle():
     async def scenario():
         async with get_db() as db:
             group = await make_group(db, desired=4)
             instances = [await make_instance(db, group) for _ in range(4)]
             await crud.update_autoscaling_group(db, group.id, {"desired_capacity": 3})
 
-        jobs = FakeJobChecker()
-        controller = make_controller(jobs=jobs)
+        controller = make_controller()
         name_vms(controller.ovirt, group, instances)
 
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
         _, current = await load(group.id)
         drained = [i for i in current if i.status == "terminating"]
-        assert len(drained) == 1
+        assert len(drained) == 1 and controller.ovirt.destroyed == []
 
-        # the drained instance keeps running a job for several cycles
-        jobs.jobs[f"{group.naming_template}-{str(drained[0].id)[-6:]}"] = 1
-        for _ in range(3):
-            await controller.evaluate_and_scale(str(group.id))
-            await settle(controller)
-        _, current = await load(group.id)
-        assert statuses(current).count("terminating") == 1
-        assert controller.ovirt.destroyed == []
-
-        jobs.jobs.clear()
+        # the drained instance is not counted: no second drain, it is deleted
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
         _, current = await load(group.id)
@@ -212,19 +173,15 @@ def test_drained_instance_returns_to_service_when_capacity_is_needed():
             instances = [await make_instance(db, group) for _ in range(2)]
             draining = await make_instance(db, group, status="terminating")
 
-        jobs = FakeJobChecker()
-        controller = make_controller(jobs=jobs)
+        controller = make_controller()
         name_vms(controller.ovirt, group, instances + [draining])
-        hostname = f"{group.naming_template}-{str(draining.id)[-6:]}"
-        jobs.jobs[hostname] = 1  # still busy, so it was not deleted yet
 
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
 
         _, current = await load(group.id)
         assert statuses(current) == ["up", "up", "up"]
-        assert jobs.enabled == [hostname]
-        assert controller.ovirt.created == []
+        assert controller.ovirt.created == [] and controller.ovirt.destroyed == []
 
     run_with_db(scenario)
 
@@ -244,16 +201,16 @@ def test_failed_start_marks_instance_failed():
 
         _, instances = await load(group.id)
         assert statuses(instances) == ["failed"]
-        assert controller.jenkins_monitor.started == []
+        assert not instances[0].provisioned
         assert controller._creating[str(group.id)] == 0
 
     run_with_db(scenario)
 
 
-def test_new_vm_gets_final_name_and_is_provisioned():
+def test_new_vm_gets_final_name_and_is_in_service_once_it_has_an_ip():
     async def scenario():
         async with get_db() as db:
-            group = await make_group(db, desired=1, naming="lon2-tvbs-runner")
+            group = await make_group(db, desired=1, naming="web")
 
         controller = make_controller()
         await controller.evaluate_and_scale(str(group.id))
@@ -261,10 +218,10 @@ def test_new_vm_gets_final_name_and_is_provisioned():
 
         _, instances = await load(group.id)
         assert len(instances) == 1
-        assert controller.ovirt.created == [f"lon2-tvbs-runner-{str(instances[0].id)[-6:]}"]
+        assert controller.ovirt.created == [f"web-{str(instances[0].id)[-6:]}"]
         assert instances[0].status == "up"
-        started = controller.jenkins_monitor.started[0]
-        assert started["vm_name"] == controller.ovirt.created[0] and started["resume"] is False
+        assert instances[0].provisioned and instances[0].provisioned_at is not None
+        assert any(controller.ovirt.created[0] in e and "10.0.0.10" in e for e in controller.ovirt.events)
 
     run_with_db(scenario)
 
@@ -274,29 +231,30 @@ def test_restart_resumes_unprovisioned_instances():
         async with get_db() as db:
             group = await make_group(db, desired=1)
             inst = await make_instance(db, group, provisioned=False, created_ago=10)
-            await make_instance(db, group, status="failed", provisioned=False)
+            failed = await make_instance(db, group, status="failed", provisioned=False)
 
         controller = make_controller()
-        controller.ovirt.add_vm(inst.instance_id, "dal2-gitlab-runner-abcdef")
+        controller.ovirt.add_vm(inst.instance_id, "web-abcdef")
         await controller.recover_inflight_instances()
         await settle(controller)
 
-        assert controller.jenkins_monitor.started == [{
-            "vm_id": str(inst.instance_id), "vm_name": "dal2-gitlab-runner-abcdef",
-            "vm_ip": "10.0.0.10", "role": "tvbs-runner", "resume": True,
-        }]
+        async with get_db() as db:
+            assert (await crud.get_instance(db, inst.instance_id)).provisioned
+            assert not (await crud.get_instance(db, failed.instance_id)).provisioned
+        # a resumed instance is not announced again
+        assert controller.ovirt.events == []
 
     run_with_db(scenario)
 
 
-def test_no_jenkins_job_for_an_instance_deleted_during_bring_up():
+def test_instance_deleted_during_bring_up_is_not_put_in_service():
     async def scenario():
         async with get_db() as db:
             group = await make_group(db, desired=1)
             inst = await make_instance(db, group, provisioned=False, created_ago=10)
 
         controller = make_controller()
-        controller.ovirt.add_vm(inst.instance_id, "dal2-gitlab-runner-abcdef")
+        controller.ovirt.add_vm(inst.instance_id, "web-abcdef")
         wait_for_ip = controller.ovirt.wait_for_vm_ip
 
         async def deleted_meanwhile(ovirt_id, ctx, timeout=0, interval=0):
@@ -307,7 +265,8 @@ def test_no_jenkins_job_for_an_instance_deleted_during_bring_up():
         await controller.recover_inflight_instances()
         await settle(controller)
 
-        assert controller.jenkins_monitor.started == []
+        async with get_db() as db:
+            assert not (await crud.get_instance(db, inst.instance_id)).provisioned
 
     run_with_db(scenario)
 
@@ -319,17 +278,15 @@ def test_watchdog_removes_only_stuck_instances():
             old_failed = await make_instance(db, group, status="failed", provisioned=False, created_ago=30)
             await make_instance(db, group, status="failed", provisioned=False, created_ago=2)
             stuck = await make_instance(db, group, provisioned=False, created_ago=200)
-            monitored = await make_instance(db, group, provisioned=False, created_ago=200)
             await make_instance(db, group, provisioned=False, created_ago=30)
 
         controller = make_controller()
-        controller.jenkins_monitor.active_jobs[str(monitored.instance_id)] = object()
         await controller.cleanup_failed_instances()
         await settle(controller)
 
         assert sorted(controller.ovirt.destroyed) == sorted([str(old_failed.instance_id), str(stuck.instance_id)])
         _, instances = await load(group.id)
-        assert len(instances) == 3
+        assert len(instances) == 2
 
     run_with_db(scenario)
 
@@ -359,8 +316,7 @@ def test_terminate_instance_via_api_path():
             group = await make_group(db, desired=1)
             inst = await make_instance(db, group, status="terminating")
 
-        jobs = FakeJobChecker()
-        controller = make_controller(jobs=jobs)
+        controller = make_controller()
         name_vms(controller.ovirt, group, [inst])
         assert not controller.terminate_instance(str(inst.instance_id))  # standby: leader deletes it
         controller.is_leader = True
@@ -369,7 +325,6 @@ def test_terminate_instance_via_api_path():
         await settle(controller)
 
         assert controller.ovirt.destroyed == [str(inst.instance_id)]
-        assert jobs.disabled == [f"{group.naming_template}-{str(inst.id)[-6:]}"]
         _, current = await load(group.id)
         assert current == []
 
@@ -434,8 +389,8 @@ def test_termination_request_is_stored_atomically_and_never_cancelled():
     run_with_db(scenario)
 
 
-def test_chosen_instance_keeps_draining_when_capacity_is_needed():
-    """Removal via API (drain): not returned to service, the group gets a new VM; deleted once idle"""
+def test_chosen_instance_is_not_returned_to_service_when_capacity_is_needed():
+    """Removal via API (drain): not returned to service, the group gets a new VM instead"""
     async def scenario():
         async with get_db() as db:
             group = await make_group(db, desired=3)
@@ -444,24 +399,14 @@ def test_chosen_instance_keeps_draining_when_capacity_is_needed():
             # e.g. the queue-based scaler asks for 3 again
             await crud.update_autoscaling_group(db, group.id, {"desired_capacity": 3})
 
-        jobs = FakeJobChecker()
-        controller = make_controller(jobs=jobs)
+        controller = make_controller()
         name_vms(controller.ovirt, group, instances)
-        chosen = f"{group.naming_template}-{str(instances[0].id)[-6:]}"
-        jobs.jobs[chosen] = 1  # still running a build
 
-        await controller.evaluate_and_scale(str(group.id))
-        await settle(controller)
-        _, current = await load(group.id)
-        assert next(i for i in current if i.id == instances[0].id).status == "terminating"
-        assert jobs.enabled == [] and jobs.disabled == [chosen]
-        assert len(controller.ovirt.created) == 1 and controller.ovirt.destroyed == []
-
-        jobs.jobs[chosen] = 0
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
         _, current = await load(group.id)
         assert controller.ovirt.destroyed == [str(instances[0].instance_id)]
+        assert len(controller.ovirt.created) == 1
         assert statuses(current) == ["up", "up", "up"]
 
     run_with_db(scenario)
@@ -474,11 +419,8 @@ def test_immediate_removal_stored_by_standby_is_done_by_leader():
             instances = [await make_instance(db, group) for _ in range(2)]
             await crud.request_instance_termination(db, instances[0].instance_id, "immediate", False)
 
-        jobs = FakeJobChecker()
-        controller = make_controller(jobs=jobs)
+        controller = make_controller()
         name_vms(controller.ovirt, group, instances)
-        chosen = f"{group.naming_template}-{str(instances[0].id)[-6:]}"
-        jobs.jobs[chosen] = 2  # running jobs are not awaited
 
         await controller._schedule_requested_terminations()
         assert controller._tasks == set()  # standby
@@ -488,39 +430,7 @@ def test_immediate_removal_stored_by_standby_is_done_by_leader():
         await settle(controller)
 
         assert controller.ovirt.destroyed == [str(instances[0].instance_id)]
-        assert jobs.disabled == [chosen]
         assert len(controller.ovirt.created) == 1  # replacement: desired_capacity was not lowered
-
-    run_with_db(scenario)
-
-
-def test_reaper_when_job_check_fails(monkeypatch):
-    async def scenario():
-        async with get_db() as db:
-            group = await make_group(db, desired=0, min_size=0)
-            unreachable = await make_instance(db, group, status="terminating")
-            stopped = await make_instance(db, group, status="terminating")
-            unprovisioned = await make_instance(db, group, status="terminating", provisioned=False)
-
-        jobs = FakeJobChecker()
-        controller = make_controller(jobs=jobs)
-        name_vms(controller.ovirt, group, [unreachable, stopped, unprovisioned])
-        controller.ovirt.vms[str(stopped.instance_id)].status = "down"
-        for inst in (unreachable, stopped):
-            jobs.jobs[f"{group.naming_template}-{str(inst.id)[-6:]}"] = None
-
-        # a stopped VM and a VM that was never provisioned have no jobs
-        await controller.evaluate_and_scale(str(group.id))
-        await settle(controller)
-        assert sorted(controller.ovirt.destroyed) == sorted([str(stopped.instance_id), str(unprovisioned.instance_id)])
-
-        # a running VM whose jobs cannot be checked is deleted after DRAIN_UNREACHABLE_TIMEOUT_MINUTES
-        monkeypatch.setattr(config, "DRAIN_UNREACHABLE_TIMEOUT_MINUTES", 0)
-        await controller.evaluate_and_scale(str(group.id))
-        await settle(controller)
-        assert str(unreachable.instance_id) in controller.ovirt.destroyed
-        _, current = await load(group.id)
-        assert current == []
 
     run_with_db(scenario)
 

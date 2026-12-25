@@ -7,7 +7,7 @@ import time
 import ovirtsdk4.types as types
 from ovirtsdk4.types import Event, LogSeverity
 
-import config
+from ovirt_autoscaling import config
 
 logger = logging.getLogger(__name__)
 

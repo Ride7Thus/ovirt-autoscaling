@@ -1,4 +1,0 @@
-# Host keys of the deploy targets: deploy/deploy.sh checks a host strictly when it is listed here
-# (the line: "<DEPLOY_HOST> <type> <key>", from /etc/ssh/ssh_host_ed25519_key.pub on the host).
-# lon2-ovirt-tools
-10.43.1.54 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGTyd1t9ptmrKIX7aN1+o0edKrvMfr2hBu6AZ/M2uH+i

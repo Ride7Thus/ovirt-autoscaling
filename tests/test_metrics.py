@@ -6,14 +6,14 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from metrics_service import MetricsAnalyzer, PrometheusClient, build_query, domain_matcher
+from ovirt_autoscaling.metrics.service import MetricsAnalyzer, PrometheusClient, build_query, domain_matcher
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 
 def test_queries_match_previous_promql():
-    assert build_query("cpu", ["dal2-runner-a1b2c3", "dal2-runner-d4e5f6"], 5) == (
-        'avg(rate(libvirt_domain_vcpu_time_seconds_total{domain=~"(dal2-runner-a1b2c3|dal2-runner-d4e5f6)"}[5m])) * 100'
+    assert build_query("cpu", ["web-a1b2c3", "web-d4e5f6"], 5) == (
+        'avg(rate(libvirt_domain_vcpu_time_seconds_total{domain=~"(web-a1b2c3|web-d4e5f6)"}[5m])) * 100'
     )
     assert build_query("RAM", ["vm-1"], 3) == (
         'avg(avg_over_time(((libvirt_domain_info_maximum_memory_bytes{domain=~"(vm-1)"} - '

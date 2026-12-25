@@ -1,0 +1,172 @@
+"""
+Runtime configuration, read once at import.
+
+Sources, each overriding the previous one (like ovirt-provider-ovn):
+
+1. the defaults below;
+2. /run/ovirt-autoscaling/auto.conf: values found on the engine host at service start;
+3. /etc/ovirt-autoscaling/ovirt-autoscaling.conf;
+4. /etc/ovirt-autoscaling/conf.d/*.conf, in name order;
+5. environment variables OVIRT_AUTOSCALING__<SECTION>__<KEY>, e.g.
+   OVIRT_AUTOSCALING__DATABASE__URL or OVIRT_AUTOSCALING__CONTROLLER__INTERVAL
+   ('-' in a key is written as '_'), for containers.
+
+The directories can be moved with OVIRT_AUTOSCALING_CONF_DIR and OVIRT_AUTOSCALING_RUN_DIR.
+Every option is also a module attribute (OPTIONS maps it to its section and key), so the
+code reads config.DATABASE_URL and tests can monkeypatch it.
+"""
+import configparser
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+ENV_PREFIX = "OVIRT_AUTOSCALING__"
+CONF_DIR = Path(os.getenv("OVIRT_AUTOSCALING_CONF_DIR", "/etc/ovirt-autoscaling"))
+RUN_DIR = Path(os.getenv("OVIRT_AUTOSCALING_RUN_DIR", "/run/ovirt-autoscaling"))
+
+
+@dataclass(frozen=True)
+class Option:
+    section: str
+    key: str
+    default: object
+    kind: type = str
+
+
+def _options() -> dict[str, Option]:
+    o = Option
+    return {
+        # --- Database ---
+        "DATABASE_URL": o("DATABASE", "url", "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"),
+
+        # --- API ---
+        "API_HOST": o("API", "host", "0.0.0.0"),
+        "API_PORT": o("API", "port", 8000, int),
+        "API_RELOAD": o("API", "reload", False, bool),
+        "LOG_LEVEL": o("LOGGING", "level", "INFO"),
+
+        # --- oVirt engine ---
+        "OVIRT_URL": o("OVIRT", "url", None),
+        "OVIRT_USERNAME": o("OVIRT", "username", None),
+        "OVIRT_PASSWORD": o("OVIRT", "password", None),
+        "OVIRT_CA_FILE": o("OVIRT", "ca-file", None),
+        "OVIRT_VM_READY_TIMEOUT": o("OVIRT", "vm-ready-timeout", 1800, int),
+        "OVIRT_VM_READY_INTERVAL": o("OVIRT", "vm-ready-interval", 5, int),
+        "OVIRT_VM_IP_TIMEOUT": o("OVIRT", "vm-ip-timeout", 600, int),
+        "OVIRT_SHUTDOWN_RETRIES": o("OVIRT", "shutdown-retries", 3, int),
+        "OVIRT_SHUTDOWN_TIMEOUT": o("OVIRT", "shutdown-timeout", 60, int),
+        # Parallel oVirt API connections (one per worker thread) and the timeout of a single request
+        "OVIRT_CONNECTIONS": o("OVIRT", "connections", 4, int),
+        "OVIRT_REQUEST_TIMEOUT": o("OVIRT", "request-timeout", 120, int),
+
+        # --- Prometheus ---
+        "PROMETHEUS_URL": o("PROMETHEUS", "url", "http://localhost:9090"),
+        "PROMETHEUS_TIMEOUT": o("PROMETHEUS", "timeout", 10, int),
+
+        # --- Kubernetes (groups of Kubernetes nodes) ---
+        "K8S_API_URL": o("KUBERNETES", "api-url", None),
+        "K8S_TOKEN": o("KUBERNETES", "token", None),
+        "K8S_CA_DATA": o("KUBERNETES", "ca-data", None),
+        "K8S_TIMEOUT": o("KUBERNETES", "timeout", 10, int),
+        "K8S_DRAIN_WARN_MINUTES": o("KUBERNETES", "drain-warn-minutes", 30, int),
+        "K8S_NODE_DELETE_TIMEOUT": o("KUBERNETES", "node-delete-timeout", 300, int),
+        "K8S_NODE_DELETE_INTERVAL": o("KUBERNETES", "node-delete-interval", 10, int),
+
+        # --- Controller ---
+        "SCALING_CONTROLLER_INTERVAL": o("CONTROLLER", "interval", 30, int),
+        "SCALING_VM_START_RETRIES": o("CONTROLLER", "vm-start-retries", 30, int),
+        "SCALING_VM_START_DELAY": o("CONTROLLER", "vm-start-delay", 15, int),
+        "SCALING_DOWN_COOLDOWN_FACTOR": o("CONTROLLER", "scale-down-cooldown-factor", 3, int),
+        "SOFT_SCALE_DOWN_DIVISOR": o("CONTROLLER", "soft-scale-down-divisor", 10.0, float),
+        "CRITICAL_THRESHOLD_MULTIPLIER": o("CONTROLLER", "critical-threshold-multiplier", 1.5, float),
+        "SCALE_UP_RATE_LIMIT_COUNT": o("CONTROLLER", "scale-up-rate-limit-count", 2, int),
+        "SCALE_UP_RATE_LIMIT_WINDOW": o("CONTROLLER", "scale-up-rate-limit-window", 12, int),
+        # Extra minutes an instance must be in service before its metrics are trusted
+        "METRICS_MATURITY_BUFFER_MINUTES": o("CONTROLLER", "metrics-maturity-buffer-minutes", 1, int),
+        # Failed instances older than this are physically removed from oVirt and DB
+        "FAILED_INSTANCE_CLEANUP_MINUTES": o("CONTROLLER", "failed-instance-cleanup-minutes", 10, int),
+        # Safety net: instances not in service after this long are treated as permanently stuck
+        "PROVISION_HARD_TIMEOUT_MINUTES": o("CONTROLLER", "provision-hard-timeout-minutes", 120, int),
+        "WATCHDOG_INTERVAL": o("CONTROLLER", "watchdog-interval", 60, int),
+        "ORPHAN_CLEANUP_INTERVAL": o("CONTROLLER", "orphan-cleanup-interval", 300, int),
+        # Repeated warnings (limit reached, all nodes protected, ...) are sent to oVirt at most this often
+        "NOTIFICATION_THROTTLE_SECONDS": o("CONTROLLER", "notification-throttle-seconds", 3600, int),
+        # Postgres advisory lock key: only one controller per database is active at a time
+        "LEADER_LOCK_ID": o("CONTROLLER", "leader-lock-id", 4_242_001, int),
+        # Worker threads for the other synchronous calls (DNS resolution, ...)
+        "THREAD_POOL_SIZE": o("CONTROLLER", "thread-pool-size", 32, int),
+    }
+
+
+OPTIONS = _options()
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def _convert(name: str, option: Option, raw: str):
+    raw = raw.strip()
+    if option.kind is bool:
+        if raw.lower() in _TRUE:
+            return True
+        if raw.lower() in _FALSE:
+            return False
+        raise ValueError(f"[{option.section}] {option.key}: '{raw}' is not a boolean")
+    if option.kind in (int, float):
+        try:
+            return option.kind(raw)
+        except ValueError:
+            raise ValueError(f"[{option.section}] {option.key}: '{raw}' is not a number") from None
+    return raw or None
+
+
+def config_files(conf_dir: Path = CONF_DIR, run_dir: Path = RUN_DIR) -> list[Path]:
+    """The files read, lowest priority first (missing ones are skipped by the parser)"""
+    drop_ins = sorted((conf_dir / "conf.d").glob("*.conf")) if (conf_dir / "conf.d").is_dir() else []
+    return [run_dir / "auto.conf", conf_dir / "ovirt-autoscaling.conf", *drop_ins]
+
+
+def _read(files: list[Path]) -> dict[tuple[str, str], str]:
+    """{(SECTION, key): raw value} of the files, later files override earlier ones"""
+    found = {}
+    for path in files:
+        parser = configparser.ConfigParser(interpolation=None)
+        if not parser.read(str(path), encoding="utf-8"):
+            continue
+        for section in parser.sections():
+            for key, value in parser[section].items():
+                found[(section.upper(), key.lower())] = value
+    return found
+
+
+def load(files: list[Path] | None = None, environ=None) -> dict[str, object]:
+    """Values of all options: defaults, then the files, then the environment"""
+    environ = os.environ if environ is None else environ
+    found = _read(config_files() if files is None else files)
+
+    known = {(o.section, o.key) for o in OPTIONS.values()}
+    for section, key in sorted(set(found) - known):
+        logger.warning(f"[config] Unknown option [{section}] {key} is ignored")
+
+    values = {}
+    for name, option in OPTIONS.items():
+        value = option.default
+        if (option.section, option.key) in found:
+            value = _convert(name, option, found[(option.section, option.key)])
+        env = environ.get(f"{ENV_PREFIX}{option.section}__{option.key.replace('-', '_').upper()}")
+        if env is not None:
+            value = _convert(name, option, env)
+        values[name] = value
+    return values
+
+
+globals().update(load())
+
+
+def missing_required() -> list[str]:
+    """Options without which the controller cannot talk to oVirt"""
+    required = ("OVIRT_URL", "OVIRT_USERNAME", "OVIRT_PASSWORD", "OVIRT_CA_FILE")
+    return [f"[{OPTIONS[name].section}] {OPTIONS[name].key}" for name in required if not globals()[name]]

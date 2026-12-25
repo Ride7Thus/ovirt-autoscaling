@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 
 import aiohttp
 
-import config
-from k8s_client import KubernetesClient
-from scaling_policy import RuleEval, is_mature, is_request_metric
+from ovirt_autoscaling import config
+from ovirt_autoscaling.k8s import KubernetesClient
+from ovirt_autoscaling.controller.policy import RuleEval, is_mature, is_request_metric
 
 logger = logging.getLogger(__name__)
 

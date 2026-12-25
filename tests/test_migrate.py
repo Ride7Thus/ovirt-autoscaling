@@ -5,22 +5,21 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-import config
-from db import migrate
+from ovirt_autoscaling import config
+from ovirt_autoscaling.db import migrate
 from tests.conftest import TEST_DATABASE_URL, requires_db
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def _migration(revision):
-    return next((ROOT / "alembic" / "versions").glob(f"{revision}_*.py"))
+    return next((ROOT / "ovirt_autoscaling" / "db" / "alembic" / "versions").glob(f"{revision}_*.py"))
 
 
 def test_created_objects_reads_upgrade_only():
@@ -48,9 +47,6 @@ def database(monkeypatch):
     asyncio.run(_execute(TEST_DATABASE_URL, f'CREATE DATABASE "{name}"'))
     url = make_url(TEST_DATABASE_URL).set(database=name).render_as_string(hide_password=False)
     monkeypatch.setattr(config, "DATABASE_URL", url)
-    monkeypatch.chdir(ROOT)
-    # alembic/env.py would load the logging setup of alembic.ini, which disables the loggers of other tests
-    monkeypatch.setattr("logging.config.fileConfig", lambda *args, **kwargs: None)
     yield url
     asyncio.run(_execute(TEST_DATABASE_URL, f'DROP DATABASE "{name}" WITH (FORCE)'))
 
@@ -60,13 +56,13 @@ def _state(url):
 
 
 def _head():
-    return ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
+    return ScriptDirectory.from_config(migrate.alembic_config()).get_current_head()
 
 
 @requires_db
 def test_unknown_revision_is_stamped_from_the_schema(database):
-    """lon2: a single initial migration generated on the host, with everything up to cbb4e00bd076"""
-    command.upgrade(Config("alembic.ini"), "cbb4e00bd076")
+    """1.x: a single initial migration generated on the host, with everything up to cbb4e00bd076"""
+    command.upgrade(migrate.alembic_config(), "cbb4e00bd076")
     asyncio.run(_execute(database, "UPDATE alembic_version SET version_num = '35c68715c330'"))
     migrate.migrate()
     tables, revisions = _state(database)
@@ -76,7 +72,7 @@ def test_unknown_revision_is_stamped_from_the_schema(database):
 
 @requires_db
 def test_tables_without_alembic_version(database):
-    command.upgrade(Config("alembic.ini"), "a2361c95bf4b")
+    command.upgrade(migrate.alembic_config(), "a2361c95bf4b")
     asyncio.run(_execute(database, "DROP TABLE alembic_version"))
     migrate.migrate()
     tables, revisions = _state(database)

@@ -7,8 +7,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
-from db.models import AutoScalingGroup, AutoScalingTimer, ClusterConfigurationProfile, Instance, ScalingRule
-from db.schemas import (
+from ovirt_autoscaling.db.models import AutoScalingGroup, AutoScalingTimer, ClusterConfigurationProfile, Instance, ScalingRule
+from ovirt_autoscaling.db.schemas import (
     AutoScalingGroupCreate,
     AutoScalingGroupUpdate,
     AutoScalingTimerUpdate,

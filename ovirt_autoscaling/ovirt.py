@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ovirtsdk4 as sdk
 import ovirtsdk4.types as types
 
-import config
+from ovirt_autoscaling import config
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,6 @@ class OVirtClient:
         # oVirt VM id -> VM name. VMs are never renamed, so entries stay valid until the VM is removed
         self._names: dict[str, str] = {}
         self._template_specs: dict[str, dict] = {}
-        self._template_disks: dict[str, list[str]] = {}
 
     # ---- connection ----
 
@@ -65,10 +64,10 @@ class OVirtClient:
         conn = getattr(self._local, "conn", None)
         if conn is None:
             conn = sdk.Connection(
-                url=config.OS_AUTH_URL,
-                username=config.OS_USERNAME,
-                password=config.OS_PASSWORD,
-                ca_file=config.OS_CACERT,
+                url=config.OVIRT_URL,
+                username=config.OVIRT_USERNAME,
+                password=config.OVIRT_PASSWORD,
+                ca_file=config.OVIRT_CA_FILE,
                 insecure=False,
                 timeout=config.OVIRT_REQUEST_TIMEOUT
             )
@@ -162,13 +161,16 @@ class OVirtClient:
 
     async def create_vm(self, name: str, template_id, cluster_id: str, cpu: int | None = None,
                         ram_gb: int | None = None):
-        """Create a VM from template. Returns the SDK Vm object"""
-        preallocated = config.OVIRT_DISK_PREALLOCATED
-        disk_ids = await self.get_template_disk_ids(template_id) if preallocated else None
-        spec = vm_spec(name, template_id, cluster_id, cpu, ram_gb, disk_ids)
+        """
+        Create a VM from template. Returns the SDK Vm object.
+
+        The disks are cloned with the format and allocation of the template disks.
+        """
+        specs = await self.get_template_specs(template_id)
+        spec = vm_spec(name, template_id, cluster_id, cpu, ram_gb, has_init=specs.get("has_init", False))
 
         def _add(conn):
-            return conn.system_service().vms_service().add(spec, clone=preallocated)
+            return conn.system_service().vms_service().add(spec, clone=True)
 
         try:
             # Not retried blindly: the first request may have created the VM
@@ -401,21 +403,16 @@ class OVirtClient:
         topo = tmpl.cpu.topology
         cpu_count = (topo.sockets or 1) * (topo.cores or 1) * (topo.threads or 1)
         ram_gb = tmpl.memory / (1024 ** 3)
-        return {"cpu": cpu_count, "ram_gb": ram_gb, "cluster_id": tmpl.cluster.id}
-
-    @staticmethod
-    def _get_template_disk_ids_sync(conn, template_id: str) -> list[str]:
-        service = conn.system_service().templates_service().template_service(str(template_id))
-        return [attachment.disk.id for attachment in service.disk_attachments_service().list()]
-
-    async def get_template_disk_ids(self, template_id) -> list[str]:
-        key = str(template_id)
-        if key not in self._template_disks:
-            self._template_disks[key] = await self._run(self._get_template_disk_ids_sync, key)
-        return self._template_disks[key]
+        return {
+            "cpu": cpu_count,
+            "ram_gb": ram_gb,
+            "cluster_id": tmpl.cluster.id,
+            # cloud-init / ignition / sysprep settings that new VMs inherit
+            "has_init": tmpl.initialization is not None,
+        }
 
     async def get_template_specs(self, template_id) -> dict:
-        """vCPUs, RAM (GiB) and cluster of a template; cached per process"""
+        """vCPUs, RAM (GiB), cluster and initialization of a template; cached per process"""
         key = str(template_id)
         if key not in self._template_specs:
             self._template_specs[key] = await self._run(self._get_template_sync, key)
@@ -428,7 +425,14 @@ class OVirtClient:
 
 
 def vm_spec(name: str, template_id, cluster_id: str, cpu: int | None = None, ram_gb: int | None = None,
-            disk_ids: list[str] | None = None) -> types.Vm:
+            has_init: bool = False) -> types.Vm:
+    """
+    The engine copies the initialization (cloud-init, ignition, sysprep) of the template into
+    the new VM and merges the one given here into it. Without it every VM would get the host
+    name of the template, so the VM name is set as host name and the SSH host keys are
+    regenerated. A template without initialization gets none: the VM would get a payload
+    it was not built for.
+    """
     fields = {
         "name": name,
         "template": types.Template(id=str(template_id)),
@@ -440,11 +444,8 @@ def vm_spec(name: str, template_id, cluster_id: str, cpu: int | None = None, ram
         memory = ram_gb * 1024 ** 3
         fields["memory"] = memory
         fields["memory_policy"] = types.MemoryPolicy(guaranteed=memory, max=memory)
-    if disk_ids:
-        fields["disk_attachments"] = [
-            types.DiskAttachment(disk=types.Disk(id=disk_id, format=types.DiskFormat.RAW, sparse=False))
-            for disk_id in disk_ids
-        ]
+    if has_init:
+        fields["initialization"] = types.Initialization(host_name=name, regenerate_ssh_keys=True)
     return types.Vm(**fields)
 
 

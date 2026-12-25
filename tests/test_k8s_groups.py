@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
-from db import crud
-from db.database import get_db
+from ovirt_autoscaling.db import crud
+from ovirt_autoscaling.db.database import get_db
 from tests.conftest import (
     FakeKubernetes,
     FakeMetrics,
@@ -26,7 +26,7 @@ def vm_name(group, inst):
 
 
 async def k8s_group(db, count, desired=None, **kwargs):
-    group = await make_group(db, desired=count if desired is None else desired, naming="dal2-vcluster-demo",
+    group = await make_group(db, desired=count if desired is None else desired, naming="vcluster-demo",
                              soft=False, kubernetes_node=True, **kwargs)
     instances = [await make_instance(db, group) for _ in range(count)]
     return group, instances
@@ -113,10 +113,35 @@ def test_scale_down_waits_when_the_nodes_cannot_be_checked():
     run_with_db(scenario)
 
 
+def test_draining_node_whose_drain_cannot_be_checked_waits_unless_its_vm_is_down():
+    async def scenario():
+        async with get_db() as db:
+            group, _ = await k8s_group(db, 0, desired=0, min_size=0)
+            running = await make_instance(db, group, status="terminating")
+            stopped = await make_instance(db, group, status="terminating")
+        ovirt = FakeOVirt()
+        name_vms(ovirt, group, [running, stopped])
+        ovirt.vms[str(stopped.instance_id)].status = "down"
+        k8s = FakeKubernetes()
+        k8s.error = ConnectionError("api down")
+        controller = make_controller(ovirt=ovirt, k8s=k8s)
+
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        assert ovirt.destroyed == [str(stopped.instance_id)]
+
+        k8s.error = None
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        assert ovirt.destroyed == [str(stopped.instance_id), str(running.instance_id)]
+
+    run_with_db(scenario)
+
+
 def test_vm_size_of_the_group_is_used_for_new_vms_and_the_profile_limit():
     async def scenario():
         async with get_db() as db:
-            group = await make_group(db, desired=3, cpu_max=16, ram_max=64, naming="dal2-vcluster-demo",
+            group = await make_group(db, desired=3, cpu_max=16, ram_max=64, naming="vcluster-demo",
                                      kubernetes_node=True, vm_cpu=8, vm_ram=16)
         controller = make_controller()
 
@@ -133,7 +158,7 @@ def test_vm_size_of_the_group_is_used_for_new_vms_and_the_profile_limit():
 def test_cancelled_drain_uncordons_the_node():
     async def scenario():
         async with get_db() as db:
-            group = await make_group(db, desired=2, naming="dal2-vcluster-demo", kubernetes_node=True)
+            group = await make_group(db, desired=2, naming="vcluster-demo", kubernetes_node=True)
             serving = await make_instance(db, group)
             draining = await make_instance(db, group, status="terminating")
         ovirt = FakeOVirt()

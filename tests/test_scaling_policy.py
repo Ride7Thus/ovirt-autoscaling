@@ -3,8 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import scaling_policy as policy
-from scaling_policy import RuleEval
+from ovirt_autoscaling.controller import policy
+from ovirt_autoscaling.controller.policy import RuleEval
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
