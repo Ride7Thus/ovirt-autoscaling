@@ -46,9 +46,12 @@ def db_setup_engine(args) -> int:
 
     engine_db = setup.read_engine_config(Path(args.engine_config))
     plan = setup.plan_engine(engine_db, config.CONF_DIR)
-    # a database on this host that is not run by its postgres user (e.g. in a container) is
-    # prepared by its administrator, as a remote one
-    by_psql = plan.local and host.user_ids("postgres") is not None
+    # a database on this host is prepared through psql as postgres if its server runs here (its
+    # socket); one in a container of its own is prepared by its administrator, as a remote one
+    by_psql = plan.local and host.user_ids("postgres") is not None and any(
+        host.path(f"{directory}/.s.PGSQL.{engine_db.port}").exists()
+        for directory in ("/run/postgresql", "/var/run/postgresql", "/tmp")
+    )
     if args.print_sql or not by_psql:
         # the SQL alone on stdout: `... | psql` applies it
         print(f"-- Run as a superuser in the database {engine_db.database} on {engine_db.host}:{engine_db.port}")

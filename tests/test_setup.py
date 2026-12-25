@@ -111,8 +111,8 @@ def test_print_sql_for_the_engine_database(tmp_path, monkeypatch, capsys):
 
 def test_local_engine_database_without_postgres_user_is_left_to_its_administrator(tmp_path, monkeypatch, capsys):
     """e.g. the database in a container of its own: only SQL on stdout, the configuration is written"""
-    root = fake_host(tmp_path / "host", monkeypatch)  # no postgres in its /etc/passwd
-    (root / "etc" / "passwd").write_text("root:x:0:0::/root:/bin/sh\n")
+    root = fake_host(tmp_path / "host", monkeypatch)  # a postgres user, but no server socket
+    (root / "etc" / "passwd").write_text("root:x:0:0::/root:/bin/sh\npostgres:x:26:26::/var/lib/pgsql:/bin/sh\n")
     conf = root / setup.ENGINE_DB_CONFIG.relative_to("/")
     conf.parent.mkdir(parents=True)
     conf.write_text(ENGINE_CONF)
