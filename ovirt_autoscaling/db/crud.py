@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timezone
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -287,6 +288,45 @@ async def request_instance_termination(db: AsyncSession, instance_id, mode: str,
     await db.commit()
     await db.refresh(inst)
     return inst
+
+async def set_desired_capacity(db: AsyncSession, group_id, desired: int, honor_cooldown: bool = False):
+    """
+    Like AWS SetDesiredCapacity: the controller then creates or drains instances. Returns the
+    group (None if it does not exist). Raises ValueError outside [min_size, max_size] and
+    Conflict for a group being deleted or, with honor_cooldown, one in its cooldown in the
+    direction of the change (the timer the scaling rules set). Nothing is written then.
+    """
+    group = (await db.execute(
+        select(AutoScalingGroup)
+        .where(AutoScalingGroup.id == group_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalars().first()
+    if group is None:
+        return None
+    if group.marked_for_deletion:
+        raise Conflict("The group is being deleted")
+    if not group.min_size <= desired <= group.max_size:
+        raise ValueError(
+            f"desired_capacity {desired} is outside [min_size {group.min_size}, max_size {group.max_size}]"
+        )
+
+    if honor_cooldown and desired != group.desired_capacity:
+        timer = (await db.execute(
+            select(AutoScalingTimer)
+            .where(AutoScalingTimer.group_id == group.id)
+            .execution_options(populate_existing=True)
+        )).scalars().first()
+        until = None
+        if timer is not None:
+            until = timer.not_before_down if desired < group.desired_capacity else timer.not_before_up
+        if until is not None and until > datetime.now(timezone.utc):
+            raise Conflict(f"The group is in its scaling cooldown until {until.isoformat()}")
+
+    group.desired_capacity = desired
+    await db.commit()
+    await db.refresh(group)
+    return group
 
 async def get_immediate_terminations(db: AsyncSession):
     """Instances whose immediate removal was requested via API"""

@@ -121,15 +121,53 @@ class PrometheusClient:
         return result
 
 
+class PrometheusSource:
+    """cpu / ram of the libvirt exporter; VMs are matched by their libvirt domain name"""
+
+    name = "prometheus"
+    min_evaluation_period = 1
+
+    def __init__(self, client: PrometheusClient | None = None):
+        self.client = client or PrometheusClient()
+
+    async def close(self):
+        await self.client.close()
+
+    async def average(self, metric: str, vms: dict[str, str], minutes: int) -> float:
+        """Average over all VMs ({VM id: name}); raises when there is no data"""
+        return await self.client.average(build_query(metric, list(vms.values()), minutes))
+
+    async def per_vm(self, metric: str, vms: dict[str, str], minutes: int) -> dict[str, float]:
+        """{VM id: value}; VMs without data are left out"""
+        query = build_query(metric, list(vms.values()), minutes, by_domain=True)
+        by_domain = await self.client.by_label(query, "domain")
+        return {vm_id: by_domain[name] for vm_id, name in vms.items() if name in by_domain}
+
+
+SOURCES = ("prometheus", "dwh")
+
+
+def make_source(name: str | None = None):
+    """The metrics source of [METRICS] source"""
+    name = (name or config.METRICS_SOURCE or "").lower()
+    if name == "prometheus":
+        return PrometheusSource()
+    if name == "dwh":
+        from ovirt_autoscaling.metrics.dwh import DwhSource
+
+        return DwhSource()
+    raise ValueError(f"[METRICS] source: '{name}' is not one of {', '.join(SOURCES)}")
+
+
 class MetricsAnalyzer:
-    def __init__(self, prometheus: PrometheusClient | None = None, kubernetes: KubernetesClient | None = None):
-        self.prometheus = prometheus or PrometheusClient()
+    def __init__(self, source=None, kubernetes: KubernetesClient | None = None):
+        self.source = source or make_source()
         self.kubernetes = kubernetes or KubernetesClient()
-        # Extra time for Prometheus to accumulate data for a fresh instance
+        # Extra time for the metrics source to accumulate data for a fresh instance
         self.maturity_buffer_minutes = config.METRICS_MATURITY_BUFFER_MINUTES
 
     async def close(self):
-        await self.prometheus.close()
+        await self.source.close()
         await self.kubernetes.close()
 
     async def analyze(self, group_name: str, rules, instances, vm_names: dict[str, str],
@@ -160,18 +198,22 @@ class MetricsAnalyzer:
                 results.append(RuleEval(rule, None))
                 continue
 
-            names = [vm_names[str(inst.instance_id)] for inst in mature if vm_names.get(str(inst.instance_id))]
-            if not names:
+            vms = {
+                str(inst.instance_id): vm_names[str(inst.instance_id)]
+                for inst in mature if vm_names.get(str(inst.instance_id))
+            }
+            if not vms:
                 logger.warning(f"[{group_name}] Could not resolve VM names for rule {rule.metric_name}")
                 results.append(RuleEval(rule, None))
                 continue
 
             logger.info(
-                f"[{group_name}] Rule '{rule.metric_name}': querying {len(names)} mature VMs "
-                f"(skipped {len(instances) - len(mature)} fresh) for evaluation_period={ep_min}min"
+                f"[{group_name}] Rule '{rule.metric_name}': querying {len(vms)} mature VMs "
+                f"(skipped {len(instances) - len(mature)} fresh) for evaluation_period={ep_min}min "
+                f"from {self.source.name}"
             )
             try:
-                value = await self.prometheus.average(build_query(rule.metric_name, names, ep_min))
+                value = await self.source.average(rule.metric_name, vms, ep_min)
             except Exception as e:
                 logger.error(f"[{group_name}] Error querying metric '{rule.metric_name}': {e}")
                 results.append(RuleEval(rule, None))
@@ -208,7 +250,7 @@ class MetricsAnalyzer:
 
     async def get_instance_loads(self, group_name: str, vm_names: dict[str, str], metric_name: str) -> dict[str, float]:
         """
-        Current load per instance: {oVirt VM id: percent}, one Prometheus query for all VMs.
+        Current load per instance: {oVirt VM id: percent}, one query for all VMs.
         Instances without data get 100% so they are not picked for removal first.
         """
         if not vm_names:
@@ -220,14 +262,13 @@ class MetricsAnalyzer:
                 logger.warning(f"[{group_name}] Failed to get per-node requests: {e}")
                 shares = {}
             return {instance_id: shares.get(name, 100.0) for instance_id, name in vm_names.items()}
-        query = build_query(metric_name, list(vm_names.values()), INSTANCE_LOAD_WINDOW_MINUTES, by_domain=True)
         try:
-            by_domain = await self.prometheus.by_label(query, "domain")
+            measured = await self.source.per_vm(metric_name, vm_names, INSTANCE_LOAD_WINDOW_MINUTES)
         except Exception as e:
             logger.warning(f"[{group_name}] Failed to get per-instance load: {e}")
-            by_domain = {}
+            measured = {}
 
-        loads = {instance_id: by_domain.get(name, 100.0) for instance_id, name in vm_names.items()}
+        loads = {instance_id: measured.get(instance_id, 100.0) for instance_id in vm_names}
         for instance_id, name in vm_names.items():
             logger.debug(f"[{group_name}] Instance {instance_id} ({name}): {loads[instance_id]:.1f}%")
         return loads

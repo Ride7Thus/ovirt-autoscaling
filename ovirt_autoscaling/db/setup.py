@@ -172,14 +172,21 @@ def existing_password(conf_dir: Path, role: str = ROLE) -> str | None:
     return parsed.password if parsed.username == role else None
 
 
+def render_url(url: URL | str) -> str:
+    url = make_url(url) if isinstance(url, str) else url
+    return url.render_as_string(hide_password=False)
+
+
 def write_database_conf(conf_dir: Path, url: URL | str, schema: str | None = None) -> Path:
     """conf.d/10-database.conf, readable by root and the service group only (it holds a password)"""
-    url = make_url(url) if isinstance(url, str) else url
-    lines = ["# Written by ovirt-autoscaling-setup db setup", "[DATABASE]",
-             f"url = {url.render_as_string(hide_password=False)}"]
+    lines = ["# Written by ovirt-autoscaling-setup db setup", "[DATABASE]", f"url = {render_url(url)}"]
     if schema:
         lines.append(f"schema = {schema}")
-    path = conf_path(conf_dir)
+    return write_private_conf(conf_path(conf_dir), lines)
+
+
+def write_private_conf(path: Path, lines: list[str]) -> Path:
+    """A conf.d file readable by root and the service group only (it may hold a password)"""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
     with os.fdopen(fd, "w", encoding="utf-8") as f:

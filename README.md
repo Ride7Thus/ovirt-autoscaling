@@ -6,16 +6,20 @@ background controller that keeps every group at the capacity it needs.
 - **API** (`ovirt_autoscaling/api`): groups, scaling rules, cluster profiles, instances. Used by
   the oVirt WebAdmin plugin (`ovirt-autoscaling-gui`).
 - **Controller** (`ovirt_autoscaling/controller`): every `[CONTROLLER] interval` seconds it
-  reconciles every group (only one controller per database is active, see *Leader lock*).
+  reconciles every group (only one controller per database is active, see *Leader lease*).
 
-Version 2.0 is being reworked: metrics from Prometheus or ovirt-dwh, scaling on demand or by
-metrics, lifecycle hooks and notifications, launch templates, instance refresh, load balancers
-of ovirt-provider-ovn, several databases and RPM/container packages.
+Version 2.0 is being reworked: lifecycle hooks and notifications, launch templates, instance
+refresh, load balancers of ovirt-provider-ovn and RPM/container packages are still to come.
 
 ## How a group is scaled
 
-`desired_capacity` is the single target. It is changed through the API and by the scaling
-rules; the controller makes the number of *serving* instances match it.
+`desired_capacity` is the single target; the controller makes the number of *serving*
+instances match it. Who changes it depends on the `scaling_mode` of the group:
+
+| `scaling_mode` | `desired_capacity` is changed by |
+|---|---|
+| `metrics` (default) | the scaling rules and the API |
+| `manual` | the API only (`set-desired-capacity`, e.g. from a scaler of your own); the rules of the group are kept but not evaluated |
 
 Each cycle, per group:
 
@@ -26,9 +30,11 @@ Each cycle, per group:
    *Removing a specific instance*).
 3. Drained instances are deleted (in the background).
 4. Serving instances are created or drained until they match `desired_capacity`.
-   A gap caused only by failed instances lowers `desired_capacity` instead of
-   retrying forever (at `min_size` a replacement is created).
-5. Scaling rules (decision logic: `ovirt_autoscaling/controller/policy.py`):
+   In the `metrics` mode a gap caused only by failed instances lowers `desired_capacity`
+   instead of retrying forever (at `min_size` a replacement is created; the rules raise it
+   again when the load needs it). In the `manual` mode `desired_capacity` is never lowered:
+   failed instances are replaced.
+5. Scaling rules, `metrics` mode only (decision logic: `ovirt_autoscaling/controller/policy.py`):
    - `>` / `>=` rules scale up by `adjustment_value` when the metric is above the
      threshold; with several triggered rules the largest adjustment wins. A scale-up is
      postponed by the rate limit and when instances still starting are expected to absorb
@@ -36,11 +42,34 @@ Each cycle, per group:
    - `<` / `<=` rules scale down by `adjustment_value` (hard scale-down).
    - A `>` rule whose metric is below `threshold / soft-scale-down-divisor` removes one
      instance (soft scale-down, if `soft_scale_down_enabled`).
-   - Scale-up always wins. A rule that could not be evaluated (Prometheus unreachable,
-     no mature instances, ...) blocks any scale-down: missing data is never read as 0% load.
+   - Scale-up always wins. A rule that could not be evaluated (metrics source unreachable,
+     no samples, no mature instances, ...) blocks any scale-down: missing data is never read
+     as 0% load.
    - Scale-down waits for the cooldown (`evaluation_period * scale-down-cooldown-factor`
      after the last scale action and after the last instance put in service) and for
      instances still starting.
+
+### Metrics
+
+The `cpu` and `ram` rules read the average load of the group's instances over the last
+`evaluation_period` minutes from the source in `[METRICS] source`; an instance counts once it
+has been in service for the whole period (+ `metrics-maturity-buffer-minutes`). `cpu_requests`
+and `ram_requests` come from Kubernetes (see below) whatever the source.
+
+| Source | Where from | Notes |
+|---|---|---|
+| `prometheus` (default) | libvirt exporter metrics in `[PROMETHEUS] url`, VMs matched by name | |
+| `dwh` | `ovirt_engine_history.vm_samples_history` (`cpu_usage_percent`, `memory_usage_percent`, as WebAdmin shows them), VMs matched by id; per VM averaged, then over the VMs | DWH stores a sample about once a minute: `evaluation_period` is at least 2 (the API refuses less, older rules are read over 2 minutes). Needs ovirt-engine-dwh installed and running |
+
+`ovirt-autoscaling-setup metrics --dwh` reads the DWH database address that engine-setup wrote
+for the engine (`/etc/ovirt-engine/engine.conf.d/10-setup-dwh-database.conf`), tries a query
+and writes `[METRICS]` and `[DWH]` to `conf.d/20-metrics.conf` (mode 0640); `--dwh-url` takes
+another address. `metrics --prometheus URL` switches back. Restart the service afterwards.
+
+The same source ranks the instances by their load over the last 3 minutes when the group
+shrinks; an instance without data counts as fully loaded.
+
+### Removing instances
 
 Removing an instance is a two-phase drain: the instance with the lowest load is taken out of
 service and marked `terminating`, and it is deleted in a later cycle once drained. A
@@ -169,8 +198,11 @@ url = http://prometheus.example.com:9090
 | `OVIRT` | `shutdown-retries` / `shutdown-timeout` | `3` / `60` | Graceful shutdown attempts / seconds each, then force stop |
 | `OVIRT` | `connections` | `4` | Parallel oVirt API connections (one per worker thread) |
 | `OVIRT` | `request-timeout` | `120` | Seconds per oVirt API request |
+| `METRICS` | `source` | `prometheus` | Where `cpu` / `ram` come from: `prometheus` or `dwh` (see *Metrics*) |
 | `PROMETHEUS` | `url` | `http://localhost:9090` | Prometheus with libvirt exporter metrics |
 | `PROMETHEUS` | `timeout` | `10` | Seconds per query |
+| `DWH` | `url` | — | PostgreSQL URL of the DWH database `ovirt_engine_history`; written by `setup metrics --dwh` |
+| `DWH` | `timeout` | `10` | Seconds per query and per connection attempt |
 | `KUBERNETES` | `api-url`, `token` | — | Kubernetes API and ServiceAccount token for `kubernetes_node` groups |
 | `KUBERNETES` | `ca-data` | — | Base64 PEM of the cluster CA, as `certificate-authority-data` in a kubeconfig; the system CAs without it |
 | `KUBERNETES` | `timeout` | `10` | Seconds per Kubernetes API request |
@@ -247,7 +279,19 @@ new leader resumes it.
 - Rules: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
   `evaluation_period` and `adjustment_value` > 0, `threshold` in (0, 100].
 - Groups: `min_size <= max_size`, sizes >= 0; `desired_capacity` is clamped by the controller.
-  `tags` is a map of strings (keys up to 128 characters, values up to 256).
+  `scaling_mode` is `metrics` or `manual`. `tags` is a map of strings (keys up to 128
+  characters, values up to 256).
+
+### Setting the desired capacity
+
+`POST /autoscaling_groups/{id}/set-desired-capacity` with
+`{"desired_capacity": 5, "honor_cooldown": false}`, like AWS SetDesiredCapacity: the active
+controller creates or drains instances to match within a cycle.
+
+- 422 outside `[min_size, max_size]`; 409 for a group being deleted.
+- `honor_cooldown: true` refuses (409) a change in the direction the group is in its cooldown
+  for (the timer a scaling rule set after it scaled); by default the cooldown is ignored.
+- In the `metrics` mode the rules may change it again on the next cycles.
 
 ### Removing a specific instance
 

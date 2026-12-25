@@ -65,9 +65,14 @@ def _options() -> dict[str, Option]:
         "OVIRT_CONNECTIONS": o("OVIRT", "connections", 4, int),
         "OVIRT_REQUEST_TIMEOUT": o("OVIRT", "request-timeout", 120, int),
 
-        # --- Prometheus ---
+        # --- Metrics of the cpu / ram rules ---
+        # prometheus (libvirt exporter) or dwh (ovirt_engine_history.vm_samples_history)
+        "METRICS_SOURCE": o("METRICS", "source", "prometheus"),
         "PROMETHEUS_URL": o("PROMETHEUS", "url", "http://localhost:9090"),
         "PROMETHEUS_TIMEOUT": o("PROMETHEUS", "timeout", 10, int),
+        # PostgreSQL URL of the DWH database (ovirt_engine_history); written by `setup metrics --dwh`
+        "DWH_URL": o("DWH", "url", None),
+        "DWH_TIMEOUT": o("DWH", "timeout", 10, int),
 
         # --- Kubernetes (groups of Kubernetes nodes) ---
         "K8S_API_URL": o("KUBERNETES", "api-url", None),

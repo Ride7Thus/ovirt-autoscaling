@@ -26,6 +26,7 @@ from ovirt_autoscaling.db.crud import (
     list_instances,
     mark_autoscaling_group_for_deletion,
     request_instance_termination,
+    set_desired_capacity,
     update_autoscaling_group,
     update_cluster_configuration_profile,
     update_instance,
@@ -47,9 +48,11 @@ from ovirt_autoscaling.db.schemas import (
     ScalingRuleCreate,
     ScalingRuleResponse,
     ScalingRuleUpdate,
+    SetDesiredCapacity,
     NULLABLE_GROUP_FIELDS,
     check_min_max,
 )
+from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
 
 logging.basicConfig(
@@ -160,8 +163,45 @@ async def api_delete_autoscaling_group(group_id: uuid.UUID, db: AsyncSession = D
         raise HTTPException(status_code=404, detail="AutoScalingGroup not found")
     return sa
 
+@app.post(
+    "/autoscaling_groups/{group_id}/set-desired-capacity",
+    response_model=AutoScalingGroupResponse
+)
+async def api_set_desired_capacity(
+    group_id: uuid.UUID,
+    payload: SetDesiredCapacity,
+    db: AsyncSession = Depends(get_session)
+):
+    """
+    Set desired_capacity, like AWS SetDesiredCapacity: the active controller creates or
+    drains instances to match. In the 'metrics' scaling mode the rules may change it again.
+
+    - 422: outside [min_size, max_size]
+    - 409: the group is being deleted, or honor_cooldown=true and the group is in its
+      scaling cooldown in the direction of the change
+    """
+    try:
+        group = await set_desired_capacity(db, group_id, payload.desired_capacity, payload.honor_cooldown)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not group:
+        raise HTTPException(status_code=404, detail="AutoScalingGroup not found")
+    return group
+
 
 # ---- ScalingRule Endpoints ----
+
+def check_rule_window(metric_name: str, evaluation_period: int) -> None:
+    """The metrics source needs a window of a few samples (DWH samples about once a minute)"""
+    minimum = controller.metrics.source.min_evaluation_period
+    if not is_request_metric(metric_name) and evaluation_period < minimum:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"evaluation_period must be at least {minimum} minutes with the "
+                   f"{controller.metrics.source.name} metrics source",
+        )
 
 @app.post(
     "/scaling_rules",
@@ -171,6 +211,7 @@ async def api_delete_autoscaling_group(group_id: uuid.UUID, db: AsyncSession = D
 async def api_create_scaling_rule(payload: ScalingRuleCreate, db: AsyncSession = Depends(get_session)):
     if not await get_autoscaling_group(db, payload.autoscaling_group_id):
         raise HTTPException(status_code=404, detail="AutoScalingGroup not found")
+    check_rule_window(payload.metric_name, payload.evaluation_period)
     return await create_scaling_rule(db, payload.model_dump())
 
 @app.get(
@@ -207,6 +248,11 @@ async def api_update_scaling_rule(
     payload: ScalingRuleUpdate,
     db: AsyncSession = Depends(get_session)
 ):
+    current = await get_scaling_rule(db, rule_id)
+    if not current:
+        raise HTTPException(status_code=404, detail="ScalingRule not found")
+    check_rule_window(payload.metric_name or current.metric_name,
+                      payload.evaluation_period or current.evaluation_period)
     sa = await update_scaling_rule(db, rule_id, payload.model_dump(exclude_none=True))
     if not sa:
         raise HTTPException(status_code=404, detail="ScalingRule not found")

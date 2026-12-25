@@ -189,6 +189,91 @@ def test_drained_instance_returns_to_service_when_capacity_is_needed():
     run_with_db(scenario)
 
 
+SIGNALS = {
+    # name: (rule operator, threshold, metric value, desired_capacity after one cycle in the 'metrics' mode)
+    "load above a '>' rule": (">", 70, 95.0, 4),
+    "load far below a '>' rule (soft scale-down)": (">", 70, 2.0, 2),
+    "load below a '<' rule": ("<", 20, 10.0, 2),
+    "load between the thresholds": (">", 70, 50.0, 3),
+    "no data": (">", 70, None, 3),
+}
+
+
+@pytest.mark.parametrize("mode", ["metrics", "manual"])
+@pytest.mark.parametrize("signal", list(SIGNALS))
+def test_scaling_mode_decides_whether_rules_change_the_desired_capacity(mode, signal):
+    operator, threshold, value, desired_with_rules = SIGNALS[signal]
+
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=3, scaling_mode=mode)
+            await make_rule(db, group, "cpu", operator, threshold)
+            instances = [await make_instance(db, group) for _ in range(3)]
+
+        controller = make_controller(metrics=FakeMetrics({"cpu": value}))
+        name_vms(controller.ovirt, group, instances)
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+
+        group, current = await load(group.id)
+        expected = desired_with_rules if mode == "metrics" else 3
+        assert group.desired_capacity == expected
+        assert len([i for i in current if i.status != "terminating"]) == expected
+        if mode == "manual":
+            assert controller.ovirt.created == [] and statuses(current) == ["up", "up", "up"]
+
+    run_with_db(scenario)
+
+
+@pytest.mark.parametrize("mode, desired, created", [("metrics", 2, 0), ("manual", 3, 1)])
+def test_failed_instance_lowers_desired_capacity_only_in_the_metrics_mode(mode, desired, created):
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, min_size=1, desired=3, scaling_mode=mode)
+            for _ in range(2):
+                await make_instance(db, group)
+            await make_instance(db, group, status="failed", provisioned=False)
+
+        controller = make_controller(metrics=FakeMetrics())
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+
+        group, _ = await load(group.id)
+        assert group.desired_capacity == desired
+        assert len(controller.ovirt.created) == created
+
+    run_with_db(scenario)
+
+
+def test_manual_group_follows_set_desired_capacity():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, min_size=0, desired=1, scaling_mode="manual")
+            await make_rule(db, group, "cpu", ">", 70)
+
+        controller = make_controller(metrics=FakeMetrics({"cpu": 99.0}))
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        group, instances = await load(group.id)
+        assert group.desired_capacity == 1 and len(instances) == 1
+
+        async with get_db() as db:
+            await crud.set_desired_capacity(db, group.id, 3)
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        group, instances = await load(group.id)
+        assert group.desired_capacity == 3 and statuses(instances) == ["up", "up", "up"]
+
+        async with get_db() as db:
+            await crud.set_desired_capacity(db, group.id, 0)
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        group, instances = await load(group.id)
+        assert statuses(instances) == ["terminating"] * 3
+
+    run_with_db(scenario)
+
+
 def test_failed_start_marks_instance_failed():
     async def scenario():
         async with get_db() as db:

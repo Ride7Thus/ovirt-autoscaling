@@ -54,6 +54,8 @@ class AutoScalingGroup(Base):
     name = Column(Str(), nullable=False)
     template_id = Column(Uuid, nullable=False)
     marked_for_deletion = Column(Boolean, nullable=False, default=False)
+    # 'metrics': the scaling rules change desired_capacity; 'manual': only the API does
+    scaling_mode = Column(Str(), nullable=False, default="metrics", server_default="metrics")
     # Free-form key/value labels of the group (passed on to hooks and VM metadata)
     tags = Column(JSON, nullable=False, default=dict)
     soft_scale_down_enabled = Column(Boolean, nullable=False, default=True)

@@ -19,6 +19,15 @@ def is_request_metric(metric_name: str) -> bool:
     return metric_name in REQUEST_METRICS
 
 
+MANUAL = "manual"
+METRICS = "metrics"
+
+
+def rules_apply(scaling_mode: str | None) -> bool:
+    """Scaling rules change desired_capacity in the 'metrics' mode only"""
+    return (scaling_mode or METRICS) == METRICS
+
+
 def load_metric(kubernetes_node: bool, metric_name: str = "cpu") -> str:
     if kubernetes_node and not is_request_metric(metric_name):
         return "cpu_requests"
@@ -223,13 +232,18 @@ class ScaleOutPlan:
     evaluate_rules: bool = False
 
 
-def plan_scale_out(gap: int, failed_count: int, min_size: int, serving_count: int, desired: int) -> ScaleOutPlan:
+def plan_scale_out(gap: int, failed_count: int, min_size: int, serving_count: int, desired: int,
+                   keep_desired: bool = False) -> ScaleOutPlan:
     """
     Fewer serving instances than desired.
     If the gap is entirely caused by failed instances, lower desired (down to min_size)
     instead of retrying forever; at min_size create a replacement. Otherwise create
     the genuine part of the gap.
+    keep_desired (manual scaling mode): desired_capacity is the operator's, never lowered,
+    so replacements of failed instances are created, as AWS does.
     """
+    if keep_desired:
+        return ScaleOutPlan(create=gap)
     if gap <= failed_count:
         new_desired = max(min_size, serving_count)
         if new_desired == desired:

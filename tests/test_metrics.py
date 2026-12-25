@@ -6,7 +6,13 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from ovirt_autoscaling.metrics.service import MetricsAnalyzer, PrometheusClient, build_query, domain_matcher
+from ovirt_autoscaling.metrics.service import (
+    MetricsAnalyzer,
+    PrometheusClient,
+    PrometheusSource,
+    build_query,
+    domain_matcher,
+)
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -110,6 +116,10 @@ class FakePrometheus:
         return self.by_domain
 
 
+def prometheus_analyzer(prometheus, kubernetes=None):
+    return MetricsAnalyzer(PrometheusSource(prometheus), kubernetes or FakeKubernetesShares())
+
+
 def rule(metric="cpu", ep=3):
     return SimpleNamespace(metric_name=metric, comparison_operator=">", threshold=70, evaluation_period=ep)
 
@@ -119,14 +129,14 @@ def instance(iid, minutes_ago):
 
 
 def test_analyze_returns_none_when_prometheus_fails():
-    analyzer = MetricsAnalyzer(FakePrometheus(error=ConnectionError("down")))
+    analyzer = prometheus_analyzer(FakePrometheus(error=ConnectionError("down")))
     result = asyncio.run(analyzer.analyze("g", [rule()], [instance("i1", 60)], {"i1": "vm-1"}, NOW))
     assert result[0].value is None and not result[0].triggered
 
 
 def test_analyze_uses_only_mature_instances():
     prometheus = FakePrometheus(value=80.0)
-    analyzer = MetricsAnalyzer(prometheus)
+    analyzer = prometheus_analyzer(prometheus)
     instances = [instance("old", 60), instance("fresh", 2)]
     result = asyncio.run(analyzer.analyze("g", [rule(ep=3)], instances, {"old": "vm-old", "fresh": "vm-fresh"}, NOW))
     assert result[0].value == 80.0 and result[0].triggered
@@ -134,17 +144,17 @@ def test_analyze_uses_only_mature_instances():
 
 
 def test_analyze_without_mature_instances_or_names_has_no_data():
-    analyzer = MetricsAnalyzer(FakePrometheus(value=1.0))
+    analyzer = prometheus_analyzer(FakePrometheus(value=1.0))
     assert asyncio.run(analyzer.analyze("g", [rule()], [instance("i1", 1)], {"i1": "vm"}, NOW))[0].value is None
     assert asyncio.run(analyzer.analyze("g", [rule()], [instance("i1", 60)], {}, NOW))[0].value is None
 
 
 def test_instance_loads_single_query_with_safe_default():
-    analyzer = MetricsAnalyzer(FakePrometheus(by_domain={"vm-1": 12.5}))
+    analyzer = prometheus_analyzer(FakePrometheus(by_domain={"vm-1": 12.5}))
     loads = asyncio.run(analyzer.get_instance_loads("g", {"i1": "vm-1", "i2": "vm-2"}, "cpu"))
     assert loads == {"i1": 12.5, "i2": 100.0}
 
-    analyzer = MetricsAnalyzer(FakePrometheus(error=ConnectionError("down")))
+    analyzer = prometheus_analyzer(FakePrometheus(error=ConnectionError("down")))
     assert asyncio.run(analyzer.get_instance_loads("g", {"i1": "vm-1"}, "cpu")) == {"i1": 100.0}
 
 
@@ -172,7 +182,7 @@ class FakeKubernetesShares:
 
 def test_request_rules_use_all_provisioned_nodes():
     kubernetes = FakeKubernetesShares(share=85.0)
-    analyzer = MetricsAnalyzer(FakePrometheus(value=1.0), kubernetes)
+    analyzer = prometheus_analyzer(FakePrometheus(value=1.0), kubernetes)
     instances = [instance("old", 60), instance("fresh", 1)]
     result = asyncio.run(analyzer.analyze(
         "g", [rule("cpu_requests", ep=3)], instances, {"old": "node-old", "fresh": "node-fresh"}, NOW
@@ -183,15 +193,15 @@ def test_request_rules_use_all_provisioned_nodes():
 
 def test_request_rules_without_nodes_or_api_have_no_data():
     for kubernetes in (FakeKubernetesShares(share=None), FakeKubernetesShares(error=ConnectionError("down"))):
-        analyzer = MetricsAnalyzer(FakePrometheus(value=1.0), kubernetes)
+        analyzer = prometheus_analyzer(FakePrometheus(value=1.0), kubernetes)
         result = asyncio.run(analyzer.analyze("g", [rule("ram_requests")], [instance("i1", 60)], {"i1": "n1"}, NOW))
         assert result[0].value is None
 
 
 def test_node_loads_from_requests():
-    analyzer = MetricsAnalyzer(FakePrometheus(), FakeKubernetesShares(shares={"n1": 30.0}))
+    analyzer = prometheus_analyzer(FakePrometheus(), FakeKubernetesShares(shares={"n1": 30.0}))
     loads = asyncio.run(analyzer.get_instance_loads("g", {"i1": "n1", "i2": "n2"}, "cpu_requests"))
     assert loads == {"i1": 30.0, "i2": 100.0}
 
-    analyzer = MetricsAnalyzer(FakePrometheus(), FakeKubernetesShares(error=ConnectionError("down")))
+    analyzer = prometheus_analyzer(FakePrometheus(), FakeKubernetesShares(error=ConnectionError("down")))
     assert asyncio.run(analyzer.get_instance_loads("g", {"i1": "n1"}, "ram_requests")) == {"i1": 100.0}

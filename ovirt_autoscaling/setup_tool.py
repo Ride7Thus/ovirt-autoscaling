@@ -5,8 +5,11 @@
     ovirt-autoscaling-setup db setup --url URL         a database of its own (postgresql, mariadb, mysql, sqlite)
     ovirt-autoscaling-setup db upgrade                 bring the database to the newest migration
     ovirt-autoscaling-setup db import --from URL       copy the data of a 1.x database
+    ovirt-autoscaling-setup metrics --dwh              cpu / ram of the VMs from oVirt DWH
+    ovirt-autoscaling-setup metrics --prometheus URL   cpu / ram from Prometheus (libvirt exporter)
 
-`db setup` writes conf.d/10-database.conf and applies the migrations.
+`db setup` writes conf.d/10-database.conf and applies the migrations; `metrics` writes
+conf.d/20-metrics.conf.
 """
 import argparse
 import asyncio
@@ -88,6 +91,47 @@ def db_import(args) -> int:
     return 0
 
 
+METRICS_CONF_NAME = "20-metrics.conf"
+
+
+async def _check_dwh(url) -> None:
+    from ovirt_autoscaling.metrics.dwh import DwhSource
+
+    source = DwhSource(url)
+    try:
+        await source.check()
+    finally:
+        await source.close()
+
+
+def metrics_setup(args) -> int:
+    from ovirt_autoscaling.db import setup
+
+    if args.prometheus:
+        lines = ["[METRICS]", "source = prometheus", "", "[PROMETHEUS]", f"url = {args.prometheus}"]
+    else:
+        if args.dwh_url:
+            url = args.dwh_url
+        else:
+            from ovirt_autoscaling.metrics.dwh import dwh_url, read_dwh_config
+
+            url = dwh_url(read_dwh_config([args.dwh_config]) if args.dwh_config else read_dwh_config())
+        if not args.no_check:
+            try:
+                asyncio.run(_check_dwh(url))
+            except Exception as e:
+                raise setup.SetupError(f"Cannot read vm_samples_history of the DWH database: {e}") from None
+        lines = ["[METRICS]", "source = dwh", "", "[DWH]", f"url = {setup.render_url(url)}"]
+
+    path = setup.write_private_conf(config.CONF_DIR / "conf.d" / METRICS_CONF_NAME,
+                                    ["# Written by ovirt-autoscaling-setup metrics", *lines])
+    print(f"Wrote {path}; restart ovirt-autoscaling to use it")
+    if any(name.startswith(("OVIRT_AUTOSCALING__METRICS__", "OVIRT_AUTOSCALING__DWH__")) for name in os.environ):
+        print("Note: OVIRT_AUTOSCALING__METRICS__* / __DWH__* in the environment override the file just written",
+              file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ovirt-autoscaling-setup", description=__doc__.split("\n")[1])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -109,11 +153,23 @@ def main(argv: list[str] | None = None) -> int:
     imp.add_argument("--from", dest="source", required=True, help="URL of the 1.x database (PostgreSQL)")
     imp.add_argument("--dry-run", action="store_true", help="read and check only, write nothing")
 
+    metrics = commands.add_parser("metrics", help="choose where the cpu / ram of the VMs come from")
+    source = metrics.add_mutually_exclusive_group(required=True)
+    source.add_argument("--dwh", action="store_true", help="oVirt DWH (ovirt_engine_history.vm_samples_history)")
+    source.add_argument("--prometheus", metavar="URL", help="Prometheus with the libvirt exporter metrics")
+    metrics.add_argument("--dwh-url", help="with --dwh: PostgreSQL URL of the DWH database "
+                         "(default: from the engine's 10-setup-dwh-database.conf)")
+    metrics.add_argument("--dwh-config", help="with --dwh: DWH database configuration written by engine-setup "
+                         "(default /etc/ovirt-engine/engine.conf.d/10-setup-dwh-database.conf)")
+    metrics.add_argument("--no-check", action="store_true", help="with --dwh: do not try the database first")
+
     args = parser.parse_args(argv)
     from ovirt_autoscaling.db.importer import ImportFailed
     from ovirt_autoscaling.db.setup import ENGINE_DB_CONFIG, SetupError
 
     try:
+        if args.command == "metrics":
+            return metrics_setup(args)
         if args.db_command == "setup" and args.engine:
             args.engine_config = args.engine_config or str(ENGINE_DB_CONFIG)
             return db_setup_engine(args)

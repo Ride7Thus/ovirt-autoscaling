@@ -46,6 +46,7 @@ def upgrade() -> None:
         sa.Column('name', Str(), nullable=False),
         sa.Column('template_id', Uuid(), nullable=False),
         sa.Column('marked_for_deletion', sa.Boolean(), nullable=False),
+        sa.Column('scaling_mode', Str(), server_default='metrics', nullable=False),
         sa.Column('tags', sa.JSON(), nullable=False),
         sa.Column('soft_scale_down_enabled', sa.Boolean(), nullable=False),
         sa.Column('kubernetes_node', sa.Boolean(), nullable=False),

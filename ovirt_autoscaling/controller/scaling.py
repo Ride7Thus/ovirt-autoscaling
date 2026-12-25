@@ -359,7 +359,7 @@ class ScalingController:
           2. when more capacity is needed, cancel drains in progress first
           3. delete drained instances that have become idle
           4. create / drain instances so that serving instances == desired_capacity
-          5. evaluate scaling rules (they change desired_capacity)
+          5. evaluate scaling rules (they change desired_capacity), in the 'metrics' mode only
         """
         logger.info(f"[{group.name}] Starting evaluate_and_scale")
 
@@ -397,10 +397,14 @@ class ScalingController:
         if state.serving_count < group.desired_capacity:
             gap = group.desired_capacity - state.serving_count
             failed_count = len(state.failed)
-            plan = policy.plan_scale_out(gap, failed_count, group.min_size, state.serving_count, group.desired_capacity)
+            manual = not policy.rules_apply(group.scaling_mode)
+            plan = policy.plan_scale_out(gap, failed_count, group.min_size, state.serving_count, group.desired_capacity,
+                                         keep_desired=manual)
 
             if plan.create:
-                if gap <= failed_count:
+                if manual:
+                    logger.info(f"[{group.name}] Reconcile: gap={gap} (manual mode), creating instances")
+                elif gap <= failed_count:
                     logger.warning(
                         f"[{group.name}] Reconcile: gap={gap} caused by {failed_count} failed instance(s), "
                         f"desired already at min_size={group.min_size}. Creating replacement."
@@ -432,6 +436,9 @@ class ScalingController:
             await self._start_drain(db, group, state, excess, metric_name=policy.load_metric(group.kubernetes_node))
             return
 
+        if not policy.rules_apply(group.scaling_mode):
+            logger.debug(f"[{group.name}] Scaling mode {group.scaling_mode}: scaling rules are not evaluated")
+            return
         await self._evaluate_rules(db, group, state, capacity_limit, profile_limit)
 
     async def _evaluate_rules(self, db, group, state: GroupState, capacity_limit: int, profile_limit: int | None):

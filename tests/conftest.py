@@ -64,7 +64,7 @@ def run_with_db(scenario):
 
 async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners", kubernetes_node=False,
-                     vm_cpu=None, vm_ram=None):
+                     vm_cpu=None, vm_ram=None, scaling_mode="metrics"):
     profile = await crud.create_cluster_configuration_profile(db, {"cpu_max": cpu_max, "ram_max": ram_max})
     return await crud.create_autoscaling_group(db, {
         "name": name,
@@ -74,6 +74,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "max_size": max_size,
         "desired_capacity": desired,
         "naming_template": naming,
+        "scaling_mode": scaling_mode,
         "tags": {"team": "ci"},
         "soft_scale_down_enabled": soft,
         "kubernetes_node": kubernetes_node,

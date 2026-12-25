@@ -4,12 +4,14 @@ from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-# Metrics the controller knows how to query (see metrics_service.py)
+# cpu / ram come from the metrics source (Prometheus or DWH), *_requests from Kubernetes
 MetricName = Literal["cpu", "ram", "cpu_requests", "ram_requests"]
 # '>' / '>=' rules scale up, '<' / '<=' rules scale down
 ComparisonOperator = Literal[">", ">=", "<", "<="]
 # Removal requested via API: delete once idle / right away
 TerminationMode = Literal["drain", "immediate"]
+# metrics: the scaling rules change desired_capacity; manual: only the API does
+ScalingMode = Literal["manual", "metrics"]
 
 
 NULLABLE_GROUP_FIELDS = {"vm_cpu", "vm_ram"}
@@ -71,6 +73,7 @@ class AutoScalingGroupBase(BaseModel):
     max_size: int
     desired_capacity: int
     naming_template: str
+    scaling_mode: ScalingMode = "metrics"
     tags: Tags = Field(default_factory=dict)
     soft_scale_down_enabled: bool = True
     kubernetes_node: bool = False
@@ -102,6 +105,7 @@ class AutoScalingGroupUpdate(BaseModel):
     max_size: Optional[int] = Field(default=None, ge=0)
     desired_capacity: Optional[int] = Field(default=None, ge=0)
     naming_template: Optional[str] = Field(default=None, min_length=1)
+    scaling_mode: Optional[ScalingMode] = None
     tags: Optional[Tags] = None
     soft_scale_down_enabled: Optional[bool] = None
     kubernetes_node: Optional[bool] = None
@@ -121,6 +125,14 @@ class AutoScalingGroupResponse(AutoScalingGroupBase):
     marked_for_deletion: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class SetDesiredCapacity(BaseModel):
+    """Like AWS SetDesiredCapacity"""
+    desired_capacity: int = Field(ge=0, description="Within [min_size, max_size]")
+    honor_cooldown: bool = Field(
+        default=False, description="Refuse (409) while the group is in its scaling cooldown"
+    )
 
 
 class InstanceBase(BaseModel):

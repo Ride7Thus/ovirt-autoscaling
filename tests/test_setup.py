@@ -106,6 +106,44 @@ def test_print_sql_for_the_engine_database(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "etc" / "conf.d").exists()
 
 
+def test_metrics_setup_writes_the_source(tmp_path, monkeypatch, capsys):
+    from tests.test_dwh import DWH_CONF
+
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path / "etc")
+    written = tmp_path / "etc" / "conf.d" / "20-metrics.conf"
+
+    assert setup_tool.main(["metrics", "--prometheus", "http://prometheus:9090"]) == 0
+    values = config.load([written], environ={})
+    assert (values["METRICS_SOURCE"], values["PROMETHEUS_URL"]) == ("prometheus", "http://prometheus:9090")
+
+    dwh_conf = tmp_path / "10-setup-dwh-database.conf"
+    dwh_conf.write_text(DWH_CONF)
+    assert setup_tool.main(["metrics", "--dwh", "--dwh-config", str(dwh_conf), "--no-check"]) == 0
+    values = config.load([written], environ={})
+    assert values["METRICS_SOURCE"] == "dwh"
+    url = make_url(values["DWH_URL"])
+    assert (url.username, url.password, url.host) == ("ovirt_engine_history", "p:ss", "dwh.example.com")
+    assert stat.S_IMODE(written.stat().st_mode) == 0o640
+
+    assert setup_tool.main(["metrics", "--dwh", "--dwh-config", str(tmp_path / "none.conf")]) == 1
+    assert "is DWH installed" in capsys.readouterr().err
+
+
+@requires_postgres
+def test_metrics_setup_checks_the_dwh_database_first(new_database, tmp_path, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path)
+    url = new_database()  # no vm_samples_history
+    assert setup_tool.main(["metrics", "--dwh", "--dwh-url", url]) == 1
+    assert "Cannot read vm_samples_history" in capsys.readouterr().err
+    assert not (tmp_path / "conf.d" / "20-metrics.conf").exists()
+
+    from tests.test_dwh import SAMPLES_DDL
+
+    asyncio.run(_execute(url, SAMPLES_DDL))
+    assert setup_tool.main(["metrics", "--dwh", "--dwh-url", url]) == 0
+    assert config.load([tmp_path / "conf.d" / "20-metrics.conf"], environ={})["DWH_URL"] == url
+
+
 async def _run_script(url, sql):
     """A multi-statement script as psql runs it (simple query protocol), as the test superuser"""
     import asyncpg
