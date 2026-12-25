@@ -1,12 +1,15 @@
-"""Controller scenarios against a real Postgres; oVirt, Prometheus and Kubernetes are faked."""
+"""Controller scenarios against a real database; oVirt, Prometheus and Kubernetes are faked."""
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import update
 
 from ovirt_autoscaling.db import crud
 from ovirt_autoscaling.db.database import get_db
+from ovirt_autoscaling.db.models import ControllerLease
+from ovirt_autoscaling.db.types import db_ago
 from tests.conftest import (
     FakeMetrics,
     FakeOVirt,
@@ -435,18 +438,63 @@ def test_immediate_removal_stored_by_standby_is_done_by_leader():
     run_with_db(scenario)
 
 
-def test_lost_leadership_cancels_work_in_progress():
+async def expire_lease():
+    """As if the lease ran out: its holder did not renew it in time"""
+    async with get_db() as db:
+        await db.execute(update(ControllerLease).values(expires_at=db_ago(1)))
+        await db.commit()
+
+
+def test_only_one_controller_holds_the_lease_and_a_standby_takes_over_when_it_expires():
     async def scenario():
-        old_leader, new_leader = make_controller(), make_controller()
-        assert await new_leader._ensure_leader()
+        first, second = make_controller(), make_controller()
+        assert await first._ensure_leader()
+        assert not await second._ensure_leader()
+        assert await first._ensure_leader()  # renewal
+        assert not await second._ensure_leader()
 
-        # the old leader lost the connection holding its lock and the new one took over
-        old_leader.is_leader, old_leader._lost_leadership = True, True
-        work = old_leader._spawn(asyncio.sleep(3600), "work")
-        assert not await old_leader._ensure_leader()
-        assert work.cancelled() and not old_leader.is_leader
+        await expire_lease()
+        assert await second._ensure_leader()
+        async with get_db() as db:
+            assert (await crud.get_lease(db, "controller")).holder == second.holder
 
-        await new_leader._release_leadership()
-        await old_leader._release_leadership()
+        # the old leader learns it at its next renewal and cancels its work in progress
+        work = first._spawn(asyncio.sleep(3600), "work")
+        assert not await first._ensure_leader()
+        await asyncio.sleep(0)
+        assert work.cancelled() and not first.is_leader
+
+    run_with_db(scenario)
+
+
+def test_a_released_lease_is_taken_over_right_away():
+    async def scenario():
+        first, second = make_controller(), make_controller()
+        assert await first._ensure_leader()
+        await first._release_leadership()
+        assert not first.is_leader
+        assert await second._ensure_leader()
+
+    run_with_db(scenario)
+
+
+def test_leader_keeps_acting_while_its_lease_lasts_when_the_database_fails(monkeypatch):
+    async def scenario():
+        leader = make_controller()
+        assert await leader._ensure_leader()
+        work = leader._spawn(asyncio.sleep(3600), "work")
+
+        async def failing(*args, **kwargs):
+            raise ConnectionError("database down")
+
+        monkeypatch.setattr("ovirt_autoscaling.controller.scaling.acquire_lease", failing)
+        assert await leader._ensure_leader()
+        assert not work.done()
+
+        leader._lease_until = 0.0  # the lease has run out meanwhile
+        with pytest.raises(ConnectionError):
+            await leader._ensure_leader()
+        await asyncio.sleep(0)
+        assert work.cancelled() and not leader.is_leader
 
     run_with_db(scenario)

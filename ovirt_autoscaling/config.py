@@ -40,7 +40,10 @@ def _options() -> dict[str, Option]:
     o = Option
     return {
         # --- Database ---
+        # postgresql://, mariadb://, mysql:// or sqlite:///<path>; the async driver is chosen automatically
         "DATABASE_URL": o("DATABASE", "url", "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"),
+        # PostgreSQL only: schema of the tables, e.g. ovirt_autoscaling inside the engine database
+        "DATABASE_SCHEMA": o("DATABASE", "schema", None),
 
         # --- API ---
         "API_HOST": o("API", "host", "0.0.0.0"),
@@ -94,8 +97,9 @@ def _options() -> dict[str, Option]:
         "ORPHAN_CLEANUP_INTERVAL": o("CONTROLLER", "orphan-cleanup-interval", 300, int),
         # Repeated warnings (limit reached, all nodes protected, ...) are sent to oVirt at most this often
         "NOTIFICATION_THROTTLE_SECONDS": o("CONTROLLER", "notification-throttle-seconds", 3600, int),
-        # Postgres advisory lock key: only one controller per database is active at a time
-        "LEADER_LOCK_ID": o("CONTROLLER", "leader-lock-id", 4_242_001, int),
+        # Seconds the leader lease lasts without renewal (0: 3 controller intervals); only one
+        # controller per database is active at a time
+        "LEADER_LEASE_TTL": o("CONTROLLER", "leader-lease-ttl", 0, int),
         # Worker threads for the other synchronous calls (DNS resolution, ...)
         "THREAD_POOL_SIZE": o("CONTROLLER", "thread-pool-size", 32, int),
     }

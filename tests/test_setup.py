@@ -1,0 +1,161 @@
+"""ovirt-autoscaling-setup db: engine database configuration, SQL, pg_hba.conf, config file, CLI"""
+import asyncio
+import stat
+import uuid
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.pool import NullPool
+
+from ovirt_autoscaling import config, setup_tool
+from ovirt_autoscaling.db import migrate, setup
+from ovirt_autoscaling.db.database import async_url, make_engine
+from tests.test_migrate import _execute, _head, new_database, requires_postgres  # noqa: F401 - fixture
+
+ENGINE_CONF = '''\
+ENGINE_DB_HOST="localhost"
+ENGINE_DB_PORT="5432"
+ENGINE_DB_USER="engine"
+ENGINE_DB_PASSWORD="se\\:cr\\\\et"
+ENGINE_DB_DATABASE="engine"
+ENGINE_DB_SECURED="False"
+ENGINE_DB_SECURED_VALIDATION="False"
+ENGINE_DB_DRIVER="org.postgresql.Driver"
+ENGINE_DB_URL="jdbc:postgresql://localhost:5432/engine?sslfactory=org.postgresql.ssl.NonValidatingFactory"
+'''
+
+PG_HBA = """\
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+local   all             all                                     peer
+host    engine          engine          0.0.0.0/0               md5
+host    engine          engine          ::0/0                   md5
+host    all             all             127.0.0.1/32            ident
+"""
+
+
+def test_engine_configuration_is_parsed_like_engine_setup_writes_it():
+    db = setup.parse_engine_config(ENGINE_CONF)
+    assert db == setup.EngineDb("localhost", 5432, "engine", "se:cr\\et", "engine")
+    assert db.local
+    remote = setup.parse_engine_config(ENGINE_CONF.replace('"localhost"', '"db.example.com"')
+                                       .replace('SECURED="False"', 'SECURED="True"'))
+    assert not remote.local and remote.secured
+    assert setup.engine_url(remote, "pw").query == {"ssl": "require"}
+    with pytest.raises(setup.SetupError, match="ENGINE_DB_DATABASE"):
+        setup.parse_engine_config(ENGINE_CONF.replace("ENGINE_DB_DATABASE", "X"))
+
+
+def test_pg_hba_gets_lines_for_the_role_like_the_engine_user_once():
+    updated = setup.pg_hba_with_role(PG_HBA, "engine", "engine")
+    lines = updated.splitlines()
+    ours = [line.split() for line in lines if "ovirt_autoscaling" in line]
+    assert ours == [["host", "engine", "ovirt_autoscaling", "0.0.0.0/0", "md5"],
+                    ["host", "engine", "ovirt_autoscaling", "::0/0", "md5"]]
+    # before every other host line, so the ident line does not catch it
+    assert lines.index(next(line for line in lines if "ovirt_autoscaling" in line)) == 2
+    assert setup.pg_hba_with_role(updated, "engine", "engine") is None
+
+
+def test_sql_rejects_odd_names_and_quotes_the_password():
+    sql = setup.provision_sql("engine", "it's")
+    assert "PASSWORD 'it''s'" in sql
+    with pytest.raises(setup.SetupError):
+        setup.provision_sql("engine", "x", role="bad; DROP")
+
+
+def test_database_conf_is_private_and_kept_password_is_reused(tmp_path):
+    db = setup.parse_engine_config(ENGINE_CONF)
+    first = setup.plan_engine(db, tmp_path)
+    path = setup.write_database_conf(tmp_path, first.url, first.schema)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    values = config.load([path], environ={})
+    assert values["DATABASE_SCHEMA"] == "ovirt_autoscaling"
+    assert make_url(values["DATABASE_URL"]).username == "ovirt_autoscaling"
+    # a second run does not change the password the running service uses
+    assert setup.plan_engine(db, tmp_path).url.password == first.url.password
+
+
+def test_setup_url_writes_the_configuration_and_migrates_sqlite(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path / "etc")
+    # the command switches this process to the new database: restored after the test
+    monkeypatch.setattr(config, "DATABASE_URL", config.DATABASE_URL)
+    monkeypatch.setattr(config, "DATABASE_SCHEMA", config.DATABASE_SCHEMA)
+    db_file = tmp_path / "lib" / "autoscaling.db"
+    assert setup_tool.main(["db", "setup", "--url", f"sqlite:///{db_file}"]) == 0
+    assert db_file.exists()
+    written = config.load([tmp_path / "etc" / "conf.d" / "10-database.conf"], environ={})
+    assert written["DATABASE_URL"] == f"sqlite:///{db_file}"
+    assert asyncio.run(migrate._read_state(f"sqlite:///{db_file}"))[1] == {_head()}
+
+
+def test_setup_url_rejects_other_databases(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path)
+    assert setup_tool.main(["db", "setup", "--url", "oracle://x@y/z"]) == 1
+    assert "Unsupported database" in capsys.readouterr().err
+    assert not (tmp_path / "conf.d").exists()
+
+
+def test_print_sql_for_the_engine_database(tmp_path, monkeypatch, capsys):
+    conf = tmp_path / "10-setup-database.conf"
+    conf.write_text(ENGINE_CONF)
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path / "etc")
+    assert setup_tool.main(["db", "setup", "--engine", "--engine-config", str(conf), "--print-sql"]) == 0
+    out = capsys.readouterr().out
+    assert "CREATE SCHEMA IF NOT EXISTS ovirt_autoscaling AUTHORIZATION ovirt_autoscaling" in out
+    assert not (tmp_path / "etc" / "conf.d").exists()
+
+
+async def _run_script(url, sql):
+    """A multi-statement script as psql runs it (simple query protocol), as the test superuser"""
+    import asyncpg
+
+    conn = await asyncpg.connect(make_url(url).set(drivername="postgresql").render_as_string(hide_password=False))
+    try:
+        await conn.execute(sql)
+    finally:
+        await conn.close()
+
+
+@requires_postgres
+def test_engine_database_role_gets_its_schema_only(new_database, tmp_path, monkeypatch):  # noqa: F811
+    """The SQL run as a superuser, then the migrations as the role: tables in its schema, engine tables closed"""
+    engine_url = new_database("postgresql")
+    database = make_url(engine_url).database
+    asyncio.run(_execute(engine_url, "CREATE TABLE vds (id integer)"))  # an engine table
+    db = setup.EngineDb("localhost", 0, "engine", "x", database)
+    role = f"asg_{uuid.uuid4().hex[:8]}"
+    password = "pa:ss@w/rd"
+    try:
+        asyncio.run(_run_script(engine_url, setup.provision_sql(database, password, role=role, schema=role)))
+        url = async_url(engine_url).set(username=role, password=password).render_as_string(hide_password=False)
+        monkeypatch.setattr(config, "DATABASE_URL", url)
+        monkeypatch.setattr(config, "DATABASE_SCHEMA", role)
+        migrate.migrate()
+
+        async def check():
+            engine = make_engine(url, poolclass=NullPool)
+            try:
+                async with engine.connect() as conn:
+                    tables = {r[0] for r in await conn.execute(text(
+                        f"SELECT table_name FROM information_schema.tables WHERE table_schema = '{role}'"))}
+                    with pytest.raises(Exception, match="permission denied"):
+                        await conn.execute(text("SELECT * FROM public.vds"))
+                    return tables
+            finally:
+                await engine.dispose()
+
+        assert {"autoscaling_group", "instance", "alembic_version"} <= asyncio.run(check())
+        assert setup.engine_url(db, password, role).password == password
+        # idempotent
+        asyncio.run(_run_script(engine_url, setup.provision_sql(database, password, role=role, schema=role)))
+    finally:
+        asyncio.run(_run_script(engine_url, f"""
+            DROP SCHEMA IF EXISTS {role} CASCADE;
+            DO $$ BEGIN
+                IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN
+                    REVOKE ALL ON DATABASE "{database}" FROM {role};
+                    DROP ROLE {role};
+                END IF;
+            END $$;
+        """))

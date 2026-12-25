@@ -1,16 +1,11 @@
 stages:
   - test
 
-test:
+# The full image already has gcc and the libxml2 headers the oVirt SDK is built with
+.test:
   stage: test
-  # The full image already has gcc and the libxml2 headers the oVirt SDK is built with
   image: python:3.12
-  services:
-    - name: postgres:16
-      alias: postgres
   variables:
-    POSTGRES_PASSWORD: test
-    TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@postgres:5432/postgres
     PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
   cache:
     paths:
@@ -19,7 +14,31 @@ test:
     - pip install -r requirements-dev.txt -e .
   script:
     - ruff check .
-    # committed migrations must build exactly the schema described by ovirt_autoscaling/db/models.py
+    # the migration must build exactly the schema described by ovirt_autoscaling/db/models.py
     - OVIRT_AUTOSCALING__DATABASE__URL=$TEST_DATABASE_URL ovirt-autoscaling-setup db upgrade
     - OVIRT_AUTOSCALING__DATABASE__URL=$TEST_DATABASE_URL alembic check
     - pytest -q
+
+test-postgresql:
+  extends: .test
+  services:
+    - name: postgres:16
+      alias: postgres
+  variables:
+    POSTGRES_PASSWORD: test
+    TEST_DATABASE_URL: postgresql://postgres:test@postgres:5432/postgres
+
+test-mariadb:
+  extends: .test
+  services:
+    - name: mariadb:11
+      alias: mariadb
+  variables:
+    MARIADB_ROOT_PASSWORD: test
+    MARIADB_DATABASE: test
+    TEST_DATABASE_URL: mariadb://root:test@mariadb:3306/test
+
+test-sqlite:
+  extends: .test
+  variables:
+    TEST_DATABASE_URL: sqlite:////tmp/ovirt-autoscaling-test.db

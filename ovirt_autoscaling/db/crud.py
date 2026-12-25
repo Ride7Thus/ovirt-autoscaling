@@ -1,13 +1,19 @@
 import uuid
-from datetime import timedelta
 
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
-from ovirt_autoscaling.db.models import AutoScalingGroup, AutoScalingTimer, ClusterConfigurationProfile, Instance, ScalingRule
+from ovirt_autoscaling.db.models import (
+    AutoScalingGroup,
+    AutoScalingTimer,
+    ClusterConfigurationProfile,
+    ControllerLease,
+    Instance,
+    ScalingRule,
+)
 from ovirt_autoscaling.db.schemas import (
     AutoScalingGroupCreate,
     AutoScalingGroupUpdate,
@@ -19,9 +25,36 @@ from ovirt_autoscaling.db.schemas import (
     ScalingRuleCreate,
     ScalingRuleUpdate,
 )
+from ovirt_autoscaling.db.types import db_ago, db_now, db_now_plus
 
 # Input dicts are passed through the pydantic schemas: they coerce types (str -> UUID, ...)
 # and whitelist the fields that may be written.
+
+
+async def upsert(db: AsyncSession, model, key: dict, values: dict, insert_only: dict | None = None) -> None:
+    """
+    Atomic INSERT of key + values + insert_only, or UPDATE of `values` when the row with primary
+    key `key` exists (nothing is updated when `values` is empty). Safe when two sessions write
+    the same row.
+    """
+    backend = db.bind.dialect.name
+    row = {**key, **(insert_only or {}), **values}
+    if backend in ("mysql", "mariadb"):
+        stmt = mysql.insert(model).values(**row)
+        # MySQL has no "do nothing": assigning the key to itself changes nothing
+        changes = values or {name: stmt.inserted[name] for name in key}
+        await db.execute(stmt.on_duplicate_key_update(**changes))
+        return
+    insert = {"postgresql": postgresql.insert, "sqlite": sqlite.insert}.get(backend)
+    if insert is None:
+        raise NotImplementedError(f"upsert on {backend}")
+    stmt = insert(model).values(**row)
+    index = [getattr(model, name) for name in key]
+    if values:
+        stmt = stmt.on_conflict_do_update(index_elements=index, set_=values)
+    else:
+        stmt = stmt.on_conflict_do_nothing(index_elements=index)
+    await db.execute(stmt)
 
 
 # ----------------------------
@@ -128,15 +161,13 @@ async def finalize_autoscaling_group_deletion(db: AsyncSession, group_id):
     result = await db.execute(
         delete(AutoScalingGroup)
         .where(AutoScalingGroup.id == group_id)
-        .returning(AutoScalingGroup.id)
     )
-    deleted_id = result.scalar_one_or_none()
-    if not deleted_id:
+    if result.rowcount == 0:
         await db.rollback()
         return None
 
     await db.commit()
-    return {"deleted_group_id": str(deleted_id)}
+    return {"deleted_group_id": str(group_id)}
 
 # ----------------------------
 # Instance CRUD
@@ -294,7 +325,7 @@ async def count_instances_created_since(db: AsyncSession, group_id, minutes: int
         .select_from(Instance)
         .where(
             Instance.autoscaling_group_id == group_id,
-            Instance.created_at >= func.now() - timedelta(minutes=minutes)
+            Instance.created_at >= db_ago(minutes)
         )
     )
     return result.scalar_one()
@@ -318,11 +349,11 @@ async def get_stuck_instances(db: AsyncSession, failed_minutes: int, unprovision
         select(Instance).where(
             (
                 (Instance.status == "failed")
-                & (Instance.created_at <= func.now() - timedelta(minutes=failed_minutes))
+                & (Instance.created_at <= db_ago(failed_minutes))
             ) | (
                 (Instance.provisioned.is_(False))
                 & (Instance.status.notin_(["failed", "terminating"]))
-                & (Instance.created_at <= func.now() - timedelta(minutes=unprovisioned_minutes))
+                & (Instance.created_at <= db_ago(unprovisioned_minutes))
             )
         )
     )
@@ -389,14 +420,50 @@ async def get_autoscaling_timer(db: AsyncSession, group_id):
 async def create_or_update_autoscaling_timer(db: AsyncSession, group_id, timer_input: dict):
     """Atomic upsert: safe when two sessions write the timer of the same group"""
     values = AutoScalingTimerUpdate(**timer_input).model_dump(exclude_unset=True)
-    stmt = pg_insert(AutoScalingTimer).values(group_id=group_id, **values)
     if values:
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[AutoScalingTimer.group_id],
-            set_={**values, "updated_at": func.now()}
-        )
-    else:
-        stmt = stmt.on_conflict_do_nothing(index_elements=[AutoScalingTimer.group_id])
-    await db.execute(stmt)
+        values["updated_at"] = db_now()
+    await upsert(db, AutoScalingTimer, {"group_id": uuid.UUID(str(group_id))}, values)
     await db.commit()
     return await get_autoscaling_timer(db, group_id)
+
+
+# ----------------------------
+# Leader lease
+# ----------------------------
+async def acquire_lease(db: AsyncSession, name: str, holder: str, ttl_seconds: int) -> bool:
+    """
+    Take or renew the lease `name` for `holder` until DB now + ttl. True when `holder` holds it:
+    it held it already, or it was free or expired.
+    """
+    # the row exists from now on (free, already expired)
+    await upsert(db, ControllerLease, {"name": name}, {}, insert_only={"holder": None, "expires_at": db_ago(0)})
+    result = await db.execute(
+        update(ControllerLease)
+        .where(
+            ControllerLease.name == name,
+            (ControllerLease.holder == holder)
+            | ControllerLease.holder.is_(None)
+            | (ControllerLease.expires_at < db_ago(0))
+        )
+        .values(holder=holder, expires_at=db_now_plus(ttl_seconds))
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    return result.rowcount > 0
+
+
+async def release_lease(db: AsyncSession, name: str, holder: str) -> None:
+    await db.execute(
+        update(ControllerLease)
+        .where(ControllerLease.name == name, ControllerLease.holder == holder)
+        .values(holder=None, expires_at=db_ago(0))
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+
+
+async def get_lease(db: AsyncSession, name: str):
+    result = await db.execute(
+        select(ControllerLease).where(ControllerLease.name == name).execution_options(populate_existing=True)
+    )
+    return result.scalars().first()

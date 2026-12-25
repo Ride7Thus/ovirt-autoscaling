@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import socket
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -7,13 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
-
 from ovirt_autoscaling import config
 from ovirt_autoscaling.controller import policy
 from ovirt_autoscaling.db.crud import (
+    acquire_lease,
     cancel_instance_drain,
     count_instances_created_since,
     create_instance,
@@ -32,6 +31,7 @@ from ovirt_autoscaling.db.crud import (
     list_autoscaling_groups,
     list_instances,
     mark_instance_draining,
+    release_lease,
     set_instance_status,
     update_autoscaling_group,
     update_instance,
@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 FAILED = "failed"
 TERMINATING = "terminating"
+
+LEASE_NAME = "controller"
 
 # Removal requested via API (Instance.termination_requested)
 DRAIN = "drain"          # delete once drained (Kubernetes: pods evicted)
@@ -128,9 +130,11 @@ class ScalingController:
         self._critical: set[asyncio.Future] = set()                # "VM created -> DB row written" sections
         self._main_task: asyncio.Task | None = None
 
-        self._lock_engine = None
-        self._leader_conn = None
-        self._lost_leadership = False
+        # Leader lease: who holds it is decided on the DB clock; this instance trusts its lease
+        # until lease_ttl after the start of the last successful renewal (local monotonic clock)
+        self.holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self.lease_ttl = config.LEADER_LEASE_TTL or 3 * self.interval
+        self._lease_until: float = 0.0
         self.is_leader = False
 
         self.started_at = time.time()
@@ -201,70 +205,56 @@ class ScalingController:
     # ------------------------------------------------------------------
 
     async def _ensure_leader(self) -> bool:
-        if self._leader_conn is not None:
-            try:
-                await self._leader_conn.execute(text("SELECT 1"))
-                await self._leader_conn.commit()
-                return True
-            except Exception as e:
-                logger.error(f"[leader] Lost the connection holding the controller lock: {e}")
-                await self._close_leader_conn()
-                self._lost_leadership = True
-
-        if self._lock_engine is None:
-            # NullPool: closing the connection really ends the session and releases the lock
-            self._lock_engine = create_async_engine(config.DATABASE_URL, poolclass=NullPool)
-
-        conn = await self._lock_engine.connect()
+        """
+        Take or renew the leader lease (every cycle, well within lease_ttl). A leader that cannot
+        renew keeps acting while its own lease surely lasts; once the lease is lost, or taken
+        over, it stops acting on VMs and cancels its work in progress: the new leader resumes it.
+        """
+        started = time.monotonic()
         try:
-            acquired = (await conn.execute(
-                text("SELECT pg_try_advisory_lock(:key)"), {"key": config.LEADER_LOCK_ID}
-            )).scalar()
-            await conn.commit()
-        except Exception:
-            await conn.close()
+            async with get_db() as db:
+                acquired = await acquire_lease(db, LEASE_NAME, self.holder, self.lease_ttl)
+        except Exception as e:
+            if self.is_leader and time.monotonic() < self._lease_until:
+                logger.error(f"[leader] Could not renew the controller lease, still active: {e}")
+                return True
+            if self.is_leader:
+                logger.error(f"[leader] Could not renew the controller lease, it has expired: {e}")
+                await self._step_down()
             raise
 
         if acquired:
-            self._leader_conn = conn
+            self._lease_until = started + self.lease_ttl
+            if not self.is_leader:
+                logger.info("[leader] Acquired the controller lease, this instance is active")
             self.is_leader = True
-            self._lost_leadership = False
-            logger.info("[leader] Acquired controller lock, this instance is active")
             return True
 
-        await conn.close()
-        if self._lost_leadership:
-            # Another controller took over: stop acting on VMs, it resumes the work in progress
-            logger.warning("[leader] Lock taken over by another controller, cancelling work in progress")
-            self._lost_leadership = False
-            await self._cancel_background_work()
-        if self.is_leader or self.last_loop_at is None:
-            logger.warning("[leader] Another controller holds the lock, staying on standby")
-        self.is_leader = False
+        if self.is_leader:
+            logger.warning("[leader] The controller lease was taken over by another controller")
+            await self._step_down()
+        elif self.last_loop_at is None:
+            logger.warning("[leader] Another controller holds the lease, staying on standby")
         return False
 
-    async def _close_leader_conn(self):
-        conn, self._leader_conn = self._leader_conn, None
+    async def _step_down(self):
+        """Stop acting on VMs: the new leader resumes the work in progress"""
         self.is_leader = False
-        if conn is not None:
-            try:
-                await conn.close()
-            except Exception:
-                pass
+        self._lease_until = 0.0
+        logger.warning("[leader] Cancelling work in progress, staying on standby")
+        await self._cancel_background_work()
 
     async def _release_leadership(self):
-        if self._leader_conn is not None:
-            try:
-                await self._leader_conn.execute(
-                    text("SELECT pg_advisory_unlock(:key)"), {"key": config.LEADER_LOCK_ID}
-                )
-                await self._leader_conn.commit()
-            except Exception:
-                pass
-        await self._close_leader_conn()
-        if self._lock_engine is not None:
-            await self._lock_engine.dispose()
-            self._lock_engine = None
+        """On a clean stop: let a standby controller take over right away"""
+        if not self.is_leader:
+            return
+        self.is_leader = False
+        self._lease_until = 0.0
+        try:
+            async with get_db() as db:
+                await release_lease(db, LEASE_NAME, self.holder)
+        except Exception as e:
+            logger.warning(f"[leader] Could not release the controller lease, it expires by itself: {e}")
 
     # ------------------------------------------------------------------
     # Main loop

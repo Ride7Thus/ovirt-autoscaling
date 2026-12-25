@@ -143,7 +143,8 @@ Unknown options are logged and ignored.
 
 ```ini
 [DATABASE]
-url = postgresql+asyncpg://ovirt_autoscaling:secret@localhost/engine
+url = postgresql://ovirt_autoscaling:secret@localhost/engine
+schema = ovirt_autoscaling
 
 [OVIRT]
 url = https://engine.example.com/ovirt-engine/api
@@ -157,7 +158,8 @@ url = http://prometheus.example.com:9090
 
 | Section | Key | Default | Description |
 |---|---|---|---|
-| `DATABASE` | `url` | `postgresql+asyncpg://postgres:postgres@localhost:5432/postgres` | Postgres (asyncpg) |
+| `DATABASE` | `url` | `postgresql+asyncpg://postgres:postgres@localhost:5432/postgres` | `postgresql://`, `mariadb://`, `mysql://` or `sqlite:///<path>`; the async driver is chosen automatically. Written by `db setup` |
+| `DATABASE` | `schema` | — | PostgreSQL only: schema of the tables (`ovirt_autoscaling` in the engine database) |
 | `API` | `host` / `port` | `0.0.0.0` / `8000` | API listen address |
 | `API` | `reload` | `false` | uvicorn auto-reload (development only) |
 | `LOGGING` | `level` | `INFO` | |
@@ -185,7 +187,7 @@ url = http://prometheus.example.com:9090
 | `CONTROLLER` | `provision-hard-timeout-minutes` | `120` | Instances not in service after this long are deleted |
 | `CONTROLLER` | `watchdog-interval` / `orphan-cleanup-interval` | `60` / `300` | Seconds between failed-instance / orphaned-row cleanups |
 | `CONTROLLER` | `notification-throttle-seconds` | `3600` | Repeated warnings (limit reached, ...) go to oVirt events at most this often |
-| `CONTROLLER` | `leader-lock-id` | `4242001` | Postgres advisory lock key |
+| `CONTROLLER` | `leader-lease-ttl` | `0` | Seconds the leader lease lasts without renewal; `0`: 3 × `interval` |
 | `CONTROLLER` | `thread-pool-size` | `32` | Threads for other synchronous calls (DNS resolution, ...) |
 
 ## Running
@@ -194,22 +196,43 @@ Installation is from RPM packages (they come later). From a checkout:
 
 ```bash
 pip install .
-ovirt-autoscaling-setup db upgrade   # apply the DB migrations
-ovirt-autoscaling                    # API and controller
+ovirt-autoscaling-setup db setup --engine   # or --url ...: see Database
+ovirt-autoscaling                           # API and controller
 ```
 
-The migrations are part of the package (`ovirt_autoscaling/db/alembic`). `db upgrade` is
-`alembic upgrade head`, except for a 1.x database whose revision is not known (or that has
-tables but no revision): some installations generated their own revision. For such a database
-it stamps the newest revision whose tables and columns all exist, then applies the migrations
-after it; if no revision matches, it stops.
+### Database
 
-### Leader lock
+PostgreSQL, MariaDB/MySQL and SQLite are supported. `ovirt-autoscaling-setup db setup` chooses
+the database, writes `[DATABASE]` to `/etc/ovirt-autoscaling/conf.d/10-database.conf` (mode
+0640, it holds the password) and applies the migrations.
 
-The controller takes the Postgres advisory lock `[CONTROLLER] leader-lock-id` and only acts while it
-holds it, so a second instance against the same database (a redeploy overlap, a local
-run) stays on standby. The API is served by every instance. A controller that loses the
-lock to another one cancels its work in progress; the new leader resumes it.
+- `db setup --engine`: the tables go to the schema `ovirt_autoscaling` of the engine database,
+  owned by the role `ovirt_autoscaling`, which has no rights on the engine tables. The address
+  comes from `/etc/ovirt-engine/engine.conf.d/10-setup-database.conf`. A local engine database
+  is prepared through psql as `postgres`: role, schema, and `pg_hba.conf` lines like the ones
+  engine-setup writes for the engine user. For a remote one the SQL is printed for its
+  administrator (`--print-sql` only prints it); then run `db upgrade`. A re-run keeps the password.
+- `db setup --url URL [--schema NAME]`: a database of its own, e.g.
+  `mariadb://autoscaling:secret@db.example.com/ovirt_autoscaling` or
+  `sqlite:////var/lib/ovirt-autoscaling/autoscaling.db` (one host only).
+- `db upgrade`: applies new migrations (after a package update).
+
+The migrations are part of the package (`ovirt_autoscaling/db/alembic`); 2.0 starts with a
+single one. A 1.x database is not upgraded in place (`db upgrade` refuses it): set up a new
+database and copy the data with `db import --from <URL of the 1.x database>` (`--dry-run`
+checks only). Profiles, groups, rules, instances and cooldowns keep their ids; `ansible_role`
+is dropped. The target has to be empty; stop the 1.x service first, the groups own its VMs.
+
+### Leader lease
+
+Only one controller per database acts on VMs: the holder of the `controller` row of
+`controller_lease`. It renews the lease every cycle; the lease expires `leader-lease-ttl`
+seconds (3 cycles) after the last renewal, on the database clock, so the clocks of the hosts
+do not matter. A second instance against the same database (a redeploy overlap, a local run)
+stays on standby and takes over once the lease expires, or right away when the leader stops
+cleanly. The API is served by every instance. A leader that cannot renew keeps acting while its
+own lease surely lasts; once it is lost or taken over, it cancels its work in progress and the
+new leader resumes it.
 
 ### Health and metrics
 
@@ -254,9 +277,21 @@ instead. A scaler that sets `desired_capacity` (e.g. from a queue) may raise it 
 python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt -e .
 .venv/bin/ruff check .
 .venv/bin/pytest                         # unit tests
+```
+
+The DB scenarios run on the database in `TEST_DATABASE_URL` (CI runs all three):
+
+```bash
 docker run -d --rm -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:16
-TEST_DATABASE_URL=postgresql+asyncpg://postgres:test@localhost:55432/postgres .venv/bin/pytest   # + DB scenarios
+TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres .venv/bin/pytest
+
+docker run -d --rm -p 53306:3306 -e MARIADB_ROOT_PASSWORD=test -e MARIADB_DATABASE=test mariadb:11
+TEST_DATABASE_URL=mariadb://root:test@127.0.0.1:53306/test .venv/bin/pytest
+
+TEST_DATABASE_URL=sqlite:////tmp/ovirt-autoscaling-test.db .venv/bin/pytest
 ```
 
 A new migration: `alembic revision --autogenerate -m "..."` with
-`OVIRT_AUTOSCALING__DATABASE__URL` pointing to a database at the newest revision.
+`OVIRT_AUTOSCALING__DATABASE__URL` pointing to a database at the newest revision. Use the types
+of `ovirt_autoscaling/db/types.py`, so it works on all three databases, and check it with
+`alembic check` on each of them.

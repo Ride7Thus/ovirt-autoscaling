@@ -11,7 +11,9 @@ requires-python = ">=3.12"
 # Exact versions are pinned in requirements.txt
 dependencies = [
     "aiohttp>=3.9",
+    "aiosqlite>=0.20",
     "alembic>=1.13",
+    "asyncmy>=0.2.9",
     "asyncpg>=0.29",
     "fastapi>=0.110",
     "ovirt-engine-sdk-python>=4.6",

@@ -1,17 +1,21 @@
 """
 Test helpers.
 
-Unit tests need no services. Tests marked `requires_db` run against an empty Postgres
-database given by TEST_DATABASE_URL (the schema is recreated for every test), e.g.:
+Unit tests need no services. Tests marked `requires_db` run against an empty database given
+by TEST_DATABASE_URL (the schema is recreated for every test): PostgreSQL, MariaDB or SQLite.
 
     docker run -d --rm -p 55432:5432 -e POSTGRES_PASSWORD=test postgres:16
-    TEST_DATABASE_URL=postgresql+asyncpg://postgres:test@localhost:55432/postgres pytest
+    TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/postgres pytest
+
+    docker run -d --rm -p 53306:3306 -e MARIADB_ROOT_PASSWORD=test -e MARIADB_DATABASE=test mariadb:11
+    TEST_DATABASE_URL=mariadb://root:test@127.0.0.1:53306/test pytest
+
+    TEST_DATABASE_URL=sqlite:////tmp/ovirt-autoscaling-test.db pytest
 """
 import asyncio
 import os
 import sys
 import uuid
-from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,10 +32,9 @@ if TEST_DATABASE_URL:
     os.environ["OVIRT_AUTOSCALING__DATABASE__URL"] = TEST_DATABASE_URL
 os.environ["OVIRT_AUTOSCALING__PROMETHEUS__URL"] = "http://prometheus.invalid"
 
-from sqlalchemy import func  # noqa: E402
-
 from ovirt_autoscaling.db import crud  # noqa: E402
 from ovirt_autoscaling.db.models import Instance  # noqa: E402
+from ovirt_autoscaling.db.types import db_ago  # noqa: E402
 from ovirt_autoscaling.ovirt import VmNotFound  # noqa: E402
 from ovirt_autoscaling.controller.policy import RuleEval  # noqa: E402
 
@@ -99,9 +102,9 @@ async def make_instance(db, group, *, status="up", provisioned=True, provisioned
         instance_id=uuid.uuid4(),
         status=status,
         provisioned=provisioned,
-        provisioned_at=(func.now() - timedelta(minutes=provisioned_ago)) if provisioned else None,
+        provisioned_at=db_ago(provisioned_ago) if provisioned else None,
         autoscaling_group_id=group.id,
-        created_at=func.now() - timedelta(minutes=created_ago),
+        created_at=db_ago(created_ago),
     )
     db.add(inst)
     await db.commit()
