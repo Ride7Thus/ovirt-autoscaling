@@ -1,0 +1,35 @@
+# ovirt-autoscaling with docker (package ovirt-autoscaling-docker), installed as
+# /usr/lib/systemd/system/ovirt-autoscaling.service. The same container as the quadlet unit
+# of the -podman package: host network, API on 127.0.0.1:8098, read-only root, no
+# capabilities, the service user of the host; the image is never pulled. IMAGE= in
+# /etc/ovirt-autoscaling/container.env sets another one.
+[Unit]
+Description=oVirt Autoscaling (API and controller), docker
+Documentation=https://github.com/Ride7Thus/ovirt-autoscaling
+Wants=network-online.target
+After=network-online.target docker.service postgresql.service ovirt-engine.service
+Requires=docker.service
+# writes /run/ovirt-autoscaling/auto.conf and unit.env before the env files are read
+Requires=ovirt-autoscaling-prepare.service
+After=ovirt-autoscaling-prepare.service
+
+[Service]
+Environment=IMAGE=@IMAGE@
+EnvironmentFile=-/etc/ovirt-autoscaling/container.env
+EnvironmentFile=/run/ovirt-autoscaling/unit.env
+ExecStartPre=-/usr/bin/docker rm -f ovirt-autoscaling
+ExecStart=/usr/bin/docker run --rm --name ovirt-autoscaling --pull never \
+    --network host \
+    --volume /etc/ovirt-autoscaling:/etc/ovirt-autoscaling:ro,z \
+    --volume /run/ovirt-autoscaling:/run/ovirt-autoscaling:ro,z \
+    --volume /var/lib/ovirt-autoscaling:/var/lib/ovirt-autoscaling:z \
+    --user ${SERVICE_UID}:${SERVICE_GID} --read-only --tmpfs /tmp \
+    --security-opt no-new-privileges --cap-drop ALL \
+    ${IMAGE}
+ExecStop=/usr/bin/docker stop -t 30 ovirt-autoscaling
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

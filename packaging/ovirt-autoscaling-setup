@@ -1,0 +1,37 @@
+#!/bin/sh
+# /usr/bin/ovirt-autoscaling-setup of the packages. It refreshes /run/ovirt-autoscaling/auto.conf
+# first (the engine URL the setup needs), then runs the setup:
+# - ovirt-autoscaling (venv): directly;
+# - ovirt-autoscaling-podman / -docker: in the service image, as root, with the root of the host
+#   at /host (OVIRT_AUTOSCALING_HOST_ROOT): the setup reads the engine configuration there and
+#   runs psql and ovirt-register-sso-client-tool on the host through chroot. The image is IMAGE
+#   of /etc/ovirt-autoscaling/container.env, by default the one the package was built for.
+set -eu
+LIBEXEC=/usr/libexec/ovirt-autoscaling
+IMAGE=@IMAGE@
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ovirt-autoscaling-setup: run it as root" >&2
+    exit 1
+fi
+"$LIBEXEC/prepare" || :
+
+if [ -x "$LIBEXEC/venv/bin/ovirt-autoscaling-setup" ]; then
+    exec "$LIBEXEC/venv/bin/ovirt-autoscaling-setup" "$@"
+fi
+
+engine=$("$LIBEXEC/engine")
+value=$(sed -n 's/^IMAGE=//p' /etc/ovirt-autoscaling/container.env 2>/dev/null | tail -n 1)
+IMAGE=${value:-$IMAGE}
+tty=
+if [ -t 0 ] && [ -t 1 ]; then
+    tty=-t
+fi
+exec "/usr/bin/$engine" run --rm -i $tty --pull never \
+    --network host --user 0 --security-opt label=disable \
+    --volume /:/host --env OVIRT_AUTOSCALING_HOST_ROOT=/host \
+    --volume /etc/ovirt-autoscaling:/etc/ovirt-autoscaling \
+    --volume /run/ovirt-autoscaling:/run/ovirt-autoscaling:ro \
+    --volume /var/lib/ovirt-autoscaling:/var/lib/ovirt-autoscaling \
+    --entrypoint ovirt-autoscaling-setup \
+    "$IMAGE" "$@"

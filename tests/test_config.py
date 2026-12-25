@@ -14,7 +14,7 @@ def write(path, text):
 
 def test_defaults_without_files_or_environment(tmp_path):
     values = config.load(config.config_files(tmp_path / "etc", tmp_path / "run"), environ={})
-    assert values["API_PORT"] == 8000
+    assert (values["API_HOST"], values["API_PORT"], values["API_ROOT_PATH"]) == ("127.0.0.1", 8098, None)
     assert values["API_RELOAD"] is False
     assert values["SOFT_SCALE_DOWN_DIVISOR"] == 10.0
     assert values["OVIRT_URL"] is None
@@ -27,7 +27,7 @@ def test_files_override_in_order_and_the_environment_wins(tmp_path):
     write(etc / "conf.d" / "20-site.conf", "[CONTROLLER]\ninterval = 60\n")
     write(etc / "conf.d" / "10-database.conf", "[DATABASE]\nurl = sqlite+aiosqlite:///a.db\n[CONTROLLER]\ninterval = 40\n")
     write(etc / "conf.d" / "ignored.conf.rpmsave", "[CONTROLLER]\ninterval = 1\n")
-    environ = {"OVIRT_AUTOSCALING__OVIRT__CA_FILE": "/run/secrets/ca.pem", "OVIRT_AUTOSCALING__API__PORT": "8098"}
+    environ = {"OVIRT_AUTOSCALING__OVIRT__CA_FILE": "/run/secrets/ca.pem", "OVIRT_AUTOSCALING__API__PORT": "8000"}
 
     values = config.load(config.config_files(etc, run), environ=environ)
 
@@ -35,7 +35,7 @@ def test_files_override_in_order_and_the_environment_wins(tmp_path):
     assert values["OVIRT_CA_FILE"] == "/run/secrets/ca.pem"            # the environment wins
     assert values["SCALING_CONTROLLER_INTERVAL"] == 60                 # conf.d in name order
     assert values["DATABASE_URL"] == "sqlite+aiosqlite:///a.db"
-    assert values["API_RELOAD"] is True and values["API_PORT"] == 8098
+    assert values["API_RELOAD"] is True and values["API_PORT"] == 8000
 
 
 def test_section_and_key_names_are_case_insensitive_and_values_keep_percent(tmp_path):

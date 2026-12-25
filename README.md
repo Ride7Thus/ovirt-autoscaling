@@ -190,7 +190,8 @@ url = http://prometheus.example.com:9090
 |---|---|---|---|
 | `DATABASE` | `url` | `postgresql+asyncpg://postgres:postgres@localhost:5432/postgres` | `postgresql://`, `mariadb://`, `mysql://` or `sqlite:///<path>`; the async driver is chosen automatically. Written by `db setup` |
 | `DATABASE` | `schema` | — | PostgreSQL only: schema of the tables (`ovirt_autoscaling` in the engine database) |
-| `API` | `host` / `port` | `0.0.0.0` / `8000` | API listen address |
+| `API` | `host` / `port` | `127.0.0.1` / `8098` | API listen address (behind the engine's Apache) |
+| `API` | `root-path` | — | Path prefix of the proxy, for the links of `/docs`; `auto.conf` sets `/ovirt-autoscaling-api` |
 | `API` | `reload` | `false` | uvicorn auto-reload (development only) |
 | `LOGGING` | `level` | `INFO` | |
 | `AUTH` | `auth-plugin` | `role` | Who may use the API: `role`, `group` or `username` (see *Authentication*) |
@@ -231,14 +232,71 @@ url = http://prometheus.example.com:9090
 
 ## Running
 
-Installation is from RPM packages (they come later). From a checkout:
+The service runs on the engine host. The API is on `https://<engine>/ovirt-autoscaling-api/`,
+where the engine's Apache passes it on to `127.0.0.1:8098`.
+
+### Packages
+
+| Package | What |
+|---|---|
+| `ovirt-autoscaling-common` | `/etc/ovirt-autoscaling`, `ovirt-autoscaling-setup`, the unit `ovirt-autoscaling-prepare`, the Apache configuration of `/ovirt-autoscaling-api/`, the user `ovirt-autoscaling` |
+| `ovirt-autoscaling` | the service from a venv of python3.12 in `/usr/libexec/ovirt-autoscaling/venv` |
+| `ovirt-autoscaling-podman` | the service image run by a quadlet unit (podman >= 4.4) |
+| `ovirt-autoscaling-docker` | the service image run by a systemd unit with `docker run` |
+| `ovirt-autoscaling-image` | the image for hosts without registry access: loaded into podman or docker on installation |
+
+The unit is `ovirt-autoscaling` with all three of `ovirt-autoscaling`, `-podman` and `-docker`.
+They conflict with each other, and `dnf swap ovirt-autoscaling ovirt-autoscaling-podman` moves
+from one to another; the configuration stays with `-common`. A running service is started
+again after the swap.
+
+```bash
+dnf install ovirt-autoscaling                 # or ovirt-autoscaling-podman ovirt-autoscaling-image
+ovirt-autoscaling-setup db setup --engine     # or --url ...: see Database
+ovirt-autoscaling-setup sso                   # see Authentication
+ovirt-autoscaling-setup metrics --dwh         # or --prometheus URL: see Metrics
+# [OVIRT] username and password in /etc/ovirt-autoscaling/conf.d/40-ovirt.conf (mode 0640, group ovirt-autoscaling)
+systemctl restart ovirt-autoscaling
+curl --cacert /etc/pki/ovirt-engine/ca.pem https://$(hostname -f)/ovirt-autoscaling-api/healthz
+```
+
+- `ovirt-autoscaling-prepare` runs before every start of the service and writes
+  `/run/ovirt-autoscaling/auto.conf`: `[OVIRT] url` from `ENGINE_FQDN` of
+  `/etc/ovirt-engine/engine.conf.d`, `ca-file` (a copy of the engine CA) and `[API] root-path`.
+  Everything else comes from the files `ovirt-autoscaling-setup` writes to `conf.d`.
+- The containers use the host network and the service user of the host. They mount
+  `/etc/ovirt-autoscaling`, `/run/ovirt-autoscaling` and `/var/lib/ovirt-autoscaling` (for a
+  SQLite database) at the same paths. The image is never pulled: build it (`make image`),
+  load it (`ovirt-autoscaling-image`) or pull and tag it with the name of the unit. Another
+  image goes to `IMAGE=` in `/etc/ovirt-autoscaling/container.env` (docker, setup) and `Image=`
+  in a drop-in `/etc/containers/systemd/ovirt-autoscaling.container.d/*.conf` (podman).
+- With `-podman`/`-docker`, `ovirt-autoscaling-setup` runs in the image as root with the root
+  of the host at `/host`: it reads the engine configuration there and runs psql and
+  `ovirt-register-sso-client-tool` on the host through chroot.
+- Logs are in the journal: `journalctl -u ovirt-autoscaling`.
+
+From a checkout:
 
 ```bash
 pip install .
-ovirt-autoscaling-setup db setup --engine   # or --url ...: see Database
-ovirt-autoscaling-setup sso                 # on the engine host: see Authentication
+ovirt-autoscaling-setup db setup --engine
+ovirt-autoscaling-setup sso
 ovirt-autoscaling                           # API and controller
 ```
+
+### Building
+
+All builds run in containers; the host needs podman or docker and make.
+
+```bash
+make check                                   # ruff, the contract, tests on SQLite
+make image                                   # ovirt-autoscaling:<version>
+make image-tar rpm PLATFORM=linux/amd64      # dist/rpmbuild/RPMS: the RPMs for x86_64, -image included
+```
+
+The RPMs are built on CentOS Stream 9: `ovirt-autoscaling` (arch) gets a venv built from the
+wheels of `requirements.txt`, and the rest are noarch. CI (`.github/workflows/ci.yml`) runs the
+tests on PostgreSQL, MariaDB and SQLite and builds the RPMs and the image.
 
 ### Database
 
@@ -324,9 +382,10 @@ a user `[AUTH] auth-plugin` does not allow 403. `/healthz` and `/metrics` are op
   client (WebAdmin) the engine REST API is asked as that user. A successful check is remembered
   for `token-cache-seconds`.
 - `ovirt-autoscaling-setup sso` (on the engine host, as root) registers the SSO client with
-  `ovirt-register-sso-client-tool` and writes `[AUTH] sso-client-id` and `sso-client-secret`
-  to `conf.d/30-auth.conf` (mode 0640). A re-run keeps the client; `--force` registers it with
-  a new secret, after which ovirt-engine has to be restarted (it keeps secrets it has used).
+  `ovirt-register-sso-client-tool`, callback prefix `https://<engine>/ovirt-autoscaling-api/`,
+  and writes `[AUTH] sso-client-id` and `sso-client-secret` to `conf.d/30-auth.conf` (mode 0640).
+  A re-run keeps the client; `--force` registers it with a new secret, after which ovirt-engine
+  has to be restarted (it keeps secrets it has used).
 
 ```bash
 TOKEN=$(curl -s --cacert /etc/pki/ovirt-engine/ca.pem -H 'Content-Type: application/json' \

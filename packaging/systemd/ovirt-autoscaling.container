@@ -1,0 +1,40 @@
+# Quadlet unit (podman >= 4.4, package ovirt-autoscaling-podman): systemd generates
+# ovirt-autoscaling.service. Local changes go to ovirt-autoscaling.container.d/*.conf
+# drop-ins, for example another Image=.
+[Unit]
+Description=oVirt Autoscaling (API and controller), podman
+Documentation=https://github.com/Ride7Thus/ovirt-autoscaling
+Wants=network-online.target
+After=network-online.target postgresql.service ovirt-engine.service
+# writes /run/ovirt-autoscaling/auto.conf and unit.env before the unit starts
+Requires=ovirt-autoscaling-prepare.service
+After=ovirt-autoscaling-prepare.service
+
+[Container]
+# a local image (podman resolves the short name to localhost/...): build it, load it (the
+# -image RPM) or pull it and tag it with this name; it is never pulled by the unit
+Image=@IMAGE@
+ContainerName=ovirt-autoscaling
+# host network: the engine and its database are reached as on the host, the API listens on
+# 127.0.0.1:8098 for the engine's Apache
+Network=host
+# the configuration as on the host: /etc/ovirt-autoscaling, auto.conf and the engine CA in
+# /run/ovirt-autoscaling, a SQLite database in /var/lib/ovirt-autoscaling
+Volume=/etc/ovirt-autoscaling:/etc/ovirt-autoscaling:ro,z
+Volume=/run/ovirt-autoscaling:/run/ovirt-autoscaling:ro,z
+Volume=/var/lib/ovirt-autoscaling:/var/lib/ovirt-autoscaling:z
+# the service user of the host (unit.env), which may read the conf.d files
+User=${SERVICE_UID}
+Group=${SERVICE_GID}
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+
+[Service]
+EnvironmentFile=/run/ovirt-autoscaling/unit.env
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

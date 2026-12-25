@@ -46,8 +46,11 @@ def _options() -> dict[str, Option]:
         "DATABASE_SCHEMA": o("DATABASE", "schema", None),
 
         # --- API ---
-        "API_HOST": o("API", "host", "0.0.0.0"),
-        "API_PORT": o("API", "port", 8000, int),
+        # Behind the engine's Apache (/ovirt-autoscaling-api/ -> 127.0.0.1:8098)
+        "API_HOST": o("API", "host", "127.0.0.1"),
+        "API_PORT": o("API", "port", 8098, int),
+        # The path prefix the proxy serves the API at (links of /docs); written to auto.conf
+        "API_ROOT_PATH": o("API", "root-path", None),
         "API_RELOAD": o("API", "reload", False, bool),
         "LOG_LEVEL": o("LOGGING", "level", "INFO"),
 

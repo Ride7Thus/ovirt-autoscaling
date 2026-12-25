@@ -111,9 +111,10 @@ class DwhSource:
 
 def read_dwh_config(paths=(ENGINE_DWH_CONFIG, DWHD_CONFIG)):
     """The DWH database as engine-setup recorded it (DWH_DB_* keys), from the first file found"""
+    from ovirt_autoscaling import host
     from ovirt_autoscaling.db.setup import SetupError, parse_engine_config
 
-    for path in map(Path, paths):
+    for path in map(host.path, paths):
         if path.exists():
             return parse_engine_config(path.read_text(encoding="utf-8"), prefix="DWH")
     raise SetupError(

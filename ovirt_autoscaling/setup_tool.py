@@ -61,7 +61,8 @@ def db_setup_engine(args) -> int:
         print("Run `ovirt-autoscaling-setup db upgrade` once the SQL above has been applied")
         return 0
     _apply(plan.url, plan.schema)
-    print(f"The tables are in the schema {plan.schema} of the engine database {engine_db.database}")
+    print(f"The tables are in the schema {plan.schema} of the engine database {engine_db.database}; "
+          "restart ovirt-autoscaling to use it")
     return 0
 
 
@@ -70,6 +71,7 @@ def db_setup_url(args) -> int:
     from ovirt_autoscaling.db.database import async_url
 
     async_url(args.url)  # rejects unsupported databases before anything is written
+    database = None
     if args.url.startswith("sqlite"):
         from sqlalchemy.engine import make_url
 
@@ -80,7 +82,22 @@ def db_setup_url(args) -> int:
     print(f"Wrote {path}")
     _warn_environment()
     _apply(args.url, args.schema)
+    if database:
+        _give_to_service(database)
     return 0
+
+
+def _give_to_service(database: str) -> None:
+    """The SQLite file created by root belongs to the service user, who writes it"""
+    from ovirt_autoscaling import host
+    from ovirt_autoscaling.db.setup import SERVICE_USER
+
+    ids = host.user_ids(SERVICE_USER)
+    if ids is None or os.geteuid() != 0:
+        return
+    for name in (database, f"{database}-wal", f"{database}-shm"):
+        if os.path.exists(name):
+            os.chown(name, *ids)
 
 
 def db_import(args) -> int:
@@ -149,17 +166,19 @@ def _default_callback_prefix() -> str | None:
 
 def register_sso_client(client_id: str, ca_file: str, callback_prefix: str) -> str:
     """Registers the client in the engine database (on the engine host, as root); returns its secret"""
+    from ovirt_autoscaling import host
     from ovirt_autoscaling.db.setup import SetupError
 
-    with tempfile.TemporaryDirectory(prefix="ovirt-autoscaling-sso-") as tmp:
+    if not host.path(SSO_TOOL).exists():
+        raise SetupError(f"{SSO_TOOL} not found: run this on the engine host")
+    # the tool runs on the host: its output file is named as the host sees it
+    with tempfile.TemporaryDirectory(prefix="ovirt-autoscaling-sso-", dir=host.path("/tmp")) as tmp:
         output = Path(tmp) / "sso-client.conf"
-        try:
-            result = subprocess.run([
-                SSO_TOOL, f"--client-id={client_id}", f"--client-ca-location={ca_file}",
-                f"--callback-prefix-url={callback_prefix}", f"--conf-file-name={output}",
-            ], capture_output=True, text=True)
-        except FileNotFoundError:
-            raise SetupError(f"{SSO_TOOL} not found: run this on the engine host") from None
+        host_output = f"/tmp/{Path(tmp).name}/sso-client.conf"
+        result = subprocess.run(host.command([
+            SSO_TOOL, f"--client-id={client_id}", f"--client-ca-location={ca_file}",
+            f"--callback-prefix-url={callback_prefix}", f"--conf-file-name={host_output}",
+        ]), capture_output=True, text=True)
         if result.returncode != 0 or not output.exists():
             raise SetupError(f"{SSO_TOOL} failed: {(result.stderr or result.stdout).strip()}")
         for line in output.read_text(encoding="utf-8").splitlines():

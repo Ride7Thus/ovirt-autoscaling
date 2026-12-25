@@ -12,7 +12,6 @@ has no rights on the engine tables:
 
 External mode: any PostgreSQL, MariaDB/MySQL or SQLite URL is written there as given.
 """
-import grp
 import os
 import re
 import secrets
@@ -22,11 +21,13 @@ from pathlib import Path
 
 from sqlalchemy.engine import URL, make_url
 
+from ovirt_autoscaling import host
+
 ENGINE_DB_CONFIG = Path("/etc/ovirt-engine/engine.conf.d/10-setup-database.conf")
 ROLE = "ovirt_autoscaling"
 SCHEMA = "ovirt_autoscaling"
 CONF_NAME = "10-database.conf"
-SERVICE_GROUP = "ovirt-autoscaling"
+SERVICE_USER = SERVICE_GROUP = "ovirt-autoscaling"
 LOCAL_HOSTS = {"", "localhost", "127.0.0.1", "::1"}
 _NAME = re.compile(r"^[a-z_][a-z0-9_]*$")
 
@@ -80,7 +81,7 @@ def parse_engine_config(text: str, prefix: str = "ENGINE") -> EngineDb:
 
 def read_engine_config(path: Path = ENGINE_DB_CONFIG) -> EngineDb:
     try:
-        return parse_engine_config(path.read_text(encoding="utf-8"))
+        return parse_engine_config(host.path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise SetupError(f"{path} not found: is this the engine host? Use --url for a database of its own") from None
 
@@ -137,7 +138,8 @@ def pg_hba_with_role(text: str, database: str, engine_user: str, role: str = ROL
 def run_psql(sql: str, database: str = "postgres") -> str:
     """psql as the postgres user (the local engine database); the SQL goes through stdin"""
     result = subprocess.run(
-        ["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-d", database],
+        host.command(["runuser", "-u", "postgres", "--",
+                      "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-d", database]),
         input=sql, capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -192,10 +194,12 @@ def write_private_conf(path: Path, lines: list[str]) -> Path:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.chmod(path, 0o640)
-    try:
-        os.chown(path, -1, grp.getgrnam(SERVICE_GROUP).gr_gid)
-    except (KeyError, PermissionError):
-        pass  # no service group yet (not installed from the package) or not root
+    gid = host.group_id(SERVICE_GROUP)
+    if gid is not None:
+        try:
+            os.chown(path, -1, gid)
+        except PermissionError:
+            pass  # not root
     return path
 
 
@@ -216,7 +220,7 @@ def plan_engine(db: EngineDb, conf_dir: Path) -> EnginePlan:
 def prepare_local_engine_db(db: EngineDb, plan: EnginePlan, psql=run_psql) -> None:
     """Role, schema and pg_hba.conf of the local engine database (as root)"""
     psql(plan.sql, db.database)
-    hba = Path(psql("SHOW hba_file;"))
+    hba = host.path(psql("SHOW hba_file;"))
     updated = pg_hba_with_role(hba.read_text(encoding="utf-8"), db.database, db.user)
     if updated is not None:
         hba.write_text(updated, encoding="utf-8")

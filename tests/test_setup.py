@@ -1,15 +1,17 @@
 """ovirt-autoscaling-setup db: engine database configuration, SQL, pg_hba.conf, config file, CLI"""
 import asyncio
+import os
 import stat
 import subprocess
 import uuid
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
-from ovirt_autoscaling import config, setup_tool
+from ovirt_autoscaling import config, host, setup_tool
 from ovirt_autoscaling.db import migrate, setup
 from ovirt_autoscaling.db.database import async_url, make_engine
 from tests.test_migrate import _execute, _head, new_database, requires_postgres  # noqa: F401 - fixture
@@ -130,27 +132,53 @@ def test_metrics_setup_writes_the_source(tmp_path, monkeypatch, capsys):
     assert "is DWH installed" in capsys.readouterr().err
 
 
+def fake_host(root: Path, monkeypatch) -> Path:
+    """A host root as the container packages mount it at /host: the setup reads and runs there"""
+    (root / "tmp").mkdir(parents=True)
+    (root / "etc").mkdir()
+    (root / "etc" / "group").write_text(f"root:x:0:\novirt-autoscaling:x:{os.getgid()}:\n")
+    tool = root / setup_tool.SSO_TOOL.lstrip("/")
+    tool.parent.mkdir(parents=True)
+    tool.touch()
+    monkeypatch.setenv(host.HOST_ROOT_ENV, str(root))
+    return root
+
+
+def test_host_paths_and_commands(tmp_path, monkeypatch):
+    monkeypatch.delenv(host.HOST_ROOT_ENV, raising=False)
+    assert host.path("/etc/group") == Path("/etc/group")
+    assert host.command(["psql"]) == ["psql"]
+    root = fake_host(tmp_path / "host", monkeypatch)
+    assert host.path("/etc/group") == root / "etc" / "group"
+    assert host.command(["psql", "-At"]) == ["chroot", str(root), "psql", "-At"]
+    assert host.group_id("ovirt-autoscaling") == os.getgid()
+    assert host.group_id("nobody-here") is None
+
+
 def test_sso_client_is_registered_once(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(config, "CONF_DIR", tmp_path)
+    root = fake_host(tmp_path / "host", monkeypatch)
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path / "etc")
     monkeypatch.setattr(config, "OVIRT_URL", "https://engine.example.com/ovirt-engine/api")
     calls = []
 
     def tool(cmd, **kwargs):
         calls.append(cmd)
         output = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--conf-file-name="))
-        with open(output, "w") as f:
+        with open(str(root) + output, "w") as f:  # the tool runs chrooted to the host
             f.write("SSO_CLIENT_ID=ovirt-autoscaling\nSSO_CLIENT_SECRET=s3cr3t\nSSO_CLIENT_CERTIFICATE_FILE=x\n")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", tool)
     assert setup_tool.main(["sso"]) == 0
-    assert calls[0][0] == setup_tool.SSO_TOOL
+    assert calls[0][:3] == ["chroot", str(root), setup_tool.SSO_TOOL]
     assert "--callback-prefix-url=https://engine.example.com/ovirt-autoscaling-api/" in calls[0]
     assert "--client-id=ovirt-autoscaling" in calls[0]
-    written = tmp_path / "conf.d" / "30-auth.conf"
+    assert not any((root / "tmp").iterdir())
+    written = tmp_path / "etc" / "conf.d" / "30-auth.conf"
     values = config.load([written], environ={})
     assert (values["AUTH_SSO_CLIENT_ID"], values["AUTH_SSO_CLIENT_SECRET"]) == ("ovirt-autoscaling", "s3cr3t")
     assert stat.S_IMODE(written.stat().st_mode) == 0o640
+    assert written.stat().st_gid == os.getgid()
 
     # a new secret would not reach an engine that used the client: only with --force
     assert setup_tool.main(["sso"]) == 0 and len(calls) == 1

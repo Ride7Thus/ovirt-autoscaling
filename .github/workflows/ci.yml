@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [postgresql, mariadb, sqlite]
+        include:
+          - database: postgresql
+            url: postgresql://postgres:test@127.0.0.1:5432/postgres
+          - database: mariadb
+            url: mariadb://root:test@127.0.0.1:3306/test
+          - database: sqlite
+            url: sqlite:////tmp/ovirt-autoscaling-test.db
+    services:
+      # only the service of the matrix entry is started (an empty image skips it)
+      postgres:
+        image: ${{ matrix.database == 'postgresql' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: ${{ matrix.database == 'mariadb' && 'mariadb:11' || '' }}
+        env:
+          MARIADB_ROOT_PASSWORD: test
+          MARIADB_DATABASE: test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: ${{ matrix.url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      # the oVirt SDK and pycurl are built against libxml2 and libcurl
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libxml2-dev libcurl4-openssl-dev
+      - run: pip install -r requirements-dev.txt -e .
+      - run: ruff check .
+      # the contract the GUI is built against must match the API
+      - run: python -m ovirt_autoscaling.api.openapi --check
+      # the migration must build exactly the schema described by ovirt_autoscaling/db/models.py
+      - run: OVIRT_AUTOSCALING__DATABASE__URL=$TEST_DATABASE_URL ovirt-autoscaling-setup db upgrade
+      - run: OVIRT_AUTOSCALING__DATABASE__URL=$TEST_DATABASE_URL alembic check
+      - run: pytest -q
+
+  rpm:
+    runs-on: ubuntu-latest
+    container: quay.io/centos/centos:stream9
+    steps:
+      - run: dnf -q -y install git
+      - uses: actions/checkout@v4
+      - name: Build the RPMs
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' ovirt_autoscaling/__init__.py)
+          packaging/rpmbuild.sh rpm "$version" "ovirt-autoscaling:$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpms
+          path: dist/rpmbuild/RPMS/
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: make image-tar ENGINE=docker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: dist/ovirt-autoscaling-image.tar

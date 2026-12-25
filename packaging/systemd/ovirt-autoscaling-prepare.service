@@ -1,0 +1,9 @@
+[Unit]
+Description=Prepare the configuration of oVirt Autoscaling
+Documentation=https://github.com/Ride7Thus/ovirt-autoscaling
+# runs again on every (re)start of ovirt-autoscaling.service (Requires=)
+Before=ovirt-autoscaling.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/ovirt-autoscaling/prepare

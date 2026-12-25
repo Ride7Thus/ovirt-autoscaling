@@ -1,0 +1,30 @@
+# ovirt-autoscaling from the venv of the package ovirt-autoscaling. The API listens on
+# 127.0.0.1:8098, behind the engine's Apache at /ovirt-autoscaling-api/.
+[Unit]
+Description=oVirt Autoscaling (API and controller)
+Documentation=https://github.com/Ride7Thus/ovirt-autoscaling
+Wants=network-online.target
+After=network-online.target postgresql.service ovirt-engine.service
+# writes /run/ovirt-autoscaling/auto.conf (engine URL and CA) before the configuration is read
+Requires=ovirt-autoscaling-prepare.service
+After=ovirt-autoscaling-prepare.service
+
+[Service]
+User=ovirt-autoscaling
+Group=ovirt-autoscaling
+ExecStart=/usr/libexec/ovirt-autoscaling/venv/bin/ovirt-autoscaling
+Restart=always
+RestartSec=5
+# /var/lib/ovirt-autoscaling: a SQLite database, if one is used
+StateDirectory=ovirt-autoscaling
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

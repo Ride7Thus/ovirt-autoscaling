@@ -1,0 +1,41 @@
+# Image of ovirt-autoscaling: API and controller. Runs on the engine host as the unit
+# ovirt-autoscaling (packages ovirt-autoscaling-podman / -docker), with the host network and
+# the configuration of the host mounted at /etc/ovirt-autoscaling and /run/ovirt-autoscaling.
+# Elsewhere: -e OVIRT_AUTOSCALING__API__HOST=0.0.0.0 and the options as environment variables.
+
+# ---- build: wheels for EL9 (the oVirt SDK and pycurl are compiled against libxml2 and libcurl)
+FROM quay.io/centos/centos:stream9 AS build
+RUN dnf -q -y install python3.12 python3.12-pip python3.12-devel gcc libxml2-devel libcurl-devel openssl-devel \
+ && dnf clean all
+WORKDIR /src
+COPY requirements.txt ./
+RUN python3.12 -m pip wheel -q --no-cache-dir --wheel-dir /wheels -r requirements.txt
+COPY pyproject.toml README.md LICENSE ./
+COPY ovirt_autoscaling ovirt_autoscaling
+RUN python3.12 -m pip wheel -q --no-cache-dir --no-deps --wheel-dir /wheels .
+
+# ---- runtime
+FROM registry.access.redhat.com/ubi9/python-312-minimal:latest
+ARG APP_VERSION=0.0.0
+# commit (-dirty with uncommitted changes) and UTC build date
+ARG APP_COMMIT=unknown
+ARG APP_BUILD_DATE=
+LABEL name="ovirt-autoscaling" \
+      version="${APP_VERSION}" \
+      summary="Auto scaling groups of oVirt VMs: API and controller" \
+      org.opencontainers.image.revision="${APP_COMMIT}" \
+      org.opencontainers.image.created="${APP_BUILD_DATE}" \
+      org.opencontainers.image.source="https://github.com/Ride7Thus/ovirt-autoscaling" \
+      org.opencontainers.image.licenses="GPL-2.0-only"
+USER 0
+# libcurl.so.4 of pycurl: libcurl-minimal, already in the image (HTTP/HTTPS)
+RUN microdnf -y install libxml2 && microdnf clean all
+COPY LICENSE /licenses/LICENSE
+COPY --from=build /wheels /tmp/wheels
+RUN pip install -q --no-cache-dir --no-index /tmp/wheels/*.whl && rm -rf /tmp/wheels
+USER 1001
+EXPOSE 8098
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python3", "-c", "import os, sys, urllib.request; port = os.environ.get('OVIRT_AUTOSCALING__API__PORT', '8098'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4).status == 200 else 1)"]
+ENTRYPOINT []
+CMD ["ovirt-autoscaling"]

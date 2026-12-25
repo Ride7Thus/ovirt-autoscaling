@@ -1,0 +1,12 @@
+#!/bin/sh
+# Prints the container engine that runs ovirt-autoscaling: podman with the -podman package
+# (quadlet file), docker with the -docker package (unit file).
+if [ -e /etc/containers/systemd/ovirt-autoscaling.container ]; then
+    echo podman
+elif [ -e /usr/lib/systemd/system/ovirt-autoscaling.service ] && \
+     grep -q '^ExecStart=/usr/bin/docker ' /usr/lib/systemd/system/ovirt-autoscaling.service; then
+    echo docker
+else
+    echo "ovirt-autoscaling: not run in a container (install ovirt-autoscaling-podman or -docker)" >&2
+    exit 1
+fi
