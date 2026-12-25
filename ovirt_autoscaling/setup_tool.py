@@ -42,23 +42,29 @@ def _warn_environment() -> None:
 def db_setup_engine(args) -> int:
     from ovirt_autoscaling.db import setup
 
+    from ovirt_autoscaling import host
+
     engine_db = setup.read_engine_config(Path(args.engine_config))
     plan = setup.plan_engine(engine_db, config.CONF_DIR)
-    if args.print_sql or not plan.local:
+    # a database on this host that is not run by its postgres user (e.g. in a container) is
+    # prepared by its administrator, as a remote one
+    by_psql = plan.local and host.user_ids("postgres") is not None
+    if args.print_sql or not by_psql:
+        # the SQL alone on stdout: `... | psql` applies it
         print(f"-- Run as a superuser in the database {engine_db.database} on {engine_db.host}:{engine_db.port}")
         print(plan.sql)
-        print(f"-- and allow password access of {setup.ROLE} to {engine_db.database} in pg_hba.conf, "
-              f"like the engine user {engine_db.user} has it")
+        print(f"Allow password access of {setup.ROLE} to {engine_db.database} in pg_hba.conf, "
+              f"like the engine user {engine_db.user} has it", file=sys.stderr)
         if args.print_sql:
             return 0
     else:
         setup.prepare_local_engine_db(engine_db, plan)
 
     path = setup.write_database_conf(config.CONF_DIR, plan.url, plan.schema)
-    print(f"Wrote {path}")
+    print(f"Wrote {path}", file=sys.stderr if not by_psql else sys.stdout)
     _warn_environment()
-    if not plan.local:
-        print("Run `ovirt-autoscaling-setup db upgrade` once the SQL above has been applied")
+    if not by_psql:
+        print("Run `ovirt-autoscaling-setup db upgrade` once the SQL above has been applied", file=sys.stderr)
         return 0
     _apply(plan.url, plan.schema)
     print(f"The tables are in the schema {plan.schema} of the engine database {engine_db.database}; "

@@ -109,6 +109,23 @@ def test_print_sql_for_the_engine_database(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "etc" / "conf.d").exists()
 
 
+def test_local_engine_database_without_postgres_user_is_left_to_its_administrator(tmp_path, monkeypatch, capsys):
+    """e.g. the database in a container of its own: only SQL on stdout, the configuration is written"""
+    root = fake_host(tmp_path / "host", monkeypatch)  # no postgres in its /etc/passwd
+    (root / "etc" / "passwd").write_text("root:x:0:0::/root:/bin/sh\n")
+    conf = root / setup.ENGINE_DB_CONFIG.relative_to("/")
+    conf.parent.mkdir(parents=True)
+    conf.write_text(ENGINE_CONF)
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path / "etc")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("psql must not run"))
+    assert setup_tool.main(["db", "setup", "--engine"]) == 0
+    out, err = capsys.readouterr()
+    assert out.startswith("-- Run as a superuser") and "Wrote" not in out
+    assert "CREATE ROLE ovirt_autoscaling" in out and "db upgrade" in err
+    written = config.load([tmp_path / "etc" / "conf.d" / "10-database.conf"], environ={})
+    assert make_url(written["DATABASE_URL"]).password in out
+
+
 def test_metrics_setup_writes_the_source(tmp_path, monkeypatch, capsys):
     from tests.test_dwh import DWH_CONF
 
