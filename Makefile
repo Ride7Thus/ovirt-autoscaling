@@ -13,6 +13,10 @@ LOCAL_IMAGE := localhost/ovirt-autoscaling:$(VERSION)
 COMMIT := $(shell git describe --always --dirty --abbrev=7 2>/dev/null || echo unknown)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 BUILD_ARGS = --build-arg APP_VERSION=$(VERSION) --build-arg APP_COMMIT=$(COMMIT) --build-arg APP_BUILD_DATE=$(BUILD_DATE)
+# podman builds OCI images by default, which drop HEALTHCHECK
+ifneq ($(findstring podman,$(ENGINE)),)
+BUILD_ARGS += --format docker
+endif
 # linux/amd64 to build the image and the venv RPM for x86_64 elsewhere
 PLATFORM ?=
 

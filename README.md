@@ -248,7 +248,8 @@ where the engine's Apache passes it on to `127.0.0.1:8098`.
 The unit is `ovirt-autoscaling` with all three of `ovirt-autoscaling`, `-podman` and `-docker`.
 They conflict with each other, and `dnf swap ovirt-autoscaling ovirt-autoscaling-podman` moves
 from one to another; the configuration stays with `-common`. A running service is started
-again after the swap.
+again after the swap. `ovirt-autoscaling-image` needs `-podman` or `-docker`: remove it before
+a swap to `ovirt-autoscaling`.
 
 ```bash
 dnf install ovirt-autoscaling                 # or ovirt-autoscaling-podman ovirt-autoscaling-image
