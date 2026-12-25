@@ -403,4 +403,4 @@ of `ovirt_autoscaling/db/types.py`, so it works on all three databases, and chec
 
 GNU General Public License, version 2 ([LICENSE](LICENSE)). The authorization plugins in
 `ovirt_autoscaling/auth` are ported from ovirt-provider-ovn (GPLv2 or later) and keep its
-copyright notice.
+copyright notice. Contributors are listed in [AUTHORS](AUTHORS).
