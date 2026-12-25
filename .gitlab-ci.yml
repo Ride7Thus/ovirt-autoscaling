@@ -14,6 +14,8 @@ stages:
     - pip install -r requirements-dev.txt -e .
   script:
     - ruff check .
+    # the contract the GUI is built against must match the API
+    - python -m ovirt_autoscaling.api.openapi --check
     # the migration must build exactly the schema described by ovirt_autoscaling/db/models.py
     - OVIRT_AUTOSCALING__DATABASE__URL=$TEST_DATABASE_URL ovirt-autoscaling-setup db upgrade
     - OVIRT_AUTOSCALING__DATABASE__URL=$TEST_DATABASE_URL alembic check

@@ -3,8 +3,9 @@
 Auto scaling groups of oVirt VMs, after AWS EC2 Auto Scaling: a FastAPI service with a
 background controller that keeps every group at the capacity it needs.
 
-- **API** (`ovirt_autoscaling/api`): groups, scaling rules, cluster profiles, instances. Used by
-  the oVirt WebAdmin plugin (`ovirt-autoscaling-gui`).
+- **API v2** (`ovirt_autoscaling/api`): groups, scaling policies, cluster profiles, instances,
+  for users with an SSO token of the engine. Used by the oVirt WebAdmin plugin
+  (`ovirt-autoscaling-gui`).
 - **Controller** (`ovirt_autoscaling/controller`): every `[CONTROLLER] interval` seconds it
   reconciles every group (only one controller per database is active, see *Leader lease*).
 
@@ -117,7 +118,7 @@ the cloud-init of the template, so the Node name is the VM name.
   than `[KUBERNETES] drain-warn-minutes` sends a warning to oVirt events. When the Kubernetes API is
   unreachable the node keeps draining; it is deleted without its pods being evicted only when
   its VM is down or gone. A cancelled drain uncordons the node.
-- **Other removals** (group deletion, `DELETE /instances/{id}` without `drain`, failed instances)
+- **Other removals** (group deletion, `DELETE /v2/instances/{vm_id}` without `drain`, failed instances)
   delete the VM right away and then the Node object, again once it is no longer Ready.
 - **VM size.** `vm_cpu` (vCPUs, as cores of one socket) and `vm_ram` (GiB) replace the
   template's size for new VMs, so one template serves several node profiles. The memory is
@@ -192,7 +193,13 @@ url = http://prometheus.example.com:9090
 | `API` | `host` / `port` | `0.0.0.0` / `8000` | API listen address |
 | `API` | `reload` | `false` | uvicorn auto-reload (development only) |
 | `LOGGING` | `level` | `INFO` | |
-| `OVIRT` | `url`, `username`, `password`, `ca-file` | — | oVirt engine API (required) |
+| `AUTH` | `auth-plugin` | `role` | Who may use the API: `role`, `group` or `username` (see *Authentication*) |
+| `AUTH` | `sso-client-id` / `sso-client-secret` | `ovirt-autoscaling` / — | SSO client of the service; written by `setup sso` |
+| `AUTH` | `admin-role-id` / `admin-role-scope` | SuperUser (`00000000-0000-0000-0000-000000000001`) / `system` | `role`: the role, and where it has to be assigned (`system` or `any`) |
+| `AUTH` | `admin-group-attribute-name` / `admin-group-attribute-value` | `AAA_AUTHZ_GROUP_NAME;java.lang.String;0eebe54f-…` / — | `group`: the group attribute and its value (required) |
+| `AUTH` | `admin-user-name` | `admin@internal` | `username`: the one user allowed |
+| `AUTH` | `token-cache-seconds` / `timeout` | `60` / `30` | How long a successful token check is remembered / seconds per SSO or engine API request |
+| `OVIRT` | `url`, `username`, `password`, `ca-file` | — | oVirt engine API (required); its host also serves the SSO the tokens are checked with |
 | `OVIRT` | `vm-ready-timeout` / `vm-ready-interval` | `1800` / `5` | Waiting for a new VM to leave `image_locked` (cloning disks takes time) |
 | `OVIRT` | `vm-ip-timeout` | `600` | Waiting for the VM IP (guest agent) |
 | `OVIRT` | `shutdown-retries` / `shutdown-timeout` | `3` / `60` | Graceful shutdown attempts / seconds each, then force stop |
@@ -229,6 +236,7 @@ Installation is from RPM packages (they come later). From a checkout:
 ```bash
 pip install .
 ovirt-autoscaling-setup db setup --engine   # or --url ...: see Database
+ovirt-autoscaling-setup sso                 # on the engine host: see Authentication
 ovirt-autoscaling                           # API and controller
 ```
 
@@ -273,18 +281,64 @@ new leader resumes it.
   `ovirt_autoscaler_group_desired_capacity`, `ovirt_autoscaler_group_instances{state}`,
   `ovirt_autoscaler_actions_total`, ...)
 
-## API notes
+## API v2
 
-- Ids in paths are UUIDs; anything else returns 422. `/instances/{id}` is the oVirt VM id.
-- Rules: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
+The contract is [docs/openapi/autoscaling-v2.yaml](docs/openapi/autoscaling-v2.yaml) (generated
+from the code, the GUI is built against it); the service also serves it at `/docs` and
+`/openapi.json`.
+
+| Path | Methods |
+|---|---|
+| `/v2/tokens` | `POST` user name and password → SSO token (no token needed) |
+| `/v2/info` | `GET` version, metrics source, minimum `evaluation_period`, controller state |
+| `/v2/groups`, `/v2/groups/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (202: the controller deletes the VMs, then the group) |
+| `/v2/groups/{id}/set-desired-capacity` | `POST`, see below |
+| `/v2/groups/{id}/instances` | `GET` |
+| `/v2/groups/{id}/policies`, `/v2/policies/{id}` | scaling policies (the rules of the `metrics` mode): `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
+| `/v2/cluster-profiles`, `/v2/cluster-profiles/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while a group uses it) |
+| `/v2/instances?autoscaling_group_id=`, `/v2/instances/{vm_id}` | `GET`; `GET`, `DELETE`, see below |
+
+- Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
+- Policies: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
   `evaluation_period` and `adjustment_value` > 0, `threshold` in (0, 100].
 - Groups: `min_size <= max_size`, sizes >= 0; `desired_capacity` is clamped by the controller.
   `scaling_mode` is `metrics` or `manual`. `tags` is a map of strings (keys up to 128
-  characters, values up to 256).
+  characters, values up to 256). `PATCH` changes the fields given; `vm_cpu` / `vm_ram` may be
+  set to `null` (the template's size again).
+
+The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
+
+### Authentication
+
+Every `/v2` path but `/v2/tokens` needs an SSO token of the engine, as
+`Authorization: Bearer <token>` or `X-Auth-Token: <token>`; without one the answer is 401, for
+a user `[AUTH] auth-plugin` does not allow 403. `/healthz` and `/metrics` are open.
+
+- The WebAdmin plugin passes the session token of WebAdmin on. Scripts get one from
+  `POST /v2/tokens` with `{"username": "admin@internal", "password": "..."}`.
+- `auth-plugin = role` (default): users that have the role `admin-role-id` (SuperUser by
+  default), on the System object, or with `admin-role-scope = any` on any object, also through
+  a group. `group`: members of the group whose `admin-group-attribute-name` is
+  `admin-group-attribute-value`. `username`: only `admin-user-name`.
+- The check asks the SSO token-info with the SSO client of the service; for a token of another
+  client (WebAdmin) the engine REST API is asked as that user. A successful check is remembered
+  for `token-cache-seconds`.
+- `ovirt-autoscaling-setup sso` (on the engine host, as root) registers the SSO client with
+  `ovirt-register-sso-client-tool` and writes `[AUTH] sso-client-id` and `sso-client-secret`
+  to `conf.d/30-auth.conf` (mode 0640). A re-run keeps the client; `--force` registers it with
+  a new secret, after which ovirt-engine has to be restarted (it keeps secrets it has used).
+
+```bash
+TOKEN=$(curl -s --cacert /etc/pki/ovirt-engine/ca.pem -H 'Content-Type: application/json' \
+  -d '{"username": "admin@internal", "password": "..."}' "$URL/v2/tokens" | jq -r .token)
+curl -s -H "Authorization: Bearer $TOKEN" "$URL/v2/groups"
+```
+
+The authorization plugins are ported from ovirt-provider-ovn (`provider/auth/plugins/ovirt`).
 
 ### Setting the desired capacity
 
-`POST /autoscaling_groups/{id}/set-desired-capacity` with
+`POST /v2/groups/{id}/set-desired-capacity` with
 `{"desired_capacity": 5, "honor_cooldown": false}`, like AWS SetDesiredCapacity: the active
 controller creates or drains instances to match within a cycle.
 
@@ -295,7 +349,7 @@ controller creates or drains instances to match within a cycle.
 
 ### Removing a specific instance
 
-`DELETE /instances/{id}` removes this VM instead of one the controller would choose (202):
+`DELETE /v2/instances/{vm_id}` removes this VM instead of one the controller would choose (202):
 
 | Query parameter | `true` | `false` (default) |
 |---|---|---|
@@ -306,8 +360,9 @@ To scale a group down by a VM of your choice (the VM `<naming_template>-abc123` 
 instance whose `id` ends with `abc123`):
 
 ```bash
-VM_ID=$(curl -s "$URL/instances" | jq -r '.[] | select(.id | endswith("abc123")) | .instance_id')
-curl -X DELETE "$URL/instances/$VM_ID?drain=true&decrement_desired_capacity=true"
+AUTH="Authorization: Bearer $TOKEN"
+VM_ID=$(curl -s -H "$AUTH" "$URL/v2/instances" | jq -r '.[] | select(.id | endswith("abc123")) | .instance_id')
+curl -X DELETE -H "$AUTH" "$URL/v2/instances/$VM_ID?drain=true&decrement_desired_capacity=true"
 ```
 
 The request is stored with the instance (`termination_requested`), so it does not matter
@@ -334,6 +389,10 @@ TEST_DATABASE_URL=mariadb://root:test@127.0.0.1:53306/test .venv/bin/pytest
 
 TEST_DATABASE_URL=sqlite:////tmp/ovirt-autoscaling-test.db .venv/bin/pytest
 ```
+
+After a change of the API, regenerate the contract (CI and a test check it is up to date):
+`python -m ovirt_autoscaling.api.openapi`. `tests/test_auth.py` fakes the SSO and the REST API
+of the engine with aioresponses.
 
 A new migration: `alembic revision --autogenerate -m "..."` with
 `OVIRT_AUTOSCALING__DATABASE__URL` pointing to a database at the newest revision. Use the types

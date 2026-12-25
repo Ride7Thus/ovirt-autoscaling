@@ -1,6 +1,7 @@
 """ovirt-autoscaling-setup db: engine database configuration, SQL, pg_hba.conf, config file, CLI"""
 import asyncio
 import stat
+import subprocess
 import uuid
 
 import pytest
@@ -127,6 +128,42 @@ def test_metrics_setup_writes_the_source(tmp_path, monkeypatch, capsys):
 
     assert setup_tool.main(["metrics", "--dwh", "--dwh-config", str(tmp_path / "none.conf")]) == 1
     assert "is DWH installed" in capsys.readouterr().err
+
+
+def test_sso_client_is_registered_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config, "CONF_DIR", tmp_path)
+    monkeypatch.setattr(config, "OVIRT_URL", "https://engine.example.com/ovirt-engine/api")
+    calls = []
+
+    def tool(cmd, **kwargs):
+        calls.append(cmd)
+        output = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--conf-file-name="))
+        with open(output, "w") as f:
+            f.write("SSO_CLIENT_ID=ovirt-autoscaling\nSSO_CLIENT_SECRET=s3cr3t\nSSO_CLIENT_CERTIFICATE_FILE=x\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", tool)
+    assert setup_tool.main(["sso"]) == 0
+    assert calls[0][0] == setup_tool.SSO_TOOL
+    assert "--callback-prefix-url=https://engine.example.com/ovirt-autoscaling-api/" in calls[0]
+    assert "--client-id=ovirt-autoscaling" in calls[0]
+    written = tmp_path / "conf.d" / "30-auth.conf"
+    values = config.load([written], environ={})
+    assert (values["AUTH_SSO_CLIENT_ID"], values["AUTH_SSO_CLIENT_SECRET"]) == ("ovirt-autoscaling", "s3cr3t")
+    assert stat.S_IMODE(written.stat().st_mode) == 0o640
+
+    # a new secret would not reach an engine that used the client: only with --force
+    assert setup_tool.main(["sso"]) == 0 and len(calls) == 1
+    assert "registered already" in capsys.readouterr().out
+    assert setup_tool.main(["sso", "--force"]) == 0 and len(calls) == 2
+    assert "restart ovirt-engine" in capsys.readouterr().out
+
+    def failing(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "Parameter required but not found: client-id")
+
+    monkeypatch.setattr(subprocess, "run", failing)
+    assert setup_tool.main(["sso", "--force"]) == 1
+    assert "Parameter required" in capsys.readouterr().err
 
 
 @requires_postgres

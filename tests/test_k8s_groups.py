@@ -14,7 +14,7 @@ from tests.conftest import (
     run_with_db,
     settle,
 )
-from tests.test_api import api, group_payload, rule_payload
+from tests.test_api import api, group_payload, make_profile, policy_payload
 from tests.test_controller import load, name_vms
 from tests.test_k8s import node, pod
 
@@ -218,27 +218,26 @@ def test_drain_requested_via_api_cordons_the_node():
 
 def test_api_accepts_kubernetes_groups_and_request_rules():
     async def scenario(client):
-        profile = (await client.post("/cluster_profiles", json={"cpu_max": 64, "ram_max": 256})).json()
+        profile = await make_profile(client, cpu_max=64, ram_max=256)
         payload = group_payload(profile["id"], kubernetes_node=True, vm_cpu=8, vm_ram=32)
-        group = (await client.post("/autoscaling_groups", json=payload)).json()
+        group = (await client.post("/groups", json=payload)).json()
         assert (group["kubernetes_node"], group["vm_cpu"], group["vm_ram"]) == (True, 8, 32)
 
         bad = group_payload(profile["id"], vm_cpu=0)
-        assert (await client.post("/autoscaling_groups", json=bad)).status_code == 422
+        assert (await client.post("/groups", json=bad)).status_code == 422
 
-        updated = (await client.put(f"/autoscaling_groups/{group['id']}", json={"vm_ram": 16})).json()
+        updated = (await client.patch(f"/groups/{group['id']}", json={"vm_ram": 16})).json()
         assert (updated["kubernetes_node"], updated["vm_cpu"], updated["vm_ram"]) == (True, 8, 16)
-        kept = (await client.put(f"/autoscaling_groups/{group['id']}", json={"desired_capacity": 2})).json()
+        kept = (await client.patch(f"/groups/{group['id']}", json={"desired_capacity": 2})).json()
         assert (kept["kubernetes_node"], kept["vm_ram"]) == (True, 16)
-        cleared = (await client.put(f"/autoscaling_groups/{group['id']}", json={"vm_cpu": None, "name": None})).json()
+        cleared = (await client.patch(f"/groups/{group['id']}", json={"vm_cpu": None, "name": None})).json()
         assert (cleared["vm_cpu"], cleared["vm_ram"], cleared["name"]) == (None, 16, group["name"])
 
-        plain = (await client.post("/autoscaling_groups", json=group_payload(profile["id"], name="runners"))).json()
+        plain = (await client.post("/groups", json=group_payload(profile["id"], name="runners"))).json()
         assert (plain["kubernetes_node"], plain["vm_cpu"], plain["vm_ram"]) == (False, None, None)
 
-        rule = await client.post("/scaling_rules", json=rule_payload(group["id"], metric_name="cpu_requests"))
-        assert rule.status_code == 201
-        rule = await client.post("/scaling_rules", json=rule_payload(group["id"], metric_name="disk_requests"))
-        assert rule.status_code == 422
+        policies = f"/groups/{group['id']}/policies"
+        assert (await client.post(policies, json=policy_payload(metric_name="cpu_requests"))).status_code == 201
+        assert (await client.post(policies, json=policy_payload(metric_name="disk_requests"))).status_code == 422
 
     api(scenario)

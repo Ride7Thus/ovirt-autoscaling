@@ -39,6 +39,9 @@ class ScalingRuleBase(BaseModel):
 class ScalingRuleCreate(ScalingRuleBase):
     metric_name: MetricName
     comparison_operator: ComparisonOperator
+    # Kept from 1.x, not used by the controller (the API v2 does not show them)
+    adjustment_type: str = "absolute"
+    scaling_rule_type: str = "step"
     adjustment_value: int = Field(gt=0)
     evaluation_period: int = Field(gt=0, description="Minutes")
     threshold: float = Field(gt=0, le=100, description="Percent")

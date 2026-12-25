@@ -1,3 +1,4 @@
+"""API v2 against a real database; the token check is replaced (see test_auth.py for it)"""
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -12,12 +13,24 @@ from tests.conftest import make_controller, make_group, make_instance, requires_
 pytestmark = requires_db
 
 
-def api(scenario):
+def api(scenario, authorized=True):
     async def wrapped():
         transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test/v2") as client:
             await scenario(client)
-    run_with_db(wrapped)
+
+    if authorized:
+        main.app.dependency_overrides[main.authenticated] = lambda: None
+    try:
+        run_with_db(wrapped)
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+async def make_profile(client, cpu_max=60, ram_max=110):
+    resp = await client.post("/cluster-profiles", json={"cpu_max": cpu_max, "ram_max": ram_max})
+    assert resp.status_code == 201
+    return resp.json()
 
 
 def group_payload(profile_id, **overrides):
@@ -36,55 +49,65 @@ def group_payload(profile_id, **overrides):
     return payload
 
 
-def rule_payload(group_id, **overrides):
+def policy_payload(**overrides):
     payload = {
-        "autoscaling_group_id": group_id,
         "metric_name": "cpu",
         "comparison_operator": ">",
-        "adjustment_type": "absolute",
         "adjustment_value": 2,
         "evaluation_period": 3,
         "threshold": 70,
-        "scaling_rule_type": "step",
     }
     payload.update(overrides)
     return payload
 
 
-def test_group_and_rule_validation():
+def test_group_and_policy_validation():
     async def scenario(client):
-        profile = (await client.post("/cluster_profiles", json={"cpu_max": 60, "ram_max": 110})).json()
-        assert (await client.post("/cluster_profiles", json={"cpu_max": 0, "ram_max": 110})).status_code == 422
+        profile = await make_profile(client)
+        assert (await client.post("/cluster-profiles", json={"cpu_max": 0, "ram_max": 110})).status_code == 422
 
-        assert (await client.post("/autoscaling_groups", json=group_payload(profile["id"], min_size=6))).status_code == 422
-        resp = await client.post("/autoscaling_groups", json=group_payload(profile["id"]))
+        assert (await client.post("/groups", json=group_payload(profile["id"], min_size=6))).status_code == 422
+        resp = await client.post("/groups", json=group_payload(str(uuid.uuid4())))
+        assert resp.status_code == 422 and "does not exist" in resp.json()["detail"]
+        resp = await client.post("/groups", json=group_payload(profile["id"]))
         assert resp.status_code == 201
         group = resp.json()
-        assert group["marked_for_deletion"] is False
+        assert group["marked_for_deletion"] is False and group["scaling_mode"] == "metrics"
+        assert [g["id"] for g in (await client.get("/groups")).json()] == [group["id"]]
 
         # partial update is validated against the stored values
-        resp = await client.put(f"/autoscaling_groups/{group['id']}", json={"min_size": 7})
+        resp = await client.patch(f"/groups/{group['id']}", json={"min_size": 7})
         assert resp.status_code == 422
-        resp = await client.put(f"/autoscaling_groups/{group['id']}", json={"max_size": 7, "min_size": 2})
+        resp = await client.patch(f"/groups/{group['id']}", json={"max_size": 7, "min_size": 2})
         assert resp.status_code == 200 and resp.json()["max_size"] == 7
+        resp = await client.patch(f"/groups/{group['id']}", json={"cluster_configuration_profile_id": str(uuid.uuid4())})
+        assert resp.status_code == 422
 
-        assert (await client.post("/scaling_rules", json=rule_payload(group["id"], metric_name="disk"))).status_code == 422
-        assert (await client.post("/scaling_rules", json=rule_payload(group["id"], comparison_operator="=>"))).status_code == 422
-        assert (await client.post("/scaling_rules", json=rule_payload(group["id"], evaluation_period=0))).status_code == 422
-        assert (await client.post("/scaling_rules", json=rule_payload(str(uuid.uuid4())))).status_code == 404
-        resp = await client.post("/scaling_rules", json=rule_payload(group["id"]))
+        policies = f"/groups/{group['id']}/policies"
+        assert (await client.post(policies, json=policy_payload(metric_name="disk"))).status_code == 422
+        assert (await client.post(policies, json=policy_payload(comparison_operator="=>"))).status_code == 422
+        assert (await client.post(policies, json=policy_payload(evaluation_period=0))).status_code == 422
+        assert (await client.post(f"/groups/{uuid.uuid4()}/policies", json=policy_payload())).status_code == 404
+        resp = await client.post(policies, json=policy_payload())
         assert resp.status_code == 201
+        policy = resp.json()
+        assert policy["autoscaling_group_id"] == group["id"] and "adjustment_type" not in policy
 
-        rules = (await client.get(f"/autoscaling_groups/{group['id']}/scaling_rules")).json()
-        assert [r["metric_name"] for r in rules] == ["cpu"]
+        assert [p["metric_name"] for p in (await client.get(policies)).json()] == ["cpu"]
+        resp = await client.patch(f"/policies/{policy['id']}", json={"threshold": 80})
+        assert resp.status_code == 200 and resp.json()["threshold"] == 80
+        assert (await client.get(f"/policies/{policy['id']}")).json()["threshold"] == 80
+        assert (await client.delete(f"/policies/{policy['id']}")).status_code == 204
+        assert (await client.get(f"/policies/{policy['id']}")).status_code == 404
+        assert (await client.delete(f"/policies/{policy['id']}")).status_code == 404
 
     api(scenario)
 
 
 def test_invalid_ids_are_rejected_not_500():
     async def scenario(client):
-        assert (await client.get("/autoscaling_groups/not-a-uuid")).status_code == 422
-        assert (await client.get(f"/autoscaling_groups/{uuid.uuid4()}")).status_code == 404
+        assert (await client.get("/groups/not-a-uuid")).status_code == 422
+        assert (await client.get(f"/groups/{uuid.uuid4()}")).status_code == 404
         assert (await client.delete("/instances/123")).status_code == 422
 
     api(scenario)
@@ -94,8 +117,26 @@ def test_delete_group_marks_it():
     async def scenario(client):
         async with get_db() as db:
             group = await make_group(db)
-        resp = await client.delete(f"/autoscaling_groups/{group.id}")
-        assert resp.status_code == 200 and resp.json()["marked_for_deletion"] is True
+        resp = await client.delete(f"/groups/{group.id}")
+        assert resp.status_code == 202 and resp.json()["marked_for_deletion"] is True
+
+    api(scenario)
+
+
+def test_instances_of_a_group():
+    async def scenario(client):
+        async with get_db() as db:
+            group = await make_group(db, name="a")
+            other = await make_group(db, name="b")
+            mine = await make_instance(db, group)
+            await make_instance(db, other)
+
+        listed = (await client.get(f"/groups/{group.id}/instances")).json()
+        assert [i["instance_id"] for i in listed] == [str(mine.instance_id)]
+        listed = (await client.get("/instances", params={"autoscaling_group_id": str(group.id)})).json()
+        assert [i["instance_id"] for i in listed] == [str(mine.instance_id)]
+        assert len((await client.get("/instances")).json()) == 2
+        assert (await client.get(f"/groups/{uuid.uuid4()}/instances")).status_code == 404
 
     api(scenario)
 
@@ -119,7 +160,7 @@ def test_scale_down_chosen_instance(monkeypatch):
 
         # a repeated request does not shrink the group twice
         assert (await client.delete(f"/instances/{chosen.instance_id}", params=params)).status_code == 202
-        assert (await client.get(f"/autoscaling_groups/{group.id}")).json()["desired_capacity"] == 2
+        assert (await client.get(f"/groups/{group.id}")).json()["desired_capacity"] == 2
 
         listed = {i["instance_id"]: i for i in (await client.get("/instances")).json()}
         assert listed[str(chosen.instance_id)]["termination_requested"] == "drain"
@@ -162,7 +203,7 @@ def test_immediate_delete_on_active_controller(monkeypatch):
         assert controller.ovirt.destroyed == [str(inst.instance_id)]
         assert (await client.get(f"/instances/{inst.instance_id}")).status_code == 404
         # without decrement_desired_capacity the group gets a replacement
-        assert (await client.get(f"/autoscaling_groups/{group.id}")).json()["desired_capacity"] == 2
+        assert (await client.get(f"/groups/{group.id}")).json()["desired_capacity"] == 2
 
     api(scenario)
 
@@ -186,13 +227,13 @@ def test_delete_on_standby_is_stored_for_the_active_controller(monkeypatch):
 
 def test_scaling_mode_of_a_group():
     async def scenario(client):
-        profile = (await client.post("/cluster_profiles", json={"cpu_max": 60, "ram_max": 110})).json()
-        group = (await client.post("/autoscaling_groups", json=group_payload(profile["id"]))).json()
+        profile = await make_profile(client)
+        group = (await client.post("/groups", json=group_payload(profile["id"]))).json()
         assert group["scaling_mode"] == "metrics"
 
         bad = group_payload(profile["id"], scaling_mode="schedule")
-        assert (await client.post("/autoscaling_groups", json=bad)).status_code == 422
-        resp = await client.put(f"/autoscaling_groups/{group['id']}", json={"scaling_mode": "manual"})
+        assert (await client.post("/groups", json=bad)).status_code == 422
+        resp = await client.patch(f"/groups/{group['id']}", json={"scaling_mode": "manual"})
         assert resp.status_code == 200 and resp.json()["scaling_mode"] == "manual"
 
     api(scenario)
@@ -200,9 +241,9 @@ def test_scaling_mode_of_a_group():
 
 def test_set_desired_capacity():
     async def scenario(client):
-        profile = (await client.post("/cluster_profiles", json={"cpu_max": 60, "ram_max": 110})).json()
-        group = (await client.post("/autoscaling_groups", json=group_payload(profile["id"], max_size=5))).json()
-        url = f"/autoscaling_groups/{group['id']}/set-desired-capacity"
+        profile = await make_profile(client)
+        group = (await client.post("/groups", json=group_payload(profile["id"], max_size=5))).json()
+        url = f"/groups/{group['id']}/set-desired-capacity"
 
         resp = await client.post(url, json={"desired_capacity": 4})
         assert resp.status_code == 200 and resp.json()["desired_capacity"] == 4
@@ -211,10 +252,10 @@ def test_set_desired_capacity():
         assert resp.status_code == 422 and "max_size 5" in resp.json()["detail"]
         assert (await client.post(url, json={"desired_capacity": 0})).status_code == 422  # min_size 1
         assert (await client.post(url, json={"desired_capacity": -1})).status_code == 422
-        missing = f"/autoscaling_groups/{uuid.uuid4()}/set-desired-capacity"
+        missing = f"/groups/{uuid.uuid4()}/set-desired-capacity"
         assert (await client.post(missing, json={"desired_capacity": 1})).status_code == 404
 
-        # a scale-down by the rules started the cooldown: honored on request only, and only downwards
+        # a scale-down by the policies started the cooldown: honored on request only, and only downwards
         async with get_db() as db:
             await crud.create_or_update_autoscaling_timer(
                 db, group["id"], {"not_before_down": datetime.now(timezone.utc) + timedelta(minutes=5)}
@@ -226,62 +267,85 @@ def test_set_desired_capacity():
         resp = await client.post(url, json={"desired_capacity": 2})
         assert resp.status_code == 200 and resp.json()["desired_capacity"] == 2
 
-        assert (await client.delete(f"/autoscaling_groups/{group['id']}")).status_code == 200
+        assert (await client.delete(f"/groups/{group['id']}")).status_code == 202
         resp = await client.post(url, json={"desired_capacity": 3})
         assert resp.status_code == 409 and "being deleted" in resp.json()["detail"]
 
     api(scenario)
 
 
-def test_dwh_source_needs_rules_of_two_minutes_at_least(monkeypatch):
+def test_dwh_source_needs_policies_of_two_minutes_at_least(monkeypatch):
     monkeypatch.setattr(main.controller.metrics, "source", SimpleNamespace(name="dwh", min_evaluation_period=2))
 
     async def scenario(client):
-        profile = (await client.post("/cluster_profiles", json={"cpu_max": 60, "ram_max": 110})).json()
-        group = (await client.post("/autoscaling_groups", json=group_payload(profile["id"]))).json()
+        profile = await make_profile(client)
+        group = (await client.post("/groups", json=group_payload(profile["id"]))).json()
+        policies = f"/groups/{group['id']}/policies"
 
-        resp = await client.post("/scaling_rules", json=rule_payload(group["id"], evaluation_period=1))
+        resp = await client.post(policies, json=policy_payload(evaluation_period=1))
         assert resp.status_code == 422 and "at least 2 minutes" in resp.json()["detail"]
         # Kubernetes requests do not come from DWH
-        resp = await client.post("/scaling_rules", json=rule_payload(
-            group["id"], metric_name="cpu_requests", evaluation_period=1
-        ))
+        resp = await client.post(policies, json=policy_payload(metric_name="cpu_requests", evaluation_period=1))
         assert resp.status_code == 201
 
-        rule = (await client.post("/scaling_rules", json=rule_payload(group["id"], evaluation_period=2))).json()
-        assert (await client.put(f"/scaling_rules/{rule['id']}", json={"evaluation_period": 1})).status_code == 422
-        assert (await client.put(f"/scaling_rules/{rule['id']}", json={"threshold": 80})).status_code == 200
-        assert (await client.put(f"/scaling_rules/{uuid.uuid4()}", json={"threshold": 80})).status_code == 404
+        policy = (await client.post(policies, json=policy_payload(evaluation_period=2))).json()
+        assert (await client.patch(f"/policies/{policy['id']}", json={"evaluation_period": 1})).status_code == 422
+        assert (await client.patch(f"/policies/{policy['id']}", json={"threshold": 80})).status_code == 200
+        assert (await client.patch(f"/policies/{uuid.uuid4()}", json={"threshold": 80})).status_code == 404
+
+        info = (await client.get("/info")).json()
+        assert info["metrics_source"] == "dwh" and info["min_evaluation_period"] == 2
 
     api(scenario)
 
 
-def test_health_and_metrics_endpoints():
+def test_health_metrics_and_info():
     async def scenario(client):
-        resp = await client.get("/healthz")
+        resp = await client.get("http://test/healthz")
         assert resp.status_code == 503  # controller is not started in tests
         assert resp.json()["leader"] is False
-        metrics = (await client.get("/metrics")).text
+        metrics = (await client.get("http://test/metrics")).text
         assert "ovirt_autoscaler_up 0" in metrics
+
+        info = (await client.get("/info")).json()
+        assert info["metrics_source"] == "prometheus" and info["auth_plugin"] == "role"
+        assert info["controller"] == {"healthy": False, "leader": False}
 
     api(scenario)
 
 
 def test_profile_in_use_cannot_be_deleted():
     async def scenario(client):
-        profile = (await client.post("/cluster_profiles", json={"cpu_max": 60, "ram_max": 110})).json()
-        group = (await client.post("/autoscaling_groups", json=group_payload(profile["id"]))).json()
+        profile = await make_profile(client)
+        group = (await client.post("/groups", json=group_payload(profile["id"]))).json()
 
-        resp = await client.delete(f"/cluster_profiles/{profile['id']}")
+        resp = await client.delete(f"/cluster-profiles/{profile['id']}")
         assert resp.status_code == 409 and "runners" in resp.json()["detail"]
 
-        assert (await client.delete(f"/autoscaling_groups/{group['id']}")).status_code == 200
-        resp = await client.delete(f"/cluster_profiles/{profile['id']}")
+        assert (await client.delete(f"/groups/{group['id']}")).status_code == 202
+        resp = await client.delete(f"/cluster-profiles/{profile['id']}")
         assert resp.status_code == 409 and "being deleted" in resp.json()["detail"]
 
         async with get_db() as db:
             await crud.finalize_autoscaling_group_deletion(db, group["id"])
-        assert (await client.delete(f"/cluster_profiles/{profile['id']}")).status_code == 200
-        assert (await client.delete(f"/cluster_profiles/{profile['id']}")).status_code == 404
+        assert (await client.delete(f"/cluster-profiles/{profile['id']}")).status_code == 204
+        assert (await client.delete(f"/cluster-profiles/{profile['id']}")).status_code == 404
 
     api(scenario)
+
+
+def test_without_a_token_only_health_metrics_and_tokens_are_open():
+    async def scenario(client):
+        for method, path in [("GET", "/groups"), ("POST", "/groups"), ("GET", "/info"),
+                             ("GET", "/instances"), ("DELETE", f"/instances/{uuid.uuid4()}"),
+                             ("GET", "/cluster-profiles"), ("PATCH", f"/policies/{uuid.uuid4()}")]:
+            resp = await client.request(method, path)
+            assert resp.status_code == 401, (method, path)
+            assert resp.headers["www-authenticate"] == "Bearer"
+        assert (await client.get("http://test/metrics")).status_code == 200
+        assert (await client.get("http://test/healthz")).status_code == 503
+        assert (await client.post("/tokens", json={})).status_code == 422  # reached, not refused
+        # the 1.x paths are gone
+        assert (await client.get("http://test/autoscaling_groups")).status_code == 404
+
+    api(scenario, authorized=False)

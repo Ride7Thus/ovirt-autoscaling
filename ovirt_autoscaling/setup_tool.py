@@ -7,14 +7,17 @@
     ovirt-autoscaling-setup db import --from URL       copy the data of a 1.x database
     ovirt-autoscaling-setup metrics --dwh              cpu / ram of the VMs from oVirt DWH
     ovirt-autoscaling-setup metrics --prometheus URL   cpu / ram from Prometheus (libvirt exporter)
+    ovirt-autoscaling-setup sso                        register the SSO client of the API (engine host)
 
 `db setup` writes conf.d/10-database.conf and applies the migrations; `metrics` writes
-conf.d/20-metrics.conf.
+conf.d/20-metrics.conf; `sso` conf.d/30-auth.conf.
 """
 import argparse
 import asyncio
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from ovirt_autoscaling import config
@@ -132,6 +135,64 @@ def metrics_setup(args) -> int:
     return 0
 
 
+SSO_TOOL = "/usr/bin/ovirt-register-sso-client-tool"
+AUTH_CONF_NAME = "30-auth.conf"
+ENGINE_CA = "/etc/pki/ovirt-engine/ca.pem"
+
+
+def _default_callback_prefix() -> str | None:
+    from urllib.parse import urlsplit
+
+    host = urlsplit(config.OVIRT_URL or "").hostname
+    return f"https://{host}/ovirt-autoscaling-api/" if host else None
+
+
+def register_sso_client(client_id: str, ca_file: str, callback_prefix: str) -> str:
+    """Registers the client in the engine database (on the engine host, as root); returns its secret"""
+    from ovirt_autoscaling.db.setup import SetupError
+
+    with tempfile.TemporaryDirectory(prefix="ovirt-autoscaling-sso-") as tmp:
+        output = Path(tmp) / "sso-client.conf"
+        try:
+            result = subprocess.run([
+                SSO_TOOL, f"--client-id={client_id}", f"--client-ca-location={ca_file}",
+                f"--callback-prefix-url={callback_prefix}", f"--conf-file-name={output}",
+            ], capture_output=True, text=True)
+        except FileNotFoundError:
+            raise SetupError(f"{SSO_TOOL} not found: run this on the engine host") from None
+        if result.returncode != 0 or not output.exists():
+            raise SetupError(f"{SSO_TOOL} failed: {(result.stderr or result.stdout).strip()}")
+        for line in output.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "SSO_CLIENT_SECRET" and value.strip():
+                return value.strip()
+    raise SetupError(f"{SSO_TOOL} wrote no SSO_CLIENT_SECRET")
+
+
+def sso_setup(args) -> int:
+    from ovirt_autoscaling.db.setup import SetupError, write_private_conf
+
+    path = config.CONF_DIR / "conf.d" / AUTH_CONF_NAME
+    if path.exists() and not args.force:
+        existing = config.load([path], environ={})
+        if existing["AUTH_SSO_CLIENT_SECRET"]:
+            print(f"The SSO client {existing['AUTH_SSO_CLIENT_ID']} is registered already ({path}); "
+                  "--force registers it again")
+            return 0
+    callback = args.callback_prefix_url or _default_callback_prefix()
+    if not callback:
+        raise SetupError("[OVIRT] url is not set: give --callback-prefix-url https://<engine>/ovirt-autoscaling-api/")
+
+    secret = register_sso_client(args.client_id, args.client_ca_location, callback)
+    write_private_conf(path, ["# Written by ovirt-autoscaling-setup sso", "[AUTH]",
+                              f"sso-client-id = {args.client_id}", f"sso-client-secret = {secret}"])
+    print(f"Registered the SSO client {args.client_id}; wrote {path}")
+    if args.force:
+        print("The engine keeps the old secret of a client it has used: restart ovirt-engine")
+    print("Restart ovirt-autoscaling to use it")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ovirt-autoscaling-setup", description=__doc__.split("\n")[1])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -163,6 +224,12 @@ def main(argv: list[str] | None = None) -> int:
                          "(default /etc/ovirt-engine/engine.conf.d/10-setup-dwh-database.conf)")
     metrics.add_argument("--no-check", action="store_true", help="with --dwh: do not try the database first")
 
+    sso = commands.add_parser("sso", help="register the SSO client the API checks tokens with (on the engine host)")
+    sso.add_argument("--client-id", default="ovirt-autoscaling")
+    sso.add_argument("--client-ca-location", default=ENGINE_CA, help=f"default {ENGINE_CA}")
+    sso.add_argument("--callback-prefix-url", help="default https://<host of [OVIRT] url>/ovirt-autoscaling-api/")
+    sso.add_argument("--force", action="store_true", help="register again with a new secret")
+
     args = parser.parse_args(argv)
     from ovirt_autoscaling.db.importer import ImportFailed
     from ovirt_autoscaling.db.setup import ENGINE_DB_CONFIG, SetupError
@@ -170,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "metrics":
             return metrics_setup(args)
+        if args.command == "sso":
+            return sso_setup(args)
         if args.db_command == "setup" and args.engine:
             args.engine_config = args.engine_config or str(ENGINE_DB_CONFIG)
             return db_setup_engine(args)

@@ -51,6 +51,25 @@ def _options() -> dict[str, Option]:
         "API_RELOAD": o("API", "reload", False, bool),
         "LOG_LEVEL": o("LOGGING", "level", "INFO"),
 
+        # --- Authorization of API users: SSO tokens of the engine, like ovirt-provider-ovn ---
+        # role: users with admin-role-id; group: members of the admin group; username: admin-user-name only
+        "AUTH_PLUGIN": o("AUTH", "auth-plugin", "role"),
+        # The SSO client of the service, registered by `ovirt-autoscaling-setup sso`
+        "AUTH_SSO_CLIENT_ID": o("AUTH", "sso-client-id", "ovirt-autoscaling"),
+        "AUTH_SSO_CLIENT_SECRET": o("AUTH", "sso-client-secret", None),
+        "AUTH_ADMIN_USER_NAME": o("AUTH", "admin-user-name", "admin@internal"),
+        # SuperUser; 'system': the role assigned on the System object, 'any': on any object
+        "AUTH_ADMIN_ROLE_ID": o("AUTH", "admin-role-id", "00000000-0000-0000-0000-000000000001"),
+        "AUTH_ADMIN_ROLE_SCOPE": o("AUTH", "admin-role-scope", "system"),
+        "AUTH_ADMIN_GROUP_ATTRIBUTE_NAME": o(
+            "AUTH", "admin-group-attribute-name",
+            "AAA_AUTHZ_GROUP_NAME;java.lang.String;0eebe54f-b429-44f3-aa80-4704cbb16835",
+        ),
+        "AUTH_ADMIN_GROUP_ATTRIBUTE_VALUE": o("AUTH", "admin-group-attribute-value", None),
+        # Seconds a successful token check is remembered (failures never are)
+        "AUTH_TOKEN_CACHE_SECONDS": o("AUTH", "token-cache-seconds", 60, int),
+        "AUTH_TIMEOUT": o("AUTH", "timeout", 30, int),
+
         # --- oVirt engine ---
         "OVIRT_URL": o("OVIRT", "url", None),
         "OVIRT_USERNAME": o("OVIRT", "username", None),
