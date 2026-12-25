@@ -265,6 +265,19 @@ def test_every_v2_path_but_tokens_needs_a_token_in_the_contract():
             assert secured == (path.startswith("/v2") and path != "/v2/tokens"), (method, path)
 
 
+def test_every_error_answer_of_the_contract_has_the_error_body():
+    spec = main.app.openapi()
+    for path, operations in spec["paths"].items():
+        for method, operation in operations.items():
+            for code, answer in operation["responses"].items():
+                if int(code) < 400:
+                    continue
+                schema = answer.get("content", {}).get("application/json", {}).get("schema")
+                assert schema == {"$ref": "#/components/schemas/Error"}, (method, path, code)
+            if "{" in path:
+                assert "404" in operation["responses"], (method, path)
+
+
 def test_the_contract_file_is_up_to_date():
     pytest.importorskip("yaml")
     from ovirt_autoscaling.api import openapi

@@ -57,14 +57,35 @@ paths:
                 $ref: '#/components/schemas/Token'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/info:
     get:
       tags:
@@ -80,8 +101,35 @@ paths:
                 $ref: '#/components/schemas/Info'
         '401':
           description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - HTTPBearer: []
       - APIKeyHeader: []
@@ -103,8 +151,35 @@ paths:
                 title: Response List Groups
         '401':
           description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - HTTPBearer: []
       - APIKeyHeader: []
@@ -128,14 +203,35 @@ paths:
                 $ref: '#/components/schemas/Group'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - HTTPBearer: []
       - APIKeyHeader: []
@@ -165,14 +261,41 @@ paths:
                 $ref: '#/components/schemas/Group'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     patch:
       tags:
       - groups
@@ -204,14 +327,41 @@ paths:
                 $ref: '#/components/schemas/Group'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       tags:
       - groups
@@ -238,14 +388,41 @@ paths:
                 $ref: '#/components/schemas/Group'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/groups/{group_id}/set-desired-capacity:
     post:
       tags:
@@ -285,16 +462,47 @@ paths:
                 $ref: '#/components/schemas/Group'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '409':
-          description: Group being deleted, or in its cooldown with honor_cooldown
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Group being deleted, or in its cooldown with honor_cooldown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/groups/{group_id}/instances:
     get:
       tags:
@@ -325,14 +533,41 @@ paths:
                 title: Response List Group Instances
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/groups/{group_id}/policies:
     get:
       tags:
@@ -362,14 +597,41 @@ paths:
                 title: Response List Policies
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     post:
       tags:
       - policies
@@ -401,14 +663,41 @@ paths:
                 $ref: '#/components/schemas/Policy'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/policies/{policy_id}:
     get:
       tags:
@@ -435,14 +724,41 @@ paths:
                 $ref: '#/components/schemas/Policy'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     patch:
       tags:
       - policies
@@ -474,14 +790,41 @@ paths:
                 $ref: '#/components/schemas/Policy'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       tags:
       - policies
@@ -503,14 +846,41 @@ paths:
           description: Successful Response
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/cluster-profiles:
     get:
       tags:
@@ -529,8 +899,35 @@ paths:
                 title: Response List Cluster Profiles
         '401':
           description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - HTTPBearer: []
       - APIKeyHeader: []
@@ -554,14 +951,35 @@ paths:
                 $ref: '#/components/schemas/ClusterProfile'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - HTTPBearer: []
       - APIKeyHeader: []
@@ -591,14 +1009,41 @@ paths:
                 $ref: '#/components/schemas/ClusterProfile'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     patch:
       tags:
       - cluster profiles
@@ -630,14 +1075,41 @@ paths:
                 $ref: '#/components/schemas/ClusterProfile'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       tags:
       - cluster profiles
@@ -659,16 +1131,47 @@ paths:
           description: Successful Response
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '409':
-          description: A group uses the profile
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A group uses the profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/instances:
     get:
       tags:
@@ -700,14 +1203,35 @@ paths:
                 title: Response List Instances
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/instances/{vm_id}:
     get:
       tags:
@@ -734,14 +1258,41 @@ paths:
                 $ref: '#/components/schemas/Instance'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       tags:
       - instances
@@ -792,16 +1343,47 @@ paths:
                 $ref: '#/components/schemas/Instance'
         '401':
           description: No token, or the engine does not accept it
-        '403':
-          description: The user is not allowed to manage autoscaling
-        '409':
-          description: decrement_desired_capacity at min_size, or drain outside a group
-        '422':
-          description: Validation Error
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: decrement_desired_capacity at min_size, or drain outside a group
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   schemas:
     ClusterProfile:
@@ -894,6 +1476,43 @@ components:
       required:
       - desired_capacity
       title: DesiredCapacity
+    Error:
+      properties:
+        detail:
+          anyOf:
+          - type: string
+          - items:
+              $ref: '#/components/schemas/ErrorDetail'
+            type: array
+          title: Detail
+          description: The message; for a request outside the schema (422) the list of its problems
+      type: object
+      required:
+      - detail
+      title: Error
+      description: The body of every error answer
+    ErrorDetail:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Loc
+        msg:
+          type: string
+          title: Msg
+        type:
+          type: string
+          title: Type
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+      title: ErrorDetail
+      description: One problem of a request outside the schema
     Group:
       properties:
         name:
@@ -1148,15 +1767,6 @@ components:
       type: object
       title: GroupUpdate
       description: Only the fields given change; vm_cpu / vm_ram may be set to null (the template's again)
-    HTTPValidationError:
-      properties:
-        detail:
-          items:
-            $ref: '#/components/schemas/ValidationError'
-          type: array
-          title: Detail
-      type: object
-      title: HTTPValidationError
     Info:
       properties:
         version:
@@ -1421,27 +2031,6 @@ components:
       - username
       - password
       title: TokenRequest
-    ValidationError:
-      properties:
-        loc:
-          items:
-            anyOf:
-            - type: string
-            - type: integer
-          type: array
-          title: Location
-        msg:
-          type: string
-          title: Message
-        type:
-          type: string
-          title: Error Type
-      type: object
-      required:
-      - loc
-      - msg
-      - type
-      title: ValidationError
   securitySchemes:
     HTTPBearer:
       type: http

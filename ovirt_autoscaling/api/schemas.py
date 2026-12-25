@@ -101,3 +101,17 @@ class Info(BaseModel):
     min_evaluation_period: int = Field(description="Minutes a cpu / ram policy has to cover at least")
     auth_plugin: str
     controller: ControllerInfo
+
+
+class ErrorDetail(BaseModel):
+    """One problem of a request outside the schema"""
+    loc: list[str | int]
+    msg: str
+    type: str
+
+
+class Error(BaseModel):
+    """The body of every error answer"""
+    detail: str | list[ErrorDetail] = Field(
+        description="The message; for a request outside the schema (422) the list of its problems"
+    )

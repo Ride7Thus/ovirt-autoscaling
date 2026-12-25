@@ -23,6 +23,7 @@ from ovirt_autoscaling.api.schemas import (
     ClusterProfileCreate,
     ClusterProfileUpdate,
     DesiredCapacity,
+    Error,
     Group,
     GroupCreate,
     GroupUpdate,
@@ -102,13 +103,25 @@ async def authenticated(
 public = APIRouter(prefix="/v2", tags=["auth"])
 v2 = APIRouter(prefix="/v2", dependencies=[Depends(authenticated)])
 
-NOT_AUTHORIZED = {
-    401: {"description": "No token, or the engine does not accept it"},
-    403: {"description": "The user is not allowed to manage autoscaling"},
+def error(description: str) -> dict:
+    """An error answer in the contract: every one has the body Error"""
+    return {"model": Error, "description": description}
+
+
+# The answers every /v2 operation may give. 422 replaces FastAPI's HTTPValidationError: the
+# handlers also answer 422 with a message (e.g. min_size > max_size), not only with a list.
+ERRORS = {
+    401: error("No token, or the engine does not accept it"),
+    403: error("The user is not allowed to manage autoscaling"),
+    422: error("The request is outside the schema (detail: the list of problems), "
+               "or a value is not allowed (detail: the message)"),
+    502: error("The engine is not reachable"),
+    504: error("The engine did not answer in time"),
 }
+NOT_FOUND = {404: error("No such object")}
 
 
-@public.post("/tokens", response_model=Token, status_code=status.HTTP_201_CREATED, responses=NOT_AUTHORIZED)
+@public.post("/tokens", response_model=Token, status_code=status.HTTP_201_CREATED, responses=ERRORS)
 async def create_token(payload: TokenRequest):
     """An SSO token of the engine for a user name and password (for clients outside WebAdmin)"""
     try:
@@ -174,12 +187,12 @@ async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_sess
     return await crud.create_autoscaling_group(db, payload.model_dump())
 
 
-@v2.get("/groups/{group_id}", response_model=Group, tags=["groups"])
+@v2.get("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
 async def get_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     return await existing_group(db, group_id)
 
 
-@v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"])
+@v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
 async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSession = Depends(get_session)):
     current = await existing_group(db, group_id)
     data = {
@@ -195,7 +208,8 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
     return await crud.update_autoscaling_group(db, group_id, data)
 
 
-@v2.delete("/groups/{group_id}", response_model=Group, status_code=status.HTTP_202_ACCEPTED, tags=["groups"])
+@v2.delete("/groups/{group_id}", response_model=Group, status_code=status.HTTP_202_ACCEPTED, tags=["groups"],
+           responses=NOT_FOUND)
 async def delete_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     """The group is marked for deletion; the controller deletes its VMs, then the group"""
     group = await crud.mark_autoscaling_group_for_deletion(db, group_id)
@@ -205,7 +219,7 @@ async def delete_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_sessi
 
 
 @v2.post("/groups/{group_id}/set-desired-capacity", response_model=Group, tags=["groups"],
-         responses={409: {"description": "Group being deleted, or in its cooldown with honor_cooldown"}})
+         responses={**NOT_FOUND, 409: error("Group being deleted, or in its cooldown with honor_cooldown")})
 async def set_desired_capacity(group_id: uuid.UUID, payload: DesiredCapacity, db: AsyncSession = Depends(get_session)):
     """
     Set desired_capacity, like AWS SetDesiredCapacity: the active controller creates or
@@ -226,7 +240,8 @@ async def set_desired_capacity(group_id: uuid.UUID, payload: DesiredCapacity, db
     return group
 
 
-@v2.get("/groups/{group_id}/instances", response_model=list[Instance], tags=["groups", "instances"])
+@v2.get("/groups/{group_id}/instances", response_model=list[Instance], tags=["groups", "instances"],
+        responses=NOT_FOUND)
 async def list_group_instances(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     await existing_group(db, group_id)
     return await crud.get_instances_by_group(db, group_id)
@@ -245,21 +260,21 @@ def check_policy_window(metric_name: str, evaluation_period: int) -> None:
         )
 
 
-@v2.get("/groups/{group_id}/policies", response_model=list[Policy], tags=["policies"])
+@v2.get("/groups/{group_id}/policies", response_model=list[Policy], tags=["policies"], responses=NOT_FOUND)
 async def list_policies(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     await existing_group(db, group_id)
     return await crud.get_scaling_rules_by_autoscaling_group(db, group_id)
 
 
 @v2.post("/groups/{group_id}/policies", response_model=Policy, status_code=status.HTTP_201_CREATED,
-         tags=["policies"])
+         tags=["policies"], responses=NOT_FOUND)
 async def create_policy(group_id: uuid.UUID, payload: PolicyCreate, db: AsyncSession = Depends(get_session)):
     await existing_group(db, group_id)
     check_policy_window(payload.metric_name, payload.evaluation_period)
     return await crud.create_scaling_rule(db, {**payload.model_dump(), "autoscaling_group_id": group_id})
 
 
-@v2.get("/policies/{policy_id}", response_model=Policy, tags=["policies"])
+@v2.get("/policies/{policy_id}", response_model=Policy, tags=["policies"], responses=NOT_FOUND)
 async def get_policy(policy_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     policy = await crud.get_scaling_rule(db, policy_id)
     if not policy:
@@ -267,7 +282,7 @@ async def get_policy(policy_id: uuid.UUID, db: AsyncSession = Depends(get_sessio
     return policy
 
 
-@v2.patch("/policies/{policy_id}", response_model=Policy, tags=["policies"])
+@v2.patch("/policies/{policy_id}", response_model=Policy, tags=["policies"], responses=NOT_FOUND)
 async def update_policy(policy_id: uuid.UUID, payload: PolicyUpdate, db: AsyncSession = Depends(get_session)):
     current = await crud.get_scaling_rule(db, policy_id)
     if not current:
@@ -277,7 +292,7 @@ async def update_policy(policy_id: uuid.UUID, payload: PolicyUpdate, db: AsyncSe
     return await crud.update_scaling_rule(db, policy_id, payload.model_dump(exclude_none=True))
 
 
-@v2.delete("/policies/{policy_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["policies"])
+@v2.delete("/policies/{policy_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["policies"], responses=NOT_FOUND)
 async def delete_policy(policy_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     if not await crud.delete_scaling_rule(db, policy_id):
         raise not_found("Policy")
@@ -297,7 +312,8 @@ async def create_cluster_profile(payload: ClusterProfileCreate, db: AsyncSession
     return await crud.create_cluster_configuration_profile(db, payload.model_dump())
 
 
-@v2.get("/cluster-profiles/{profile_id}", response_model=ClusterProfile, tags=["cluster profiles"])
+@v2.get("/cluster-profiles/{profile_id}", response_model=ClusterProfile, tags=["cluster profiles"],
+        responses=NOT_FOUND)
 async def get_cluster_profile(profile_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     profile = await crud.get_cluster_configuration_profile(db, profile_id)
     if not profile:
@@ -305,7 +321,8 @@ async def get_cluster_profile(profile_id: uuid.UUID, db: AsyncSession = Depends(
     return profile
 
 
-@v2.patch("/cluster-profiles/{profile_id}", response_model=ClusterProfile, tags=["cluster profiles"])
+@v2.patch("/cluster-profiles/{profile_id}", response_model=ClusterProfile, tags=["cluster profiles"],
+          responses=NOT_FOUND)
 async def update_cluster_profile(profile_id: uuid.UUID, payload: ClusterProfileUpdate,
                                  db: AsyncSession = Depends(get_session)):
     profile = await crud.update_cluster_configuration_profile(db, profile_id, payload.model_dump(exclude_none=True))
@@ -315,7 +332,7 @@ async def update_cluster_profile(profile_id: uuid.UUID, payload: ClusterProfileU
 
 
 @v2.delete("/cluster-profiles/{profile_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["cluster profiles"],
-           responses={409: {"description": "A group uses the profile"}})
+           responses={**NOT_FOUND, 409: error("A group uses the profile")})
 async def delete_cluster_profile(profile_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     try:
         profile = await crud.delete_cluster_configuration_profile(db, profile_id)
@@ -336,7 +353,7 @@ async def list_instances(autoscaling_group_id: Optional[uuid.UUID] = None, db: A
     return (await db.execute(query)).scalars().all()
 
 
-@v2.get("/instances/{vm_id}", response_model=Instance, tags=["instances"])
+@v2.get("/instances/{vm_id}", response_model=Instance, tags=["instances"], responses=NOT_FOUND)
 async def get_instance(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
     instance = await crud.get_instance(db, vm_id)
     if not instance:
@@ -345,7 +362,7 @@ async def get_instance(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)
 
 
 @v2.delete("/instances/{vm_id}", response_model=Instance, status_code=status.HTTP_202_ACCEPTED, tags=["instances"],
-           responses={409: {"description": "decrement_desired_capacity at min_size, or drain outside a group"}})
+           responses={**NOT_FOUND, 409: error("decrement_desired_capacity at min_size, or drain outside a group")})
 async def delete_instance(
     vm_id: uuid.UUID,
     drain: bool = False,
@@ -380,4 +397,4 @@ async def delete_instance(
 
 
 app.include_router(public)
-app.include_router(v2, responses=NOT_AUTHORIZED)
+app.include_router(v2, responses=ERRORS)
