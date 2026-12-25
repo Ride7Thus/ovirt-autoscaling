@@ -1,0 +1,249 @@
+"""
+Scaling decisions as pure functions (no DB, oVirt or network access),
+so the decision logic can be covered by unit tests.
+"""
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+# '>' rules scale up when the metric is above the threshold (and drive the
+# soft scale-down when it is far below it); '<' rules scale down.
+UP_OPERATORS = (">", ">=")
+DOWN_OPERATORS = ("<", "<=")
+
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+REQUEST_METRICS = {"cpu_requests": "cpu", "ram_requests": "memory"}
+
+
+def is_request_metric(metric_name: str) -> bool:
+    return metric_name in REQUEST_METRICS
+
+
+def load_metric(kubernetes_node: bool, metric_name: str = "cpu") -> str:
+    if kubernetes_node and not is_request_metric(metric_name):
+        return "cpu_requests"
+    return metric_name
+
+
+def vm_size(specs: dict, vm_cpu: int | None, vm_ram: int | None) -> tuple[int, float]:
+    return (vm_cpu or specs["cpu"], vm_ram or specs["ram_gb"])
+
+
+def request_share_limits(rules) -> dict[str, float]:
+    limits = dict.fromkeys(REQUEST_METRICS.values(), 100.0)
+    for rule in rules:
+        if is_request_metric(rule.metric_name) and rule.comparison_operator in UP_OPERATORS:
+            resource = REQUEST_METRICS[rule.metric_name]
+            limits[resource] = min(limits[resource], float(rule.threshold))
+    return limits
+
+
+def ensure_aware(dt: datetime | None) -> datetime | None:
+    """Timestamps without tzinfo are UTC"""
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def is_triggered(operator: str, value: float, threshold: float) -> bool:
+    if operator == ">":
+        return value > threshold
+    if operator == ">=":
+        return value >= threshold
+    if operator == "<":
+        return value < threshold
+    if operator == "<=":
+        return value <= threshold
+    return False
+
+
+def is_mature(provisioned_at: datetime | None, now: datetime, evaluation_period: int, buffer_minutes: int) -> bool:
+    """
+    An instance takes part in metrics only after it has been provisioned for the whole
+    evaluation period (+ buffer). Rows provisioned before provisioned_at existed are old.
+    """
+    if provisioned_at is None:
+        return True
+    return now - ensure_aware(provisioned_at) >= timedelta(minutes=evaluation_period + buffer_minutes)
+
+
+@dataclass(frozen=True)
+class RuleEval:
+    """Result of evaluating one scaling rule. value=None means "no data", never 0% load."""
+    rule: object
+    value: float | None
+
+    @property
+    def threshold(self) -> float:
+        return float(self.rule.threshold)
+
+    @property
+    def triggered(self) -> bool:
+        return self.value is not None and is_triggered(self.rule.comparison_operator, self.value, self.threshold)
+
+
+@dataclass
+class Signals:
+    up: list[RuleEval] = field(default_factory=list)
+    hard_down: list[RuleEval] = field(default_factory=list)
+    soft_down: list[RuleEval] = field(default_factory=list)
+    no_data: list[RuleEval] = field(default_factory=list)
+
+
+def classify(evals: list[RuleEval], soft_scale_down_enabled: bool, soft_divisor: float) -> Signals:
+    signals = Signals()
+    for ev in evals:
+        operator = ev.rule.comparison_operator
+        if operator not in UP_OPERATORS and operator not in DOWN_OPERATORS:
+            continue
+        if ev.value is None:
+            signals.no_data.append(ev)
+        elif operator in UP_OPERATORS:
+            if ev.triggered:
+                signals.up.append(ev)
+            elif soft_scale_down_enabled and ev.value < ev.threshold / soft_divisor:
+                signals.soft_down.append(ev)
+        elif ev.triggered:
+            signals.hard_down.append(ev)
+    return signals
+
+
+@dataclass(frozen=True)
+class DownDecision:
+    amount: int
+    evals: tuple
+    kind: str  # 'hard' | 'soft'
+
+    @property
+    def evaluation_period(self) -> int:
+        return max(ev.rule.evaluation_period for ev in self.evals)
+
+    @property
+    def metric_name(self) -> str:
+        return self.evals[0].rule.metric_name
+
+
+def scale_down_decision(signals: Signals) -> DownDecision | None:
+    """
+    Scale down only when no rule asks for more capacity and every rule has data:
+    a rule we could not evaluate (Prometheus down, no mature VMs, ...) blocks scale-down.
+    Hard ('<') rules win over the soft scale-down of '>' rules.
+    """
+    if signals.up or signals.no_data:
+        return None
+    if signals.hard_down:
+        strongest = max(signals.hard_down, key=lambda ev: ev.rule.adjustment_value)
+        others = tuple(ev for ev in signals.hard_down if ev is not strongest)
+        return DownDecision(strongest.rule.adjustment_value, (strongest,) + others, "hard")
+    if signals.soft_down:
+        return DownDecision(1, tuple(signals.soft_down), "soft")
+    return None
+
+
+@dataclass(frozen=True)
+class ScaleUpContext:
+    capacity_limit: int       # min(max_size, instances the cluster profile can hold)
+    current_count: int        # serving instances, including ones still provisioning
+    provisioned_count: int
+    recent_scale_ups: int     # instances created within the rate-limit window
+    rate_limit_count: int
+    rate_limit_window: int
+    critical_multiplier: float
+
+
+def should_scale_up(ctx: ScaleUpContext, metric_value: float, threshold: float,
+                    mature_count: int, fresh_count: int) -> tuple[bool, str]:
+    """Hybrid decision for one triggered '>' rule: limits, rate limit, then predictive check"""
+    threshold = float(threshold)
+    pending_count = ctx.current_count - ctx.provisioned_count
+
+    if ctx.current_count >= ctx.capacity_limit:
+        return False, f"at capacity limit={ctx.capacity_limit}"
+
+    if ctx.recent_scale_ups >= ctx.rate_limit_count:
+        return False, (
+            f"rate limit: {ctx.recent_scale_ups} instances created in last "
+            f"{ctx.rate_limit_window}min (max: {ctx.rate_limit_count})"
+        )
+
+    if pending_count > 0:
+        total_expected = mature_count + fresh_count + pending_count
+        # Predict the metric once pending and fresh instances share the load
+        expected = metric_value * mature_count / total_expected if mature_count > 0 else 0.0
+
+        critical_threshold = threshold * ctx.critical_multiplier
+        if metric_value >= critical_threshold:
+            return True, (
+                f"critical load {metric_value:.1f}% >= {critical_threshold:.1f}% "
+                f"(pending instances will be insufficient)"
+            )
+        if expected < threshold:
+            return False, (
+                f"{pending_count} pending + {fresh_count} fresh instance(s) should resolve issue "
+                f"(expected={expected:.1f}% < threshold={threshold})"
+            )
+        return True, (
+            f"pending instances insufficient "
+            f"(expected={expected:.1f}% still > threshold={threshold})"
+        )
+
+    return True, "load exceeds threshold, no pending instances"
+
+
+def profile_instance_limit(cpu_max: int, ram_max: int, vm_cpu: int, vm_ram_gb: float) -> int:
+    """How many VMs of the template fit into the cluster profile"""
+    if vm_cpu <= 0 or vm_ram_gb <= 0:
+        return 0
+    return int(min(cpu_max // vm_cpu, ram_max // vm_ram_gb))
+
+
+def clamp_desired(desired: int, min_size: int, max_size: int, profile_limit: int | None = None) -> int:
+    value = min(max(min_size, desired), max_size)
+    if profile_limit is not None:
+        value = min(value, profile_limit)
+    return value
+
+
+def scale_down_not_before(timer_not_before_down: datetime | None,
+                          latest_provisioned_at: datetime | None,
+                          cooldown: timedelta) -> datetime:
+    """Scale-down cooldown: max(last scale action timer, last provision + cooldown)"""
+    candidates = [EPOCH]
+    if timer_not_before_down is not None:
+        candidates.append(ensure_aware(timer_not_before_down))
+    if latest_provisioned_at is not None:
+        candidates.append(ensure_aware(latest_provisioned_at) + cooldown)
+    return max(candidates)
+
+
+@dataclass(frozen=True)
+class ScaleOutPlan:
+    create: int = 0
+    new_desired: int | None = None
+    evaluate_rules: bool = False
+
+
+def plan_scale_out(gap: int, failed_count: int, min_size: int, serving_count: int, desired: int) -> ScaleOutPlan:
+    """
+    Fewer serving instances than desired.
+    If the gap is entirely caused by failed instances, lower desired (down to min_size)
+    instead of retrying forever; at min_size create a replacement. Otherwise create
+    the genuine part of the gap.
+    """
+    if gap <= failed_count:
+        new_desired = max(min_size, serving_count)
+        if new_desired == desired:
+            return ScaleOutPlan(create=gap)
+        return ScaleOutPlan(new_desired=new_desired, evaluate_rules=True)
+    return ScaleOutPlan(create=gap - failed_count)
+
+
+def drain_order(idle_instances: list, loads: dict[str, float]) -> list:
+    """Candidates for removal: lowest load first, then oldest"""
+    return sorted(
+        idle_instances,
+        key=lambda inst: (
+            loads.get(str(inst.instance_id), 0.0),
+            ensure_aware(inst.provisioned_at) or EPOCH,
+        )
+    )

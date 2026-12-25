@@ -1,0 +1,13 @@
+__pycache__/
+pgdata/
+full.py
+.DS_Store
+venv
+.env
+*.cer
+# oVirt engine CA certificates used by the CI deploy
+!deploy/*.cer
+docker-compose.override.yaml
+.kek
+/upd
+.pytest_cache/

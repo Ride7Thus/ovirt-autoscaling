@@ -1,0 +1,85 @@
+stages:
+  - test
+  - deploy
+
+test:
+  stage: test
+  # The full image already has gcc and the libxml2 headers the oVirt SDK is built with
+  image: python:3.13
+  tags:
+    - common
+  services:
+    - name: postgres:16
+      alias: postgres
+  variables:
+    POSTGRES_PASSWORD: test
+    TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@postgres:5432/postgres
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  cache:
+    paths:
+      - .cache/pip
+  before_script:
+    - pip install -r requirements-dev.txt
+  script:
+    - ruff check .
+    # committed migrations must build exactly the schema described by db/models.py
+    - DATABASE_URL=$TEST_DATABASE_URL alembic upgrade head
+    - DATABASE_URL=$TEST_DATABASE_URL alembic check
+    - pytest -q
+
+# Build and deploy, one manual job per location: deploy/deploy.sh uploads the commit with a
+# generated .env to <location>-ovirt-tools over ssh, deploy/remote.sh builds
+# ovirt-autoscaling:<commit sha> there and recreates the autoscaler. There is no separate
+# build job: the project has no container registry, so every host builds its own image.
+# Settings: deploy/common.env and deploy/<location>.env. Secrets: CI/CD variables
+# OS_PASSWORD and POSTGRES_PASSWORD (per environment), JENKINS_TOKEN, DEPLOY_SSH_KEY (file).
+.deploy:
+  stage: deploy
+  # The org base image already has ssh and git: not every runner may install packages.
+  # Its entrypoint is my_init, which a CI job does not need.
+  image:
+    name: registry.xtools.tv/baseimage-2404:latest
+    entrypoint: [""]
+  variables:
+    DEPLOY_USER: root
+    DEPLOY_DIR: /opt/ovirt-autoscaling
+  # Deploys are started by hand, from master only
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+      when: manual
+      # otherwise the pipeline stays blocked until someone deploys
+      allow_failure: true
+  script:
+    - sh deploy/deploy.sh
+
+# Staging locations (dal2, nyc): the dal2 runners
+.staging:
+  tags:
+    - dal2-terraform
+  environment:
+    deployment_tier: staging
+
+# Production locations (lon2, ams2): the common runners
+.production:
+  tags:
+    - common
+  environment:
+    deployment_tier: production
+
+deploy-dal2:
+  extends: [.deploy, .staging]
+  environment:
+    name: dal2
+  resource_group: dal2
+  variables:
+    LOCATION: dal2
+    DEPLOY_HOST: 10.34.2.121
+
+deploy-lon2:
+  extends: [.deploy, .production]
+  environment:
+    name: lon2
+  resource_group: lon2
+  variables:
+    LOCATION: lon2
+    DEPLOY_HOST: 10.43.1.54
