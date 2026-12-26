@@ -50,7 +50,8 @@ then the attachment is. `GET .../members` lists the members with their `operatin
 
 The member of an instance has the address of its VM in the subnet: the controller lists the
 vNICs of the VM in the engine and asks the provider for their ports
-(`/v2.0/ports?device_id=<vNIC id>`). Each member is created, changed and deleted on its own
+(`/v2.0/ports?device_id=<vNIC id>`: the engine creates the provider port of a vNIC with its id
+as `device_id`). Each member is created, changed and deleted on its own
 (`POST`, `PUT`, `DELETE` of one member: never the `PUT` of all members of a pool), so pools
 shared with other members are safe. The members of the service have the tags
 `ovirt-autoscaling`, `asg:<group id>` and `instance:<VM id>`; the service only ever touches
@@ -90,6 +91,21 @@ The termination of an instance (scale in, `DELETE` without `force`, a replacemen
 The termination can be cancelled only before step 2. The state of the drain is in the database
 (`drain_until` of the member), so a restart of the controller or a new leader goes on where it
 was. `DELETE ...?force=true` deletes the VM at once and its members after it, without draining.
+
+The drain relies on the conntrack entries of OVN (`ct_lb_mark`): checked with OVN 24.03 by the
+integration test `test_lb_member_drain.py` of ovirt-provider-ovn. A connection opened before
+step 2 stays with its member even after the member is deleted, and ends when one side closes it
+or the VM goes away; new connections reach the other members about a second after step 2. This
+holds while the load balancer has no `options:ct_flush=true` (the provider never sets it, OVN
+defaults to false): with it, open connections are reset already at step 2.
+
+### Clients in the VIP subnet
+
+With ovirt-provider-ovn versions that do not have the fix yet, a client in the same subnet as
+the VIP of the load balancer does not reach it (on OVN 24.03, after the DNAT the switch sends the
+packet to the unbound VIP port). Clients in another subnet behind the same router and clients
+through a floating IP on the VIP work. Until the provider is updated, put the VIP in a subnet of
+its own when the clients are in the subnet of the members, e.g. other instances of the groups.
 
 ## Health checks
 
