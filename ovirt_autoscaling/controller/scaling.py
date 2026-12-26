@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 
 from ovirt_autoscaling import config, lifecycle
 from ovirt_autoscaling.controller import policy
+from ovirt_autoscaling.controller.balancing import Balancer, RegistrationPending
+from ovirt_autoscaling.db import lb_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import (
     acquire_lease,
@@ -45,6 +47,7 @@ from ovirt_autoscaling.db.crud import (
 from ovirt_autoscaling.db.database import get_db
 from ovirt_autoscaling.k8s import KubernetesClient, is_ready, share_after_removal
 from ovirt_autoscaling.launch import LaunchSpec, build_initialization, instance_tags, uses_vm_id
+from ovirt_autoscaling.lb import ProviderClient, ProviderError
 from ovirt_autoscaling.metrics.service import MetricsAnalyzer
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.notifications import Dispatcher, Target, messages
@@ -62,19 +65,28 @@ DRAIN = "drain"          # delete once drained (Kubernetes: pods evicted)
 IMMEDIATE = "immediate"  # delete right away
 
 
+# A VM seen in one of these states on two health checks in a row is unhealthy
+BAD_VM_STATUSES = ("down", "paused", "suspended", "not_responding", "unknown")
+
+
 def _status(inst) -> str:
     return (inst.status or "").lower()
 
 
 @dataclass
 class GroupState:
-    """Instances of a group split by lifecycle state"""
+    """
+    Instances of a group split by lifecycle state. Instances in standby or being detached
+    neither serve nor drain; replacements being launched do not serve until they take the
+    place of the instance they replace.
+    """
     instances: list
-    in_flight: int = 0  # creations scheduled whose DB row does not exist yet
+    in_flight: int = 0   # creations scheduled whose DB row does not exist yet
+    replacing: int = 0   # replacement creations whose DB row does not exist yet
 
     @property
     def failed(self) -> list:
-        return [i for i in self.instances if _status(i) == FAILED]
+        return [i for i in self.instances if _status(i) == FAILED and i.replacement_of is None]
 
     @property
     def draining(self) -> list:
@@ -82,11 +94,16 @@ class GroupState:
 
     @property
     def serving(self) -> list:
-        return [i for i in self.instances if _status(i) not in (FAILED, TERMINATING)]
+        return [i for i in self.instances if _status(i) not in lifecycle.NOT_SERVING and i.replacement_of is None]
+
+    @property
+    def replacements(self) -> list:
+        return [i for i in self.instances if _status(i) not in lifecycle.NOT_SERVING and i.replacement_of is not None]
 
     @property
     def provisioned(self) -> list:
-        return [i for i in self.serving if i.provisioned]
+        """The instances in service"""
+        return [i for i in self.serving if i.provisioned and i.lifecycle_state == lifecycle.IN_SERVICE]
 
     @property
     def serving_count(self) -> int:
@@ -95,6 +112,11 @@ class GroupState:
     @property
     def pending_count(self) -> int:
         return self.serving_count - len(self.provisioned)
+
+    @property
+    def occupying_count(self) -> int:
+        """VMs that use the resources of the cluster profile"""
+        return len([i for i in self.instances if _status(i) != FAILED]) + self.in_flight + self.replacing
 
 
 @dataclass(frozen=True)
@@ -138,6 +160,13 @@ class ScalingController:
         # the clock of termination notices, lifecycle actions and activities (tests move it)
         self.clock = lambda: datetime.now(timezone.utc)
         self._terminate_errors: set[str] = set()                   # TERMINATE_ERROR sent once per VM
+
+        # members of the instances in the load balancer pools of ovirt-provider-ovn
+        self.lb = Balancer(ProviderClient.from_config(), ovirt=lambda: self.ovirt, clock=lambda: self.clock())
+        self.register_retry_delay = 10                             # s between registration attempts
+        self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
+        self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
+        self._health_checked: dict[str, datetime] = {}             # group id -> last health check
 
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
         self._deleting: set[str] = set()                           # oVirt ids being deleted
@@ -187,6 +216,7 @@ class ScalingController:
         await self.dispatcher.close()
         await self.metrics.close()
         await self.k8s.close()
+        await self.lb.close()
         await self._release_leadership()
         await asyncio.to_thread(self.ovirt.close)
         logger.info("[controller] Stopped")
@@ -357,7 +387,9 @@ class ScalingController:
         if fresh is None:
             raise RuntimeError("the group was deleted")
         instances = sorted(fresh.instances, key=lambda i: i.created_at)
-        return GroupState(instances, self._creating.get(str(group.id), 0))
+        gid = str(group.id)
+        return GroupState(instances, self._creating.get(gid, 0),
+                          sum(1 for g in self._replacing.values() if g == gid))
 
     async def _set_desired(self, db, group, desired: int):
         await update_autoscaling_group(db, group.id, {"desired_capacity": desired})
@@ -381,8 +413,10 @@ class ScalingController:
           1. keep desired_capacity inside min/max and the cluster profile
           2. when more capacity is needed, cancel drains in progress first
           3. delete drained instances that have become idle
-          4. create / drain instances so that serving instances == desired_capacity
-          5. evaluate scaling rules (they change desired_capacity), in the 'metrics' mode only
+          4. the members of the load balancer pools, standby and detaching instances
+          5. health checks; unhealthy instances are replaced (instance maintenance policy)
+          6. create / drain instances so that serving instances == desired_capacity
+          7. evaluate scaling rules (they change desired_capacity), in the 'metrics' mode only
         """
         logger.info(f"[{group.name}] Starting evaluate_and_scale")
 
@@ -414,6 +448,13 @@ class ScalingController:
                 state = await self._state(db, group)
 
         await self._reap_drained(group, state.draining)
+
+        if await self._balance(group, state):
+            state = await self._state(db, group)
+        if await self._check_health(group, state):
+            state = await self._state(db, group)
+        if await self._replace_unhealthy(db, group, state, profile_limit):
+            state = await self._state(db, group)
 
         self._record_stats(group, state)
         logger.info(
@@ -611,6 +652,170 @@ class ScalingController:
             self.actions[(group.name, "scale_down")] += 1
 
     # ------------------------------------------------------------------
+    # Load balancers, standby, health and replacement
+    # ------------------------------------------------------------------
+
+    async def _balance(self, group, state: GroupState) -> bool:
+        """
+        The load balancer members of the group; instances entering standby or being detached
+        drain and leave their pools, then are in standby / leave the group; instances that left
+        standby are registered again, then in service. True when an instance changed its state.
+        """
+        try:
+            await self.lb.reconcile(group.id, group.name)
+        except Exception as e:
+            logger.error(f"[{group.name}] Reconciliation of the load balancer members failed: {e}")
+        changed = False
+        for inst in state.instances:
+            iid = str(inst.instance_id)
+            if inst.lifecycle_state in (lifecycle.ENTERING_STANDBY, lifecycle.DETACHING):
+                try:
+                    if not (await self.lb.drain(group.id, iid) and await self.lb.deregister(group.id, iid)):
+                        continue
+                except Exception as e:
+                    logger.warning(f"[{group.name}] Could not take VM {iid} out of its load balancer pools: {e}")
+                    continue
+                name = await self._vm_name(inst, group.naming_template)
+                async with get_db() as db:
+                    if inst.lifecycle_state == lifecycle.ENTERING_STANDBY:
+                        done = await lb_crud.finish_entering_standby(db, iid, self.clock())
+                        what = "is in standby"
+                    else:
+                        done = await lb_crud.finish_detach(db, iid, self.clock())
+                        what = "is detached from the group"
+                if done:
+                    logger.info(f"[{group.name}:{name}] Out of the load balancer pools, the instance {what}")
+                    changed = True
+            elif (inst.lifecycle_state == lifecycle.PENDING and inst.provisioned
+                  and _status(inst) not in lifecycle.NOT_SERVING):
+                # left standby: in service again once registered
+                self._spawn_enter_service(group, iid, await self._vm_name(inst, group.naming_template))
+        return changed
+
+    async def _check_health(self, group, state: GroupState) -> bool:
+        """
+        Every [CONTROLLER] health-check-interval, instances in service past the grace period of
+        the group: a VM down, paused, ... on two checks in a row is unhealthy; with the 'lb'
+        health check also a member the pool's health monitor reports in ERROR. True when an
+        instance was marked unhealthy.
+        """
+        gid = str(group.id)
+        now = self.clock()
+        last = self._health_checked.get(gid)
+        if last is not None and (now - last).total_seconds() < config.HEALTH_CHECK_INTERVAL:
+            return False
+        self._health_checked[gid] = now
+        grace = timedelta(seconds=group.health_check_grace_period or 0)
+        candidates = [i for i in state.provisioned if i.health_status != lifecycle.UNHEALTHY
+                      and (i.provisioned_at is None or policy.ensure_aware(i.provisioned_at) + grace <= now)]
+        checked = {str(i.instance_id) for i in candidates}
+        for inst in state.instances:
+            if str(inst.instance_id) not in checked:
+                self._vm_bad.pop(str(inst.instance_id), None)
+        if not candidates:
+            return False
+
+        errors: dict[str, list[str]] = {}
+        if group.health_check_type == lifecycle.HEALTH_CHECK_LB:
+            try:
+                await self.lb.check_monitors(gid, group.name)
+                errors = await self.lb.member_errors(gid)
+            except Exception as e:
+                logger.warning(f"[{group.name}] Could not read the load balancer health of the members: {e}")
+        vms = await asyncio.gather(*(self.ovirt.get_vm(str(i.instance_id)) for i in candidates),
+                                   return_exceptions=True)
+        marked = False
+        for inst, vm in zip(candidates, vms):
+            iid = str(inst.instance_id)
+            if isinstance(vm, BaseException) or vm is None:
+                continue  # unknown; a VM that is gone is removed by the cleanup
+            reason = None
+            status = vm_status(vm)
+            if status in BAD_VM_STATUSES:
+                self._vm_bad[iid] = self._vm_bad.get(iid, 0) + 1
+                if self._vm_bad[iid] >= 2:
+                    reason = f"The VM is {status}"
+            else:
+                self._vm_bad.pop(iid, None)
+            if reason is None and iid in errors:
+                reason = f"The health monitor of load balancer pool {', '.join(errors[iid])} reports an error"
+            if reason is None:
+                continue
+            async with get_db() as db:
+                if not await lb_crud.mark_unhealthy(db, iid, reason):
+                    continue
+            self._vm_bad.pop(iid, None)
+            name = await self._vm_name(inst, group.naming_template)
+            logger.warning(f"[{group.name}:{name}] The instance is unhealthy: {reason}")
+            self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}")
+            marked = True
+        return marked
+
+    async def _replace_unhealthy(self, db, group, state: GroupState, profile_limit: int | None) -> bool:
+        """
+        Unhealthy instances in service are replaced by the instance maintenance policy of the
+        group: a replacement launched first (replacement_of; the instance leaves once the
+        replacement is in service), or the instance terminated first (the gap is filled by the
+        reconciliation). True when something was started.
+        """
+        unhealthy = [i for i in state.provisioned if i.health_status == lifecycle.UNHEALTHY]
+        if not unhealthy:
+            return False
+        gid = str(group.id)
+        replaced = {str(i.replacement_of) for i in state.replacements}
+        replaced |= {old for old, g in self._replacing.items() if g == gid}
+        todo = [i for i in unhealthy if str(i.instance_id) not in replaced and str(i.instance_id) not in self._deleting]
+        if not todo:
+            return False
+        by_id = {str(i.instance_id): i for i in todo}
+        plan = policy.plan_replacement(
+            list(by_id), desired=group.desired_capacity, in_service=len(state.provisioned),
+            pending=state.pending_count, total=state.serving_count + len(state.replacements) + state.replacing,
+            replacing=len(replaced), terminating_unhealthy=sum(
+                1 for i in state.draining if i.health_status == lifecycle.UNHEALTHY),
+            min_pct=group.min_healthy_percentage, max_pct=group.max_healthy_percentage,
+            room=None if profile_limit is None else profile_limit - state.occupying_count,
+        )
+        if plan.no_room:
+            logger.warning(f"[{group.name}] No room in the cluster profile for a replacement: unhealthy instances "
+                           f"are terminated first")
+            self.notifier.send_warning(
+                f"[{group.name}] The cluster profile has no room to launch a replacement first: unhealthy "
+                f"instances are terminated first", throttle_key=f"{gid}:replace-room"
+            )
+        else:
+            self.notifier.reset(f"{gid}:replace-room")
+
+        launch = self._launch.get(gid)
+        for iid in plan.launch:
+            if launch is None:
+                self.notifier.send_error(f"[{group.name}] Cannot replace an instance: launch template version "
+                                         f"{group.launch_template_version} not found", throttle_key=f"{gid}:launch")
+                break
+            name = await self._vm_name(by_id[iid], group.naming_template)
+            info = replace(GroupInfo.of(group, launch), cause=(
+                f"An instance was started to replace the unhealthy instance {name} "
+                f"({by_id[iid].health_status_reason or 'unhealthy'})"
+            ))
+            self._replacing[iid] = gid
+            logger.info(f"[{group.name}:{name}] Launching a replacement first")
+            self._spawn(self._create_instance(info, 1, replacement_of=iid), name=f"replace:{name}")
+
+        notice = group.termination_notice_seconds or 0
+        for iid in plan.terminate:
+            inst = by_id[iid]
+            name = await self._vm_name(inst, group.naming_template)
+            if not await self._take_out_of_service(group, name):
+                logger.warning(f"[{group.name}] Could not {self._out_of_service_action(group)} {name}")
+            termination_time = self.clock() + timedelta(seconds=notice) if notice else None
+            if iid in self._deleting or not await mark_instance_draining(db, iid, termination_time):
+                continue
+            logger.info(f"[{group.name}:{name}] Unhealthy, terminating it first")
+            await self._start_termination(group, inst, name, f"An unhealthy instance was taken out of service "
+                                                             f"({inst.health_status_reason or 'unhealthy'})")
+        return bool(plan.launch or plan.terminate)
+
+    # ------------------------------------------------------------------
     # Instance names
     # ------------------------------------------------------------------
 
@@ -635,8 +840,8 @@ class ScalingController:
     async def _create_instances(self, group, count: int, state: GroupState, profile_limit: int | None) -> int:
         """Schedule `count` VM creations in the background (bounded by the cluster profile)"""
         if profile_limit is not None:
-            # draining instances still use cluster resources
-            count = min(count, profile_limit - state.serving_count - len(state.draining))
+            # draining, standby instances and replacements still use cluster resources
+            count = min(count, profile_limit - state.occupying_count)
 
         if count <= 0:
             logger.info(f"[{group.name}] Cannot scale up (limit reached)")
@@ -665,8 +870,11 @@ class ScalingController:
         logger.info(f"[{group.name}] Scheduled {count} instance creation task(s)")
         return count
 
-    async def _create_instance(self, info: GroupInfo, task_num: int):
-        """Create the VM and its DB row, then bring it up and provision it"""
+    async def _create_instance(self, info: GroupInfo, task_num: int, replacement_of: str | None = None):
+        """
+        Create the VM and its DB row, then bring it up and provision it. A replacement
+        (replacement_of) is counted in self._replacing instead of self._creating.
+        """
         # The DB id is chosen first, so the VM gets its final name right away (no rename)
         db_id = uuid.uuid4()
         name = new_instance_name(info.naming_template, db_id)
@@ -674,7 +882,7 @@ class ScalingController:
 
         # "VM created -> row written" is not interrupted by cancellation (shutdown, lost
         # leadership): a VM without a DB row would never be cleaned up
-        creation = asyncio.ensure_future(self._create_vm_with_row(info, db_id, name, task_num, token))
+        creation = asyncio.ensure_future(self._create_vm_with_row(info, db_id, name, task_num, token, replacement_of))
         self._critical.add(creation)
         creation.add_done_callback(self._critical.discard)
         ovirt_id = await asyncio.shield(creation)
@@ -683,7 +891,7 @@ class ScalingController:
             await self._bring_up(info, ovirt_id, name, resume=False, token=token)
 
     async def _create_vm_with_row(self, info: GroupInfo, db_id: uuid.UUID, name: str, task_num: int,
-                                  token: str | None = None) -> str | None:
+                                  token: str | None = None, replacement_of: str | None = None) -> str | None:
         """Returns the oVirt id, or None when nothing was created"""
         ctx = f"[{info.name}:{name}]"
         ovirt_id = None
@@ -709,6 +917,7 @@ class ScalingController:
                         "lifecycle_state": lifecycle.PENDING,
                         "protected_from_scale_in": info.protect_new,
                         "instance_token": token,
+                        "replacement_of": replacement_of,
                     },
                     id=db_id
                 )
@@ -729,7 +938,10 @@ class ScalingController:
                                         status_message=str(e), event=lifecycle.LAUNCH_ERROR)
             return None
         finally:
-            self._creating[info.id] -= 1
+            if replacement_of is not None:
+                self._replacing.pop(replacement_of, None)
+            else:
+                self._creating[info.id] -= 1
 
     async def _bring_up(self, info: GroupInfo, ovirt_id: str, name: str, resume: bool, token: str | None = None):
         """
@@ -775,7 +987,7 @@ class ScalingController:
                 return
             if await self._start_launching_hooks(info, ovirt_id, vm_name, vm_ip, ctx):
                 return
-            if not await self._mark_in_service(ovirt_id, ctx, info, vm_name):
+            if not await self._enter_service(info, ovirt_id, ctx, vm_name):
                 return
             logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
             if not resume:
@@ -835,19 +1047,60 @@ class ScalingController:
                                                   instance_token=token, api_url=config.public_api_url())
         await self.ovirt.prepare_vm(ovirt_id, launch, initialization, ctx)
 
+    async def _enter_service(self, info: GroupInfo, ovirt_id: str, ctx: str, vm_name: str | None) -> bool:
+        """
+        The instance is registered in the load balancer pools of its group, then it is in
+        service. Registration is retried until [LOAD_BALANCING] register-timeout: the port of a
+        new VM may still be coming; after that the instance fails (and is replaced).
+        """
+        deadline = self.clock() + timedelta(seconds=config.LB_REGISTER_TIMEOUT)
+        while True:
+            if ovirt_id in self._deleting:
+                logger.info(f"{ctx} The instance is being deleted, it is not put in service")
+                return False
+            try:
+                created = await self.lb.register(info.id, ovirt_id, vm_name or ovirt_id)
+                if created:
+                    logger.info(f"{ctx} Registered in {created} load balancer pool(s)")
+                break
+            except (RegistrationPending, ProviderError) as e:
+                if self.clock() >= deadline:
+                    await self._mark_failed(ovirt_id, ctx, f"Not registered in the load balancer pools within "
+                                                           f"{config.LB_REGISTER_TIMEOUT}s: {e}", info, vm_name)
+                    return False
+                logger.warning(f"{ctx} Not registered in the load balancer pools yet: {e}")
+                await asyncio.sleep(self.register_retry_delay)
+        return await self._mark_in_service(ovirt_id, ctx, info, vm_name)
+
+    def _spawn_enter_service(self, group, ovirt_id: str, name: str):
+        """Launching hooks completed, or the instance left standby: register it, then in service"""
+        async def run():
+            ctx = f"[{group.name}:{name}]"
+            try:
+                await self._enter_service(GroupInfo.of(group), ovirt_id, ctx, name)
+            except VmNotFound:
+                logger.error(f"{ctx} VM disappeared from oVirt")
+                await self._mark_failed(ovirt_id, ctx, "The VM disappeared from oVirt")
+
+        self._spawn_once(f"enter:{ovirt_id}", run)
+
     async def _mark_in_service(self, ovirt_id: str, ctx: str, info: GroupInfo | None = None,
                                vm_name: str | None = None, attempts: int = 6) -> bool:
         """
         Pending / Pending:Wait -> InService. Retried: if this write is lost, the healthy VM looks
-        stuck in provisioning and the watchdog would replace it
+        stuck in provisioning and the watchdog would replace it. A replacement takes the place
+        of the instance it replaces: that one starts its termination.
         """
         for attempt in range(1, attempts + 1):
             try:
                 async with get_db() as db:
-                    done = await mark_instance_in_service(db, ovirt_id, self.clock())
+                    done, replaced = await mark_instance_in_service(db, ovirt_id, self.clock())
+                    exited_standby = False
                     if done:
                         await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.SUCCESSFUL,
                                                  self.clock())
+                        exited_standby = await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_EXIT_STANDBY,
+                                                                  lifecycle.SUCCESSFUL, self.clock())
                 break
             except asyncio.CancelledError:
                 raise
@@ -860,10 +1113,22 @@ class ScalingController:
         if not done:
             logger.info(f"{ctx} The instance is no longer pending, it is not put in service")
             return False
-        if info is not None:
+        if info is not None and not exited_standby:
             await self._notify_group(info.id, info.name, lifecycle.LAUNCH, ovirt_id, vm_name,
                                      f"Launching a new VM: {vm_name}", info.cause, lifecycle.SUCCESSFUL)
+        if replaced is not None and info is not None:
+            await self._replaced(info, replaced, vm_name or ovirt_id)
         return True
+
+    async def _replaced(self, info: GroupInfo, old, new_name: str):
+        """The replacement is in service: the instance it replaces leaves like a scale in (notice, drain, hooks)"""
+        hostname = await self._vm_name(old, info.naming_template)
+        reason = old.health_status_reason or "unhealthy"
+        logger.info(f"[{info.name}:{hostname}] Replaced by {new_name}, terminating")
+        if not await self._take_out_of_service(info, hostname):
+            logger.warning(f"[{info.name}] Could not {self._out_of_service_action(info)} {hostname}")
+        await self._start_termination(info, old, hostname,
+                                      f"An unhealthy instance was replaced by {new_name} ({reason})")
 
     async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str, info: GroupInfo | None = None,
                            vm_name: str | None = None):
@@ -874,6 +1139,8 @@ class ScalingController:
                 await lc.cancel_actions(db, ovirt_id, self.clock(), by="failed")
                 await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.FAILED, self.clock(),
                                          reason)
+                await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_EXIT_STANDBY, lifecycle.FAILED,
+                                         self.clock(), reason)
         except Exception as e:
             logger.error(f"{ctx} Could not mark instance as failed: {e}")
         if info is not None:
@@ -939,6 +1206,10 @@ class ScalingController:
             if inst.lifecycle_state == lifecycle.PENDING_WAIT:
                 if abandoned:
                     await self._abandon_launch(group, inst, name, f"Launching lifecycle hooks: {hooks}")
+                elif await self._uses_pools(group.id):
+                    logger.info(f"{ctx} Launching lifecycle hooks completed ({hooks}), registering the instance "
+                                f"in the load balancer pools")
+                    self._spawn_enter_service(group, ovirt_id, name)
                 else:
                     logger.info(f"{ctx} Launching lifecycle hooks completed ({hooks}), the instance is in service")
                     await self._mark_in_service(ovirt_id, ctx, GroupInfo.of(group), name)
@@ -949,6 +1220,11 @@ class ScalingController:
                                                       [lifecycle.TERMINATING_WAIT])
                 if moved:
                     logger.info(f"{ctx} Terminating lifecycle hooks completed ({hooks}), terminating")
+
+    @staticmethod
+    async def _uses_pools(group_id) -> bool:
+        async with get_db() as db:
+            return any(a.state == lb_crud.ADDED for a in await lb_crud.list_attachments(db, group_id))
 
     def on_lifecycle_action_completed(self):
         """An action was completed via the API: the active controller goes on right away"""
@@ -1261,15 +1537,15 @@ class ScalingController:
     async def _undrain(self, db, group, draining: list, needed: int) -> int:
         """
         Capacity is needed again: return instances in their termination notice to service
-        instead of creating VMs. Removals requested via API and terminations that have started
-        are never cancelled.
+        instead of creating VMs. Removals requested via API, terminations that have started
+        and replacements of unhealthy instances are never cancelled.
         """
         restored = []
         for inst in draining:
             if len(restored) >= needed:
                 break
             iid = str(inst.instance_id)
-            if (iid in self._deleting or inst.termination_requested
+            if (iid in self._deleting or inst.termination_requested or inst.health_status == lifecycle.UNHEALTHY
                     or inst.lifecycle_state != lifecycle.TERMINATION_NOTICE):
                 continue
             hostname = await self._vm_name(inst, group.naming_template)
@@ -1294,7 +1570,8 @@ class ScalingController:
 
     async def _advance_termination(self, group, inst, name: str) -> bool:
         """
-        InService:TerminationNotice (once its time has come) -> Terminating -> the terminating
+        InService:TerminationNotice (once its time has come) -> Terminating -> its load balancer
+        members drain (no new connections for the deregistration delay) -> the terminating
         hooks (Terminating:Wait) or Terminating:Proceed. True when the instance is in
         Terminating:Proceed: it is drained and deleted now.
         """
@@ -1314,6 +1591,9 @@ class ScalingController:
             if state != lifecycle.TERMINATING:
                 async with get_db() as db:
                     await set_lifecycle_state(db, iid, lifecycle.TERMINATING, [state])
+            if not await self.lb.drain(group.id, iid):
+                logger.debug(f"[{group.name}:{name}] Draining its load balancer members")
+                return False
             if await self._start_terminating_hooks(group, inst, name):
                 return False
             async with get_db() as db:
@@ -1428,6 +1708,12 @@ class ScalingController:
                                              f"Terminating VM: {hostname}", reason, lifecycle.FAILED,
                                              "The VM could not be deleted, retrying")
                 return False
+            if group_id:
+                try:
+                    if not await self.lb.deregister(group_id, ovirt_id):
+                        logger.warning(f"{ctx} Some load balancer members are left, the next cycle deletes them")
+                except Exception as e:
+                    logger.warning(f"{ctx} Could not delete the load balancer members, the next cycle does: {e}")
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
                 if group_id:
@@ -1555,7 +1841,7 @@ class ScalingController:
             ]
             await asyncio.gather(*deletions, return_exceptions=True)
 
-        if self._creating.get(group_id):
+        if self._creating.get(group_id) or group_id in self._replacing.values():
             logger.info(f"[{group.name}] Waiting for VM creations in progress before deleting the group")
             return
 
@@ -1570,6 +1856,8 @@ class ScalingController:
         self.notifier.send_info(f"[{group.name}] Autoscaling group deleted")
         self._creating.pop(group_id, None)
         self._launch.pop(group_id, None)
+        self._health_checked.pop(group_id, None)
+        self.lb.forget(group_id)
 
     async def cleanup_failed_instances(self):
         """

@@ -23,13 +23,16 @@ Pending ──► [Pending:Wait] ──► InService
 | `Pending:Wait` | launching hooks have actions that are not completed |
 | `InService` | counts towards `desired_capacity` |
 | `InService:TerminationNotice` | warned of its termination at `termination_time`; the VM still works but no longer counts |
-| `Terminating` | leaving: terminating hooks are started |
+| `Terminating` | leaving: its load balancer members drain, then terminating hooks are started |
 | `Terminating:Wait` | terminating hooks have actions that are not completed |
 | `Terminating:Proceed` | a Kubernetes node is drained (cordon, eviction), then the VM is deleted |
+| `EnteringStandby`, `Standby` | taken out of service via the API, see [load-balancing.md](load-balancing.md#standby) |
+| `Detaching` | leaving the group via the API while its load balancer members drain |
 
-`status` keeps `failed` (the watchdog deletes the instance, the group gets a replacement) and
-`terminating` (from the termination notice on). A `failed` instance goes to
-`Terminating:Proceed` directly, without notice and hooks.
+`status` keeps `failed` (the watchdog deletes the instance, the group gets a replacement),
+`terminating` (from the termination notice on), `standby` and `detaching`; none of them count
+towards `desired_capacity`. A `failed` instance goes to `Terminating:Proceed` directly, without
+notice and hooks.
 
 ## Lifecycle hooks
 
@@ -180,7 +183,9 @@ one of a deleted group is terminated anyway.
 of its group, as AWS DetachInstances: the VM keeps running in oVirt, the group forgets it (no
 hooks, a Kubernetes node is left alone). Only an `InService` instance can be detached (409
 otherwise); with `decrement_desired_capacity` the group shrinks (409 at `min_size`), without it
-the group launches a replacement.
+the group launches a replacement. An instance that is a member of load balancer pools is
+`Detaching` first: its members take no new connections for the deregistration delay and are
+deleted, then the instance leaves and the detach activity ends.
 
 ## Notifications of a group
 

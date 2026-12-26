@@ -2,6 +2,7 @@
 Scaling decisions as pure functions (no DB, oVirt or network access),
 so the decision logic can be covered by unit tests.
 """
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -250,6 +251,57 @@ def plan_scale_out(gap: int, failed_count: int, min_size: int, serving_count: in
             return ScaleOutPlan(create=gap)
         return ScaleOutPlan(new_desired=new_desired, evaluate_rules=True)
     return ScaleOutPlan(create=gap - failed_count)
+
+
+@dataclass(frozen=True)
+class ReplacementPlan:
+    """What to do with unhealthy instances this cycle"""
+    launch: list = field(default_factory=list)     # launch a replacement first for these
+    terminate: list = field(default_factory=list)  # terminate these first
+    no_room: bool = False                          # launching first was wanted, the cluster profile is full
+
+
+def plan_replacement(unhealthy: list, *, desired: int, in_service: int, pending: int, total: int,
+                     replacing: int, terminating_unhealthy: int, min_pct: int | None, max_pct: int | None,
+                     room: int | None) -> ReplacementPlan:
+    """
+    Like the AWS instance maintenance policy.
+
+    unhealthy: unhealthy instances in service without a replacement yet, in the order to replace them
+    in_service: instances in service (InService), the unhealthy ones included
+    pending: instances being launched to serve (not replacements)
+    total: instances that serve or are launched as replacements: serving + replacements
+    replacing: replacements being launched
+    terminating_unhealthy: unhealthy instances whose termination has started
+    room: how many more VMs the cluster profile allows (None: no limit)
+
+    Above 100 % maximum, replacements are launched first: as many as keep the instances at most
+    max % of desired_capacity (at least one above it). Otherwise, and when the cluster profile
+    has no room for a replacement, instances are terminated first: without a policy all of
+    them, with one only as many as keep min % of desired_capacity in service, but always one
+    when nothing else is being replaced or launched.
+    """
+    if not unhealthy:
+        return ReplacementPlan()
+    policy = min_pct is not None and max_pct is not None
+    no_room = False
+    if policy and max_pct > 100:
+        if room is None or room > 0:
+            limit = max(desired + 1, desired * max_pct // 100)
+            count = min(len(unhealthy), limit - total)
+            if room is not None:
+                count = min(count, room)
+            return ReplacementPlan(launch=list(unhealthy[:max(count, 0)]))
+        if replacing:
+            # a replacement in flight frees the room once the instance it replaces is gone
+            return ReplacementPlan()
+        no_room = True
+    if not policy:
+        return ReplacementPlan(terminate=list(unhealthy), no_room=no_room)
+    allowed = max(in_service - math.ceil(desired * min_pct / 100), 0)
+    if allowed == 0 and pending == 0 and replacing == 0 and terminating_unhealthy == 0:
+        allowed = 1
+    return ReplacementPlan(terminate=list(unhealthy[:allowed]), no_room=no_room)
 
 
 def drain_order(idle_instances: list, loads: dict[str, float], launch=None) -> list:

@@ -129,6 +129,91 @@ class DetachInstance(BaseModel):
     )
 
 
+class InstanceHealth(BaseModel):
+    """Like AWS SetInstanceHealth"""
+    health_status: Literal["Healthy", "Unhealthy"] = Field(
+        description="Unhealthy: the instance is replaced like one that failed its health check; Healthy takes "
+                    "that back until the replacement has started (409 after)"
+    )
+    should_respect_grace_period: bool = Field(
+        default=True, description="Refuse (409) Unhealthy during the health check grace period of the group"
+    )
+
+
+class EnterStandby(BaseModel):
+    """Like AWS EnterStandby"""
+    decrement_desired_capacity: bool = Field(
+        default=False, description="Lower desired_capacity by one (409 at min_size); otherwise the group "
+                                   "launches a replacement"
+    )
+
+
+# ---- Load balancers ----
+
+class LoadBalancerAttachmentCreate(BaseModel):
+    """
+    A pool of a load balancer of ovirt-provider-ovn (Octavia API): every instance in service
+    of the group is a member of it, at its address in subnet_id and protocol_port
+    """
+    pool_id: uuid.UUID
+    protocol_port: int = Field(ge=1, le=65535, description="The port of the members")
+    subnet_id: Optional[uuid.UUID] = Field(
+        default=None, description="The subnet of the member addresses; missing: the VIP subnet of the load balancer"
+    )
+    deregistration_delay: int = Field(
+        default=300, ge=0, le=3600,
+        description="Seconds a leaving member takes no new connections (open ones go on) before the VM goes on"
+    )
+
+
+class LoadBalancerAttachmentUpdate(BaseModel):
+    deregistration_delay: int = Field(ge=0, le=3600)
+
+
+class LoadBalancerAttachment(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    autoscaling_group_id: uuid.UUID
+    pool_id: uuid.UUID
+    loadbalancer_id: Optional[uuid.UUID] = None
+    protocol_port: int
+    subnet_id: Optional[uuid.UUID] = None
+    deregistration_delay: int
+    state: Literal["Added", "Removing"] = Field(
+        description="Removing: the members drain and are deleted, then the attachment is"
+    )
+    members: dict[str, int] = Field(default_factory=dict, description="Members by state (InService, Draining)")
+    warnings: list[str] = Field(
+        default_factory=list, description="Only in the answer to its creation: what may not work as expected"
+    )
+    created_at: datetime
+    updated_at: datetime
+
+
+class LoadBalancerMember(BaseModel):
+    """The member of one instance in the pool"""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    attachment_id: uuid.UUID
+    instance_id: uuid.UUID = Field(description="The oVirt VM id")
+    pool_id: uuid.UUID
+    member_id: Optional[uuid.UUID] = Field(default=None, description="The member id at the provider")
+    address: str
+    protocol_port: int
+    subnet_id: Optional[uuid.UUID] = None
+    state: Literal["InService", "Draining"] = Field(
+        description="Draining: takes no new connections (admin_state_up false) until drain_until"
+    )
+    drain_until: Optional[datetime] = None
+    operating_status: Optional[str] = Field(
+        default=None, description="Of the health monitor at the last check: ONLINE, ERROR, NO_MONITOR, OFFLINE"
+    )
+    created_at: datetime
+    updated_at: datetime
+
+
 # ---- Lifecycle hooks ----
 
 HookName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9\-_/.]+$")]
@@ -295,7 +380,7 @@ class Activity(BaseModel):
     id: uuid.UUID
     autoscaling_group_id: uuid.UUID
     instance_id: Optional[uuid.UUID] = None
-    activity: Literal["launch", "terminate", "detach"]
+    activity: Literal["launch", "terminate", "detach", "enter_standby", "exit_standby"]
     description: str
     cause: Optional[str] = None
     status: Literal["InProgress", "Successful", "Failed", "Cancelled"]

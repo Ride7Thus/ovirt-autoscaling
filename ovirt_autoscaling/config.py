@@ -134,6 +134,21 @@ def _options() -> dict[str, Option]:
         "THREAD_POOL_SIZE": o("CONTROLLER", "thread-pool-size", 32, int),
         # Scaling activities older than this are removed
         "ACTIVITY_RETENTION_DAYS": o("CONTROLLER", "activity-retention-days", 42, int),
+        # Seconds between two health checks of the instances of a group
+        "HEALTH_CHECK_INTERVAL": o("CONTROLLER", "health-check-interval", 30, int),
+
+        # --- Load balancers of ovirt-provider-ovn (Octavia API) ---
+        # Keystone v2.0 of the provider: its catalog gives the load-balancer and network
+        # endpoints; not set: https://<host of [OVIRT] url>:35357/v2.0
+        "LB_KEYSTONE_URL": o("LOAD_BALANCING", "keystone-url", None),
+        # The account of the provider (an engine user, user@profile); not set: [OVIRT] username / password
+        "LB_USERNAME": o("LOAD_BALANCING", "username", None),
+        "LB_PASSWORD": o("LOAD_BALANCING", "password", None),
+        # CA of the provider's certificate; not set: [OVIRT] ca-file
+        "LB_CA_FILE": o("LOAD_BALANCING", "ca-file", None),
+        "LB_TIMEOUT": o("LOAD_BALANCING", "timeout", 30, int),
+        # A new instance that cannot be registered in its pools within this time fails
+        "LB_REGISTER_TIMEOUT": o("LOAD_BALANCING", "register-timeout", 300, int),
 
         # --- Notifications: lifecycle hooks and group notifications ---
         # Seconds one delivery attempt may take, and the attempts after the first one
@@ -218,6 +233,25 @@ def public_api_url() -> str | None:
     if parts.scheme and parts.netloc:
         return f"https://{parts.netloc}/ovirt-autoscaling-api"
     return None
+
+
+def lb_settings() -> dict:
+    """[LOAD_BALANCING] with its defaults from [OVIRT]: keystone_url, username, password, ca_file"""
+    from urllib.parse import urlsplit
+
+    values = globals()
+    keystone = values["LB_KEYSTONE_URL"]
+    if not keystone:
+        host = urlsplit(values["OVIRT_URL"] or "").hostname
+        keystone = f"https://{host}:35357/v2.0" if host else None
+    # an account of its own, or the one of [OVIRT]
+    own = bool(values["LB_USERNAME"])
+    return {
+        "keystone_url": keystone.rstrip("/") if keystone else None,
+        "username": values["LB_USERNAME"] if own else values["OVIRT_USERNAME"],
+        "password": values["LB_PASSWORD"] if own else values["OVIRT_PASSWORD"],
+        "ca_file": values["LB_CA_FILE"] or values["OVIRT_CA_FILE"],
+    }
 
 
 def missing_required() -> list[str]:

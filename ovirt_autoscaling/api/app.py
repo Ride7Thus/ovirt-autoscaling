@@ -29,6 +29,7 @@ from ovirt_autoscaling.api.schemas import (
     ClusterProfileUpdate,
     DesiredCapacity,
     DetachInstance,
+    EnterStandby,
     Error,
     Group,
     GroupCreate,
@@ -37,6 +38,7 @@ from ovirt_autoscaling.api.schemas import (
     GroupUpdate,
     Info,
     Instance,
+    InstanceHealth,
     InstanceLifecycleActionResult,
     InstanceProtection,
     LaunchTemplate,
@@ -49,6 +51,10 @@ from ovirt_autoscaling.api.schemas import (
     LifecycleHook,
     LifecycleHookCreate,
     LifecycleHookUpdate,
+    LoadBalancerAttachment,
+    LoadBalancerAttachmentCreate,
+    LoadBalancerAttachmentUpdate,
+    LoadBalancerMember,
     NotificationTarget,
     NotificationTargetBase,
     NotificationTargetCreate,
@@ -64,13 +70,14 @@ from ovirt_autoscaling.auth import AuthError, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator
 from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud
+from ovirt_autoscaling.db import crud, lb_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
 from ovirt_autoscaling.db.models import ClusterConfigurationProfile, Instance as InstanceRow
 from ovirt_autoscaling.db.schemas import DEFAULT_VERSION, LATEST_VERSION, LaunchTemplateData, check_min_max
-from ovirt_autoscaling.launch import InvalidVersion, check_naming_template, check_version
+from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
+from ovirt_autoscaling.lb import ProviderError
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
 
 logging.basicConfig(
@@ -242,6 +249,9 @@ async def get_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)
 async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSession = Depends(get_session)):
     current = await existing_group(db, group_id)
     data = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
+    if "instance_maintenance_policy" in payload.model_fields_set:
+        # null removes the policy
+        data["instance_maintenance_policy"] = data.get("instance_maintenance_policy")
     try:
         check_min_max(data.get("min_size", current.min_size), data.get("max_size", current.max_size))
     except ValueError as e:
@@ -622,7 +632,8 @@ async def detach_instance(vm_id: uuid.UUID, payload: DetachInstance, db: AsyncSe
     """
     Like AWS DetachInstances: the VM keeps running in oVirt but leaves the group (a
     Kubernetes node is not touched, no lifecycle hooks run). Only an instance in service.
-    Answers the instance as it was.
+    Answers the instance as it was; an instance in load balancer pools is Detaching until its
+    members have drained for the deregistration delay and are deleted.
     """
     instance = await crud.get_instance(db, vm_id)
     if not instance:
@@ -638,6 +649,209 @@ async def detach_instance(vm_id: uuid.UUID, payload: DetachInstance, db: AsyncSe
         raise not_found("Instance")
     logger.info(f"[{group.name if group else 'unassigned'}:{name}] Detached via the API")
     return detached
+
+
+async def named_instance(db: AsyncSession, vm_id: uuid.UUID):
+    """The instance, its group and its VM name; 404 when it does not exist"""
+    instance = await crud.get_instance(db, vm_id)
+    if not instance:
+        raise not_found("Instance")
+    group = await crud.get_autoscaling_group(db, instance.autoscaling_group_id) if instance.autoscaling_group_id else None
+    name = await controller._vm_name(instance, group.naming_template) if group else str(vm_id)
+    return instance, group, name
+
+
+@v2.post("/instances/{vm_id}/set-health", response_model=Instance, tags=["instances"],
+         responses={**NOT_FOUND, 409: error("Not in service, in the grace period, or the replacement has started")})
+async def set_instance_health(vm_id: uuid.UUID, payload: InstanceHealth, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS SetInstanceHealth. Unhealthy: the instance in service is replaced like one that
+    failed its health check, by the instance maintenance policy of its group (a replacement
+    first, or the instance terminated first). Scale-in protection does not prevent it.
+    Healthy takes it back until the replacement has started.
+    """
+    try:
+        instance = await lb_crud.set_health(db, vm_id, payload.health_status, payload.should_respect_grace_period,
+                                            controller.clock())
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not instance:
+        raise not_found("Instance")
+    logger.info(f"[api] Instance {vm_id} set {payload.health_status}")
+    return instance
+
+
+@v2.post("/instances/{vm_id}/enter-standby", response_model=Instance, tags=["instances"],
+         responses={**NOT_FOUND, 409: error("Not in service, or decrement_desired_capacity at min_size")})
+async def enter_standby(vm_id: uuid.UUID, payload: EnterStandby, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS EnterStandby: the VM keeps running in the group but serves no more and does not
+    count. An instance in load balancer pools is EnteringStandby until its members have drained
+    for the deregistration delay and are deleted, then Standby.
+    """
+    _, group, name = await named_instance(db, vm_id)
+    try:
+        instance = await lb_crud.enter_standby(db, vm_id, payload.decrement_desired_capacity, controller.clock(),
+                                               f"Moving VM to standby: {name}")
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not instance:
+        raise not_found("Instance")
+    logger.info(f"[{group.name if group else 'unassigned'}:{name}] Moved to standby via the API")
+    return instance
+
+
+@v2.post("/instances/{vm_id}/exit-standby", response_model=Instance, tags=["instances"],
+         responses={**NOT_FOUND, 409: error("Not in standby, or the group is at max_size")})
+async def exit_standby(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS ExitStandby: desired_capacity goes up by one; the instance is Pending until it
+    is registered in the load balancer pools of its group again, then InService
+    """
+    _, group, name = await named_instance(db, vm_id)
+    try:
+        instance = await lb_crud.exit_standby(db, vm_id, controller.clock(), f"Moving VM out of standby: {name}")
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not instance:
+        raise not_found("Instance")
+    logger.info(f"[{group.name}:{name}] Moved out of standby via the API")
+    if controller.is_leader:
+        controller._spawn_enter_service(group, str(vm_id), name)
+    return instance
+
+
+# ---- Load balancers (ovirt-provider-ovn) ----
+
+async def provider(coro, what: str | None = None):
+    """A request to ovirt-provider-ovn: 422 when `what` does not exist, 502 when it cannot be asked"""
+    try:
+        return await coro
+    except ProviderError as e:
+        if e.not_found and what:
+            raise unprocessable(f"{what} does not exist at ovirt-provider-ovn")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail=f"ovirt-provider-ovn could not be asked: {e}")
+
+
+async def attachments_out(db: AsyncSession, rows) -> list[LoadBalancerAttachment]:
+    counts = await lb_crud.member_counts(db, [row.id for row in rows])
+    return [LoadBalancerAttachment.model_validate(row).model_copy(update={"members": counts.get(str(row.id), {})})
+            for row in rows]
+
+
+async def existing_attachment(db: AsyncSession, attachment_id: uuid.UUID):
+    row = await lb_crud.get_attachment(db, attachment_id)
+    if row is None:
+        raise not_found("Load balancer attachment")
+    return row
+
+
+async def nic_warnings(db: AsyncSession, group, network: dict) -> list[str]:
+    """The VMs of the group need a NIC on the network of the subnet: only a warning, the engine does not tell"""
+    version = await crud.resolve_launch_template_version(db, group.launch_template_id, group.launch_template_version)
+    await db.commit()
+    if version is None:
+        return []
+    launch = LaunchSpec.of(version)
+    try:
+        names = await controller.ovirt.nic_networks(launch.template_id, list(launch.vnic_profiles))
+    except Exception as e:
+        return [f"The NICs of the launch template could not be checked: {e}"]
+    if network.get("name") not in names:
+        return [f"The VMs of launch template version {launch.version_number} have no NIC on network "
+                f"{network.get('name')} (NICs on: {', '.join(names) or 'none'}): they cannot be registered in "
+                f"the pool unless they get one"]
+    return []
+
+
+@v2.get("/groups/{group_id}/load-balancers", response_model=list[LoadBalancerAttachment],
+        tags=["load balancers"], responses=NOT_FOUND)
+async def list_load_balancers(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    await existing_group(db, group_id)
+    return await attachments_out(db, await lb_crud.list_attachments(db, group_id))
+
+
+@v2.post("/groups/{group_id}/load-balancers", response_model=LoadBalancerAttachment,
+         status_code=status.HTTP_201_CREATED, tags=["load balancers"],
+         responses={**NOT_FOUND, 409: error("The group uses this port of the pool already, or is being deleted"),
+                    502: error("ovirt-provider-ovn is not configured or could not be asked")})
+async def attach_load_balancer(group_id: uuid.UUID, payload: LoadBalancerAttachmentCreate,
+                               db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS AttachLoadBalancerTargetGroups: every instance in service of the group becomes a
+    member of the pool (ovirt-provider-ovn, Octavia API), new instances before they are in
+    service. 422 when the pool or subnet does not exist.
+    """
+    group = await existing_group(db, group_id)
+    if group.marked_for_deletion:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="The group is being deleted")
+    await db.commit()  # do not hold the connection during the provider calls
+    client = controller.lb.client
+    if not client.configured:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="The load balancers are not configured: see [LOAD_BALANCING]")
+    pool = await provider(client.get_pool(payload.pool_id), f"Pool {payload.pool_id}")
+    loadbalancer_id = next((lb.get("id") for lb in pool.get("loadbalancers") or [] if lb.get("id")), None)
+    subnet_id = payload.subnet_id
+    if subnet_id is None and loadbalancer_id:
+        balancer = await provider(client.get_loadbalancer(loadbalancer_id), f"Load balancer {loadbalancer_id}")
+        subnet_id = balancer.get("vip_subnet_id")
+    warnings = []
+    if subnet_id:
+        subnet = await provider(client.get_subnet(subnet_id), f"Subnet {subnet_id}")
+        network = await provider(client.get_network(subnet["network_id"]), f"Network {subnet['network_id']}")
+        warnings += await nic_warnings(db, group, network)
+    else:
+        warnings.append("Neither the request nor the load balancer names a subnet: members get the first address "
+                        "of the VM")
+    if group.health_check_type == "lb" and not pool.get("healthmonitor_id"):
+        warnings.append("The pool has no health monitor: the lb health check of the group only sees the VMs")
+    try:
+        row = await lb_crud.create_attachment(db, group_id, {
+            "pool_id": payload.pool_id, "loadbalancer_id": loadbalancer_id, "protocol_port": payload.protocol_port,
+            "subnet_id": subnet_id, "deregistration_delay": payload.deregistration_delay,
+        })
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    logger.info(f"[{group.name}] Pool {payload.pool_id} (port {payload.protocol_port}) attached")
+    out = (await attachments_out(db, [row]))[0]
+    return out.model_copy(update={"warnings": warnings})
+
+
+@v2.patch("/load-balancer-attachments/{attachment_id}", response_model=LoadBalancerAttachment,
+          tags=["load balancers"], responses={**NOT_FOUND, 409: error("The pool is being removed")})
+async def update_load_balancer_attachment(attachment_id: uuid.UUID, payload: LoadBalancerAttachmentUpdate,
+                                          db: AsyncSession = Depends(get_session)):
+    """The deregistration delay applies to members that start draining from now on"""
+    try:
+        row = await lb_crud.update_attachment(db, attachment_id, payload.model_dump(exclude_unset=True))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if row is None:
+        raise not_found("Load balancer attachment")
+    return (await attachments_out(db, [row]))[0]
+
+
+@v2.delete("/load-balancer-attachments/{attachment_id}", response_model=LoadBalancerAttachment,
+           status_code=status.HTTP_202_ACCEPTED, tags=["load balancers"], responses=NOT_FOUND)
+async def detach_load_balancer(attachment_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS DetachLoadBalancerTargetGroups: the attachment is Removing; the controller drains
+    its members for the deregistration delay, deletes them, then the attachment
+    """
+    row = await lb_crud.remove_attachment(db, attachment_id)
+    if row is None:
+        raise not_found("Load balancer attachment")
+    return (await attachments_out(db, [row]))[0]
+
+
+@v2.get("/load-balancer-attachments/{attachment_id}/members", response_model=list[LoadBalancerMember],
+        tags=["load balancers"], responses=NOT_FOUND)
+async def list_load_balancer_members(attachment_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """The members of the instances in the pool, with the operating status of the last check"""
+    await existing_attachment(db, attachment_id)
+    return await lb_crud.members_of_attachment(db, attachment_id)
 
 
 @v2.get("/instances/{vm_id}/lifecycle-actions", response_model=list[LifecycleAction], tags=["lifecycle"],

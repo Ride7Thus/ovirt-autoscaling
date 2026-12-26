@@ -443,6 +443,37 @@ class OVirtClient:
         self.remember_name(ovirt_id, name)
         return name, ip
 
+    async def get_vm_nic_ids(self, ovirt_id: str) -> list[str]:
+        """The ids of the vNICs of the VM (the device_id of their ports at ovirt-provider-ovn); raises VmNotFound"""
+        def read(conn):
+            return [nic.id for nic in self._vm_service(conn, str(ovirt_id)).nics_service().list()]
+
+        try:
+            return await self._run(read)
+        except sdk.NotFoundError:
+            raise VmNotFound(ovirt_id)
+
+    async def nic_networks(self, template_id, vnic_profiles: list[dict]) -> list[str]:
+        """
+        Names of the networks the NICs of a new VM are on: the NICs of the template, with the
+        vNIC profiles a launch template version assigns ([{nic, vnic_profile_id}])
+        """
+        def read(conn):
+            system = conn.system_service()
+            profiles = {nic.name: nic.vnic_profile.id for nic in
+                        system.templates_service().template_service(str(template_id)).nics_service().list()
+                        if nic.vnic_profile is not None}
+            for assignment in vnic_profiles or []:
+                profiles[assignment["nic"]] = str(assignment["vnic_profile_id"])
+            names = []
+            for profile_id in profiles.values():
+                profile = system.vnic_profiles_service().profile_service(profile_id).get()
+                network = system.networks_service().network_service(profile.network.id).get()
+                names.append(network.name)
+            return names
+
+        return await self._run(read)
+
     async def wait_for_vm_ip(self, ovirt_id: str, ctx: str, timeout: int = 300, interval: int = 5):
         elapsed = 0
         while elapsed < timeout:

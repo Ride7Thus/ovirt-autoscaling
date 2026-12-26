@@ -1,5 +1,9 @@
 -r requirements.txt
 aioresponses==0.7.9
 httpx==0.28.1
+jsonschema==4.23.0
+jsonschema-specifications==2025.9.1
 pytest==8.3.4
+referencing==0.37.0
+rpds-py==2026.12.2
 ruff==0.8.4

@@ -12,9 +12,12 @@ background controller that keeps every group at the capacity it needs.
 - **Lifecycle** ([docs/lifecycle.md](docs/lifecycle.md)): lifecycle hooks, notifications to
   webhooks, SNS, SQS and AMQP, the termination notice before a VM is removed, scale-in
   protection, detaching, the activity journal of a group.
+- **Load balancing** ([docs/load-balancing.md](docs/load-balancing.md)): the instances are
+  members of load balancer pools of ovirt-provider-ovn (Octavia API) and leave them with a
+  deregistration delay; health checks, replacement of unhealthy instances by an instance
+  maintenance policy, standby.
 
-Version 2.0 is being reworked: instance refresh and load balancers of ovirt-provider-ovn are
-still to come.
+Version 2.0 is being reworked: instance refresh is still to come.
 
 ## How a group is scaled
 
@@ -80,9 +83,10 @@ Removing an instance takes several cycles. The candidate (never one protected fr
 an instance of an older launch template version first, then the lowest load) gets the
 termination notice of the group (`termination_notice_seconds`, default 120): it no longer
 counts, but the VM works until `termination_time`, and the removal is cancelled if the group
-needs the capacity again meanwhile. Then the terminating lifecycle hooks run, a Kubernetes node
-is cordoned and its pods are evicted (see below), and the VM is deleted. See
-[docs/lifecycle.md](docs/lifecycle.md).
+needs the capacity again meanwhile. Then its load balancer members take no new connections for
+the deregistration delay of their pools, the terminating lifecycle hooks run, a Kubernetes node
+is cordoned and its pods are evicted (see below), the VM is deleted, and last its members. See
+[docs/lifecycle.md](docs/lifecycle.md) and [docs/load-balancing.md](docs/load-balancing.md).
 
 ### New instances
 
@@ -100,8 +104,9 @@ version says otherwise. A template without initialization gets none, unless the 
 Before the first start the VM gets what needs it to exist: the vNIC profiles, the affinity
 groups and labels, the initialization again when `custom_script` uses `{{ vm_id }}`, and the boot
 disk grown to `disk_size_gb`. Then the VM is started; once the guest agent reports an IP
-address the launching lifecycle hooks run, and the instance is in service once they are
-completed (at once without hooks). Any failure marks it `failed`; the watchdog removes failed
+address the launching lifecycle hooks run; once they are completed (at once without hooks) the
+instance becomes a member of the load balancer pools of its group, then it is in service. Any
+failure marks it `failed`; the watchdog removes failed
 instances and the group gets a replacement. After a restart, instances that were still starting
 are resumed with the version they were created with.
 
@@ -277,6 +282,12 @@ url = http://prometheus.example.com:9090
 | `CONTROLLER` | `leader-lease-ttl` | `0` | Seconds the leader lease lasts without renewal; `0`: 3 × `interval` |
 | `CONTROLLER` | `thread-pool-size` | `32` | Threads for other synchronous calls (DNS resolution, ...) |
 | `CONTROLLER` | `activity-retention-days` | `42` | Activities of the groups older than this are deleted |
+| `CONTROLLER` | `health-check-interval` | `30` | Seconds between the health checks of a group (see [docs/load-balancing.md](docs/load-balancing.md#health-checks)) |
+| `LOAD_BALANCING` | `keystone-url` | `https://<host of [OVIRT] url>:35357/v2.0` | Keystone of ovirt-provider-ovn; its catalog names the Octavia and networking endpoints |
+| `LOAD_BALANCING` | `username` / `password` | `[OVIRT] username` / `password` | The engine user the provider is asked as |
+| `LOAD_BALANCING` | `ca-file` | `[OVIRT] ca-file` | CA of the provider's certificate |
+| `LOAD_BALANCING` | `timeout` | `30` | Seconds per provider request |
+| `LOAD_BALANCING` | `register-timeout` | `300` | A new instance not registered in its pools within this time fails |
 | `NOTIFICATIONS` | `timeout` / `retries` | `10` / `5` | Seconds per delivery attempt / further attempts after a failed one (see [docs/lifecycle.md](docs/lifecycle.md#delivery)) |
 
 ## Running
@@ -410,6 +421,8 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/launch-templates/{id}/versions`, `.../versions/{version}` | `GET` (newest first), `POST` (`source_version` + the fields that change); `GET` (number, `$Default`, `$Latest`), `DELETE` (409 for the default and the latest version and for one a group or an instance uses) |
 | `/v2/instances?autoscaling_group_id=`, `/v2/instances/{vm_id}` | `GET`; `GET`, `DELETE`, see below |
 | `/v2/instances/{vm_id}/set-protection`, `.../detach` | `POST`: scale-in protection; take the instance out of its group, the VM keeps running |
+| `/v2/instances/{vm_id}/set-health`, `.../enter-standby`, `.../exit-standby` | `POST`: mark it unhealthy (it is replaced) or healthy again; standby and back |
+| `/v2/groups/{id}/load-balancers`, `/v2/load-balancer-attachments/{id}`, `.../members` | `GET`, `POST` (pool, port, subnet); `PATCH` (`deregistration_delay`), `DELETE` (202: the members drain, then go); `GET` |
 | `/v2/instances/{vm_id}/lifecycle-actions`, `.../complete-lifecycle-action` | `GET`; `POST` |
 | `/v2/groups/{id}/lifecycle-hooks`, `/v2/lifecycle-hooks/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
 | `/v2/lifecycle-actions/{token}/complete`, `.../heartbeat` | `POST`, with the token of the action instead of an SSO token |
@@ -417,7 +430,8 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/groups/{id}/notifications`, `.../notifications/{target_id}` | `GET`; `PUT`, `DELETE` |
 | `/v2/groups/{id}/activities?limit=` | `GET`, newest first |
 
-Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycle.md).
+Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycle.md). Load
+balancers, health, replacement and standby: [docs/load-balancing.md](docs/load-balancing.md).
 
 - Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
 - Policies: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
@@ -425,9 +439,13 @@ Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycl
 - Groups: `min_size <= max_size`, sizes >= 0; `desired_capacity` is clamped by the controller.
   `scaling_mode` is `metrics` or `manual`. `tags` is a map of strings (keys up to 128
   characters, values up to 256). `launch_template_version` is a number, `$Default` (when not
-  given) or `$Latest`, and has to exist. `PATCH` changes the fields given.
+  given) or `$Latest`, and has to exist. `health_check_type` is `ovirt` or `lb`,
+  `health_check_grace_period` 0..7200 s; `instance_maintenance_policy` is `null` or
+  `{min_healthy_percentage: 0..100, max_healthy_percentage: 100..200}` (not both 100, at most 100
+  apart). `PATCH` changes the fields given; `instance_maintenance_policy: null` removes it.
 - Instances: `launch_template_id` and `launch_template_version` are the version the VM was
-  created with.
+  created with. `health_status` is `Healthy` or `Unhealthy` (with `health_status_reason`);
+  `replacement_of` is the VM a replacement replaces, until it is in service.
 
 The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 

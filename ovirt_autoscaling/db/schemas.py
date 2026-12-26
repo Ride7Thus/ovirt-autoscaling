@@ -54,7 +54,31 @@ TerminationNotice = Annotated[int, Field(
                 f"{MIN_TERMINATION_NOTICE}..{MAX_TERMINATION_NOTICE}",
 )]
 LifecycleState = Literal["Pending", "Pending:Wait", "InService", "InService:TerminationNotice", "Terminating",
-                         "Terminating:Wait", "Terminating:Proceed"]
+                         "Terminating:Wait", "Terminating:Proceed", "EnteringStandby", "Standby", "Detaching"]
+# ovirt: the status of the VM; lb: also the members of the load balancer pools
+HealthCheckType = Literal["ovirt", "lb"]
+HealthStatus = Literal["Healthy", "Unhealthy"]
+MAX_GRACE_PERIOD = 7200
+
+
+class InstanceMaintenancePolicy(BaseModel):
+    """
+    Like the AWS instance maintenance policy, for every replacement of an instance (unhealthy,
+    set-health Unhealthy): above 100 % maximum a replacement is launched and in service before
+    the instance it replaces is terminated; otherwise the instance is terminated first, at most
+    as many at a time as keep the minimum in service (always at least one).
+    """
+    min_healthy_percentage: int = Field(ge=0, le=100, description="% of desired_capacity that stays in service")
+    max_healthy_percentage: int = Field(ge=100, le=200, description="% of desired_capacity that may run at a time")
+
+    @model_validator(mode="after")
+    def _check_range(self):
+        if self.min_healthy_percentage == 100 and self.max_healthy_percentage == 100:
+            raise ValueError("min_healthy_percentage and max_healthy_percentage cannot both be 100: "
+                             "nothing could be replaced")
+        if self.max_healthy_percentage - self.min_healthy_percentage > 100:
+            raise ValueError("max_healthy_percentage may exceed min_healthy_percentage by at most 100")
+        return self
 
 
 # ----------------------------
@@ -227,6 +251,16 @@ class AutoScalingGroupBase(BaseModel):
     new_instances_protected_from_scale_in: bool = Field(
         default=False, description="New instances are protected from scale in (they can still be removed via the API)"
     )
+    health_check_type: HealthCheckType = Field(
+        default="ovirt", description="ovirt: the status of the VM; lb: also the members of its load balancer pools"
+    )
+    health_check_grace_period: int = Field(
+        default=300, ge=0, le=MAX_GRACE_PERIOD,
+        description="Seconds after an instance went in service before its health is checked"
+    )
+    instance_maintenance_policy: Optional[InstanceMaintenancePolicy] = Field(
+        default=None, description="null: an unhealthy instance is terminated first, all at once"
+    )
 
 
 class AutoScalingGroupCreate(AutoScalingGroupBase):
@@ -259,6 +293,11 @@ class AutoScalingGroupUpdate(BaseModel):
     kubernetes_node: Optional[bool] = None
     termination_notice_seconds: Optional[TerminationNotice] = None
     new_instances_protected_from_scale_in: Optional[bool] = None
+    health_check_type: Optional[HealthCheckType] = None
+    health_check_grace_period: Optional[int] = Field(default=None, ge=0, le=MAX_GRACE_PERIOD)
+    instance_maintenance_policy: Optional[InstanceMaintenancePolicy] = Field(
+        default=None, description="null removes the policy"
+    )
 
     @model_validator(mode="after")
     def _check_sizes(self):
@@ -294,10 +333,12 @@ class InstanceBase(BaseModel):
     launch_template_version: Optional[int] = None
     lifecycle_state: LifecycleState = "Pending"
     protected_from_scale_in: bool = False
+    health_status: HealthStatus = "Healthy"
 
 
 class InstanceCreate(InstanceBase):
     instance_token: Optional[str] = None
+    replacement_of: Optional[uuid.UUID] = None
 
 
 class InstanceUpdate(BaseModel):
@@ -321,6 +362,10 @@ class InstanceResponse(InstanceBase):
     )
     termination_time: Optional[datetime] = Field(
         default=None, description="InService:TerminationNotice: when the termination starts"
+    )
+    health_status_reason: Optional[str] = Field(default=None, description="Why the instance is unhealthy")
+    replacement_of: Optional[uuid.UUID] = Field(
+        default=None, description="The VM this instance replaces, until it is in service"
     )
     created_at: datetime
     updated_at: datetime

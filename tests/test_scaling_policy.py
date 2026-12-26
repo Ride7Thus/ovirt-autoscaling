@@ -157,3 +157,41 @@ def test_drain_order_lowest_load_then_oldest():
     d = SimpleNamespace(instance_id="d", provisioned_at=(NOW - timedelta(hours=2)).replace(tzinfo=None))
     ordered = policy.drain_order([a, b, c, d], {"a": 1.0, "b": 1.0, "c": 50.0, "d": 1.0})
     assert [i.instance_id for i in ordered] == ["b", "d", "a", "c"]
+
+
+def replacement(unhealthy, *, desired=4, in_service=4, pending=0, total=4, replacing=0, terminating=0,
+                policy_pct=None, room=None):
+    min_pct, max_pct = policy_pct or (None, None)
+    return policy.plan_replacement(list(unhealthy), desired=desired, in_service=in_service, pending=pending,
+                                   total=total, replacing=replacing, terminating_unhealthy=terminating,
+                                   min_pct=min_pct, max_pct=max_pct, room=room)
+
+
+def test_plan_replacement_without_a_policy_terminates_all_first():
+    assert replacement("ab") == policy.ReplacementPlan(terminate=["a", "b"])
+    assert replacement("") == policy.ReplacementPlan()
+
+
+def test_plan_replacement_launches_first_up_to_the_maximum():
+    # 200 % of 4: up to 8 instances
+    assert replacement("abc", policy_pct=(100, 200)) == policy.ReplacementPlan(launch=["a", "b", "c"])
+    # 110 % of 4 rounds down to 4: still one above desired
+    assert replacement("ab", policy_pct=(100, 110)) == policy.ReplacementPlan(launch=["a"])
+    # replacements in flight count
+    assert replacement("ab", policy_pct=(100, 110), total=5, replacing=1) == policy.ReplacementPlan()
+    # the cluster profile bounds them
+    assert replacement("abc", policy_pct=(90, 200), room=2) == policy.ReplacementPlan(launch=["a", "b"])
+
+
+def test_plan_replacement_without_room_terminates_first():
+    assert replacement("ab", policy_pct=(100, 200), room=0) == policy.ReplacementPlan(terminate=["a"], no_room=True)
+    # a replacement in flight frees the room: wait for it
+    assert replacement("ab", policy_pct=(100, 200), room=0, replacing=1, total=5) == policy.ReplacementPlan()
+
+
+def test_plan_replacement_terminate_first_keeps_the_minimum_in_service():
+    assert replacement("abcd", policy_pct=(50, 100)) == policy.ReplacementPlan(terminate=["a", "b"])
+    # 90 % of 4 is 4 (rounded up): one at a time, when nothing else is being replaced
+    assert replacement("ab", policy_pct=(90, 100)) == policy.ReplacementPlan(terminate=["a"])
+    assert replacement("ab", policy_pct=(90, 100), terminating=1, in_service=3) == policy.ReplacementPlan()
+    assert replacement("ab", policy_pct=(90, 100), pending=1) == policy.ReplacementPlan()

@@ -137,8 +137,30 @@ class AutoScalingGroup(Base):
     # Seconds between the termination warning and the start of the termination (0: no warning)
     termination_notice_seconds = Column(Integer, nullable=False, default=120, server_default="120")
     new_instances_protected_from_scale_in = Column(Boolean, nullable=False, default=False, server_default=sa_false())
+    # 'ovirt': the VM status; 'lb': also the members of the load balancer pools
+    health_check_type = Column(Str(), nullable=False, default="ovirt", server_default="ovirt")
+    # Seconds after an instance went in service before its health is checked
+    health_check_grace_period = Column(Integer, nullable=False, default=300, server_default="300")
+    # Instance maintenance policy (both set or both null): how many instances must stay healthy
+    # and in service, and how many may run, while instances are replaced (% of desired_capacity)
+    min_healthy_percentage = Column(Integer, nullable=True)
+    max_healthy_percentage = Column(Integer, nullable=True)
     created_at = created_at()
     updated_at = updated_at()
+
+    @property
+    def instance_maintenance_policy(self) -> dict | None:
+        """Both percentages, or None: the API shows and takes them as one object"""
+        if self.min_healthy_percentage is None or self.max_healthy_percentage is None:
+            return None
+        return {"min_healthy_percentage": self.min_healthy_percentage,
+                "max_healthy_percentage": self.max_healthy_percentage}
+
+    @instance_maintenance_policy.setter
+    def instance_maintenance_policy(self, policy: dict | None):
+        policy = policy or {}
+        self.min_healthy_percentage = policy.get("min_healthy_percentage")
+        self.max_healthy_percentage = policy.get("max_healthy_percentage")
 
     scaling_rules = relationship(
         "ScalingRule",
@@ -191,9 +213,62 @@ class Instance(Base):
     protected_from_scale_in = Column(Boolean, nullable=False, default=False, server_default=sa_false())
     # Lets the VM read its own metadata ({{ instance_token }}); never shown by the API
     instance_token = Column(Str(), nullable=True)
+    # Healthy / Unhealthy (an unhealthy instance in service is replaced), and why
+    health_status = Column(Str(), nullable=False, default="Healthy", server_default="Healthy")
+    health_status_reason = Column(Text, nullable=True)
+    # The oVirt id of the unhealthy instance this one replaces (launched before it is
+    # terminated); cleared once this one is in service. Such an instance does not count
+    # towards the desired capacity until then.
+    replacement_of = Column(Uuid, nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")
+
+
+class LbAttachment(Base):
+    """A load balancer pool the instances of a group are members of (like an attached target group)"""
+    __tablename__ = "lb_attachment"
+    __table_args__ = (
+        UniqueConstraint("autoscaling_group_id", "pool_id", "protocol_port", name="uq_lb_attachment_pool_port"),
+    )
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    autoscaling_group_id = Column(Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), nullable=False)
+    pool_id = Column(Uuid, nullable=False)
+    loadbalancer_id = Column(Uuid, nullable=True)
+    # The port of the members, and their subnet (null: the VIP subnet of the load balancer)
+    protocol_port = Column(Integer, nullable=False)
+    subnet_id = Column(Uuid, nullable=True)
+    # Seconds a member takes no new connections before the VM goes on (AWS deregistration delay)
+    deregistration_delay = Column(Integer, nullable=False, default=300, server_default="300")
+    # Added, or Removing: its members are deregistered, then the attachment is deleted
+    state = Column(Str(), nullable=False, default="Added", server_default="Added")
+    created_at = created_at()
+    updated_at = updated_at()
+
+
+class InstanceLbMember(Base):
+    """The member of one instance in the pool of one attachment"""
+    __tablename__ = "instance_lb_member"
+    __table_args__ = (UniqueConstraint("attachment_id", "instance_id", name="uq_instance_lb_member"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    attachment_id = Column(Uuid, ForeignKey("lb_attachment.id", ondelete="CASCADE"), nullable=False)
+    autoscaling_group_id = Column(Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), nullable=False)
+    # the oVirt VM id, like Instance.instance_id (the row outlives the instance until the member is deleted)
+    instance_id = Column(Uuid, nullable=False, index=True)
+    pool_id = Column(Uuid, nullable=False)
+    member_id = Column(Uuid, nullable=True)
+    address = Column(Str(), nullable=False)
+    protocol_port = Column(Integer, nullable=False)
+    subnet_id = Column(Uuid, nullable=True)
+    # InService (takes connections) or Draining (admin_state_up false until drain_until)
+    state = Column(Str(), nullable=False, default="InService", server_default="InService")
+    drain_until = Column(UtcDateTime(), nullable=True)
+    # operating_status of the member at the last check (ONLINE, ERROR, NO_MONITOR, OFFLINE)
+    operating_status = Column(Str(), nullable=True)
+    created_at = created_at()
+    updated_at = updated_at()
 
 
 class NotificationTarget(Base):

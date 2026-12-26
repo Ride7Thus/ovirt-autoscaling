@@ -1,0 +1,3 @@
+load-balancer-v2.yaml is a verbatim copy of docs/openapi/load-balancer-v2.yaml of
+ovirt-provider-ovn at commit 179ab24: the Octavia v2 API the provider serves. tests/test_lb_client.py
+checks the requests of ovirt_autoscaling.lb against it. Copy it again when the provider changes it.

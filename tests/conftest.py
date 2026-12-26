@@ -73,8 +73,11 @@ async def make_launch_template(db, name=None, **data):
 async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners", kubernetes_node=False,
                      vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default",
-                     notice=0, protect_new=False):
-    """notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120)"""
+                     notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None):
+    """
+    notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120);
+    maintenance: (min_healthy_percentage, max_healthy_percentage) or None
+    """
     profile = await crud.create_cluster_configuration_profile(db, {"cpu_max": cpu_max, "ram_max": ram_max})
     if launch_template is None:
         launch_template = await make_launch_template(db, cpu=vm_cpu, memory_gb=vm_ram)
@@ -93,6 +96,10 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "kubernetes_node": kubernetes_node,
         "termination_notice_seconds": notice,
         "new_instances_protected_from_scale_in": protect_new,
+        "health_check_type": health_check,
+        "health_check_grace_period": grace,
+        "instance_maintenance_policy": None if maintenance is None else {
+            "min_healthy_percentage": maintenance[0], "max_healthy_percentage": maintenance[1]},
     })
 
 
@@ -221,10 +228,134 @@ class FakeOVirt:
         self.events.append(event.description)
         return SimpleNamespace(id="1")
 
+    async def get_vm_nic_ids(self, ovirt_id):
+        if str(ovirt_id) not in self.vms:
+            raise VmNotFound(ovirt_id)
+        return [f"nic-{ovirt_id}"]
+
+    async def nic_networks(self, template_id, vnic_profiles):
+        return list(self.networks)
+
+    networks = ("ovn-web",)
+
     def forget(self, ovirt_id):
         pass
 
     def close(self):
+        pass
+
+
+class FakeProvider:
+    """
+    ovirt-provider-ovn in memory (the interface of lb.ProviderClient): pools with members in the
+    form of the Octavia contract, a port with an address in SUBNET for every vNIC
+    """
+    SUBNET = "5b1d2c3e-0000-4000-8000-000000000001"
+    NETWORK = "5b1d2c3e-0000-4000-8000-0000000000aa"
+    configured = True
+
+    def __init__(self):
+        self.pools: dict[str, dict] = {}
+        self.loadbalancers: dict[str, dict] = {}
+        self.members: dict[str, dict] = {}         # member id -> member (pool_id added)
+        self.no_port: set[str] = set()             # VM ids whose vNIC has no port yet
+        self.addresses: dict[str, str] = {}        # VM id -> address
+        self.calls: list[tuple] = []               # (operation, pool id, address or member id)
+        self.down = False                          # every request fails (provider not reachable)
+
+    def add_pool(self, pool_id=None, monitor=False) -> str:
+        pool_id = str(pool_id or uuid.uuid4())
+        lb_id = str(uuid.uuid4())
+        self.loadbalancers[lb_id] = {"id": lb_id, "vip_subnet_id": self.SUBNET}
+        self.pools[pool_id] = {"id": pool_id, "loadbalancers": [{"id": lb_id}],
+                               "healthmonitor_id": str(uuid.uuid4()) if monitor else None}
+        return pool_id
+
+    def address_of(self, vm_id) -> str:
+        return self.addresses.setdefault(str(vm_id), f"10.0.1.{len(self.addresses) + 10}")
+
+    def of_pool(self, pool_id, vm_id=None) -> list[dict]:
+        return [m for m in self.members.values() if m["pool_id"] == str(pool_id)
+                and (vm_id is None or f"instance:{vm_id}" in m["tags"])]
+
+    def _check(self):
+        from ovirt_autoscaling.lb import ProviderError
+
+        if self.down:
+            raise ProviderError("Cannot reach ovirt-provider-ovn: connection refused")
+
+    def _missing(self, what):
+        from ovirt_autoscaling.lb import ProviderError
+
+        return ProviderError(f"{what} could not be found", 404)
+
+    async def get_pool(self, pool_id):
+        self._check()
+        if str(pool_id) not in self.pools:
+            raise self._missing(f"Pool {pool_id}")
+        return self.pools[str(pool_id)]
+
+    async def get_loadbalancer(self, lb_id):
+        self._check()
+        return self.loadbalancers[str(lb_id)]
+
+    async def get_subnet(self, subnet_id):
+        self._check()
+        if str(subnet_id) != self.SUBNET:
+            raise self._missing(f"Subnet {subnet_id}")
+        return {"id": self.SUBNET, "network_id": self.NETWORK}
+
+    async def get_network(self, network_id):
+        self._check()
+        return {"id": self.NETWORK, "name": "ovn-web"}
+
+    async def list_members(self, pool_id, tags):
+        self._check()
+        if str(pool_id) not in self.pools:
+            raise self._missing(f"Pool {pool_id}")
+        return [dict(m) for m in self.of_pool(pool_id) if set(tags) <= set(m["tags"])]
+
+    async def create_member(self, pool_id, *, address, protocol_port, subnet_id, name, tags, admin_state_up=True):
+        self._check()
+        if str(pool_id) not in self.pools:
+            raise self._missing(f"Pool {pool_id}")
+        member = {
+            "id": str(uuid.uuid4()), "name": name, "admin_state_up": admin_state_up, "project_id": "ovirt",
+            "tenant_id": "ovirt", "provisioning_status": "ACTIVE", "operating_status": "NO_MONITOR",
+            "tags": list(tags), "created_at": None, "updated_at": None, "address": address,
+            "protocol_port": protocol_port, "subnet_id": str(subnet_id or self.SUBNET), "weight": 1, "backup": False,
+            "monitor_address": None, "monitor_port": None, "vnic_type": "normal",
+        }
+        self.members[member["id"]] = {**member, "pool_id": str(pool_id)}
+        self.calls.append(("create", str(pool_id), address))
+        return member
+
+    async def update_member(self, pool_id, member_id, *, admin_state_up):
+        self._check()
+        member = self.members.get(str(member_id))
+        if member is None:
+            raise self._missing(f"Member {member_id}")
+        member["admin_state_up"] = admin_state_up
+        self.calls.append(("drain" if not admin_state_up else "enable", str(pool_id), member["address"]))
+        return member
+
+    async def delete_member(self, pool_id, member_id):
+        self._check()
+        member = self.members.pop(str(member_id), None)
+        if member is None:
+            return False
+        self.calls.append(("delete", str(pool_id), member["address"]))
+        return True
+
+    async def ports_of_device(self, device_id):
+        self._check()
+        vm_id = str(device_id).removeprefix("nic-")
+        if vm_id in self.no_port:
+            return []
+        return [{"id": f"port-{vm_id}", "device_id": device_id,
+                 "fixed_ips": [{"subnet_id": self.SUBNET, "ip_address": self.address_of(vm_id)}]}]
+
+    async def close(self):
         pass
 
 
@@ -343,7 +474,7 @@ class FakeClock:
         self.now += timedelta(seconds=seconds)
 
 
-def make_controller(ovirt=None, metrics=None, k8s=None, clock=None):
+def make_controller(ovirt=None, metrics=None, k8s=None, clock=None, provider=None):
     from ovirt_autoscaling.events import Notifier
     from ovirt_autoscaling.controller.scaling import ScalingController
 
@@ -353,6 +484,8 @@ def make_controller(ovirt=None, metrics=None, k8s=None, clock=None):
     controller.metrics = metrics or FakeMetrics()
     controller.k8s = k8s or FakeKubernetes()
     controller.dispatcher = FakeDispatcher()
+    controller.lb.client = provider or FakeProvider()
+    controller.register_retry_delay = 0
     if clock is not None:
         controller.clock = clock
     return controller

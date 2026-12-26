@@ -1,0 +1,144 @@
+# Load balancers, health and replacement of instances
+
+The instances of a group are members of load balancer pools of ovirt-provider-ovn (its Octavia
+v2 API), like the target groups of an AWS Auto Scaling group: an instance is registered before
+it is in service and leaves its pools before it goes away. Health checks find instances that do
+not work; they are replaced by the instance maintenance policy of the group, which
+`set-health` uses as well. Standby takes an instance out of service without deleting it.
+
+## The provider
+
+The service asks the Keystone v2.0 of ovirt-provider-ovn for a token
+(`POST /v2.0/tokens` with an engine user and password) and finds the Octavia
+(`load-balancer`) and networking (`network`) endpoints in its catalog. The provider needs
+`[PROVIDER] octavia-port` (9876 by default; 0 turns Octavia off).
+
+```ini
+[LOAD_BALANCING]
+# by default https://<host of [OVIRT] url>:35357/v2.0
+keystone-url = https://engine.example.com:35357/v2.0
+# by default the [OVIRT] account
+username = autoscaling@internal
+password = secret
+```
+
+The user needs what the provider's authorization plugin asks of it (by default the SuperUser
+role, as for the controller). Without this configuration groups cannot be given pools (502)
+and the controller logs that the pools of a group are not served.
+
+## Pools of a group
+
+```bash
+curl -X POST -H "$AUTH" -H 'Content-Type: application/json' "$URL/v2/groups/$GROUP/load-balancers" \
+  -d '{"pool_id": "…", "protocol_port": 8080, "deregistration_delay": 120}'
+```
+
+| Field | |
+|---|---|
+| `pool_id` | the pool (it has to exist: 422 otherwise) |
+| `protocol_port` | the port of the members; a group may use one pool with several ports |
+| `subnet_id` | the subnet of the member addresses; by default the VIP subnet of the load balancer |
+| `deregistration_delay` | seconds a leaving member takes no new connections before the VM goes on (300; 0..3600) |
+
+The answer has `warnings`, e.g. when the VMs of the launch template version have no NIC on the
+network of the subnet: the engine API does not tell which provider network a vNIC profile is on,
+so only the network name is compared. `PATCH /v2/load-balancer-attachments/{id}` changes the
+delay; `DELETE` makes the attachment `Removing`: its members drain for the delay, are deleted,
+then the attachment is. `GET .../members` lists the members with their `operating_status`.
+
+### Members
+
+The member of an instance has the address of its VM in the subnet: the controller lists the
+vNICs of the VM in the engine and asks the provider for their ports
+(`/v2.0/ports?device_id=<vNIC id>`). Each member is created, changed and deleted on its own
+(`POST`, `PUT`, `DELETE` of one member: never the `PUT` of all members of a pool), so pools
+shared with other members are safe. The members of the service have the tags
+`ovirt-autoscaling`, `asg:<group id>` and `instance:<VM id>`; the service only ever touches
+members with the tag of the group.
+
+Every cycle the controller reconciles the members of a group:
+
+- instances in service (also during their termination notice) are members of every pool of
+  the group: pools added later get the instances that are there already;
+- members of instances that are gone are deleted;
+- members with the tags of the group the service does not know of are deleted, members it knows
+  of that are gone are created again;
+- the `operating_status` of every member is stored (for the `lb` health check and the GUI).
+
+## Launch and termination
+
+```
+Pending ──► [Pending:Wait] ──► registered in the pools ──► InService
+```
+
+A new instance is registered once its launching hooks are completed. A port without an address
+yet is retried until `[LOAD_BALANCING] register-timeout` (300 s); then the instance fails and is
+replaced.
+
+The termination of an instance (scale in, `DELETE` without `force`, a replacement):
+
+1. the termination notice of the group: the VM still serves traffic (cancelled if the group
+   needs the capacity again);
+2. its members get `admin_state_up=false`: the provider takes them out of the load balancer
+   VIPs, new connections go to the other members, open ones go on (conntrack);
+3. the deregistration delay of each pool;
+4. the terminating lifecycle hooks;
+5. a Kubernetes node is drained;
+6. the VM is deleted;
+7. its members are deleted.
+
+The termination can be cancelled only before step 2. The state of the drain is in the database
+(`drain_until` of the member), so a restart of the controller or a new leader goes on where it
+was. `DELETE ...?force=true` deletes the VM at once and its members after it, without draining.
+
+## Health checks
+
+Every `[CONTROLLER] health-check-interval` (30 s) the controller checks the instances in service
+of a group whose `health_check_grace_period` (300 s after they went in service) is over:
+
+| `health_check_type` | Unhealthy when |
+|---|---|
+| `ovirt` (default) | the VM is `down`, `paused`, `suspended`, `not_responding` or `unknown` on two checks in a row |
+| `lb` | as `ovirt`, or the health monitor of one of its pools reports its member in `ERROR` |
+
+`lb` needs a health monitor on the pool and `ovn-sb-remote` in the provider configuration (the
+member status comes from the OVN southbound database); `NO_MONITOR` counts as healthy, and a
+pool without a monitor is logged once. An unhealthy instance gets `health_status: Unhealthy` with
+`health_status_reason` and is replaced.
+
+`POST /v2/instances/{vm_id}/set-health`, like AWS SetInstanceHealth:
+
+- `{"health_status": "Unhealthy"}` replaces the instance like a failed check: the way to say
+  "replace this VM". Only an instance in service; during its grace period 409 unless
+  `"should_respect_grace_period": false`. Scale-in protection does not prevent it.
+- `{"health_status": "Healthy"}` takes it back until the replacement has started (409 after).
+
+## Instance maintenance policy
+
+`instance_maintenance_policy` of a group decides how instances are replaced (unhealthy ones, and
+in stage 10 instance refresh), like the AWS policy:
+
+| | |
+|---|---|
+| `null` (default) | every unhealthy instance is terminated first; the capacity drops until the replacements are in service |
+| `max_healthy_percentage` > 100 | launch before terminate: a replacement (`replacement_of` = the old VM) is launched, registered and in service, then the old instance takes the termination path above. At most `max(desired + 1, desired × max / 100)` instances run at a time |
+| `max_healthy_percentage` = 100 | terminate first, as many at a time as keep `desired × min / 100` (rounded up) in service, but one when nothing else is being replaced or launched |
+
+`min_healthy_percentage` is 0..100, `max_healthy_percentage` 100..200, at most 100 apart and not
+both 100. The cluster profile bounds launch-before-terminate: without room for one more VM the
+instance is terminated first, with a warning in the oVirt events. A replacement does not count
+towards `desired_capacity` until it is in service; it then takes the place of the instance it
+replaces in one transaction. The state is in the database (`health_status`, `replacement_of`),
+so a restart of the controller goes on with the replacement.
+
+## Standby
+
+`POST /v2/instances/{vm_id}/enter-standby` `{"decrement_desired_capacity": false}`, like AWS
+EnterStandby: an instance in service stops serving and counting but keeps running in the group.
+With members it is `EnteringStandby` while they drain for the delay and are deleted, then
+`Standby`. With `decrement_desired_capacity` the group shrinks by one (409 at `min_size`),
+without it the group launches a replacement.
+
+`POST /v2/instances/{vm_id}/exit-standby` raises `desired_capacity` by one (409 at `max_size`);
+the instance is `Pending` until it is registered in the pools again, then `InService` (and its
+health check grace period starts again). Both write `enter_standby` / `exit_standby` activities.

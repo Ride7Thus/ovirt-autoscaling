@@ -239,19 +239,20 @@ async def _update_instance_if(db: AsyncSession, instance_id, condition, **values
 
 async def set_instance_status(db: AsyncSession, instance_id, status: str) -> bool:
     """
-    Status change that never overrides 'failed'/'terminating' (e.g. an instance
-    deleted via API while it was starting)
+    Status change that never overrides 'failed', 'terminating', 'standby' or 'detaching' (e.g.
+    an instance deleted via API while it was starting)
     """
-    return await _update_instance_if(db, instance_id, Instance.status.notin_(["failed", "terminating"]), status=status)
+    return await _update_instance_if(db, instance_id, Instance.status.notin_(lifecycle.NOT_SERVING), status=status)
 
 async def mark_instance_draining(db: AsyncSession, instance_id, termination_time: datetime | None = None) -> bool:
     """
-    Scale in by the controller, only while the instance is serving: the termination notice
-    until termination_time, or right away the termination (Terminating) without one
+    Scale in (or replacement) by the controller, only while the instance is serving: the
+    termination notice until termination_time, or right away the termination (Terminating)
+    without one
     """
     state = lifecycle.TERMINATION_NOTICE if termination_time else lifecycle.TERMINATING
     return await _update_instance_if(
-        db, instance_id, Instance.status.notin_(["failed", "terminating"]),
+        db, instance_id, Instance.status.notin_(lifecycle.NOT_SERVING),
         status="terminating", termination_requested=None, lifecycle_state=state, termination_time=termination_time
     )
 
@@ -267,14 +268,40 @@ async def cancel_instance_drain(db: AsyncSession, instance_id) -> bool:
         status="up", lifecycle_state=lifecycle.IN_SERVICE, termination_time=None
     )
 
-async def mark_instance_in_service(db: AsyncSession, instance_id, now: datetime) -> bool:
-    """Pending / Pending:Wait -> InService, unless the instance failed or is being removed meanwhile"""
-    return await _update_instance_if(
-        db, instance_id,
-        Instance.lifecycle_state.in_([lifecycle.PENDING, lifecycle.PENDING_WAIT])
-        & Instance.status.notin_(["failed", "terminating"]),
-        provisioned=True, provisioned_at=now, lifecycle_state=lifecycle.IN_SERVICE
-    )
+async def mark_instance_in_service(db: AsyncSession, instance_id, now: datetime) -> tuple[bool, Instance | None]:
+    """
+    Pending / Pending:Wait -> InService, unless the instance failed or is being removed meanwhile.
+    A replacement takes the place of the instance it replaces in the same transaction: that one
+    starts its termination (the notice of the group, or Terminating), so the group never counts
+    both. Returns (done, the replaced instance whose termination started).
+    """
+    inst = (await db.execute(
+        select(Instance).where(Instance.instance_id == instance_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalars().first()
+    if (inst is None or inst.lifecycle_state not in (lifecycle.PENDING, lifecycle.PENDING_WAIT)
+            or inst.status in lifecycle.NOT_SERVING):
+        await db.rollback()
+        return False, None
+    inst.provisioned, inst.provisioned_at, inst.lifecycle_state = True, now, lifecycle.IN_SERVICE
+    replaced = None
+    if inst.replacement_of is not None:
+        old = (await db.execute(
+            select(Instance).where(Instance.instance_id == inst.replacement_of).with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalars().first()
+        if old is not None and old.status not in lifecycle.NOT_SERVING and old.lifecycle_state == lifecycle.IN_SERVICE:
+            group = (await db.execute(
+                select(AutoScalingGroup).where(AutoScalingGroup.id == old.autoscaling_group_id)
+            )).scalars().first()
+            notice = group.termination_notice_seconds if group else 0
+            old.status, old.termination_requested = "terminating", None
+            old.lifecycle_state = lifecycle.TERMINATION_NOTICE if notice else lifecycle.TERMINATING
+            old.termination_time = now + timedelta(seconds=notice) if notice else None
+            replaced = old
+        inst.replacement_of = None
+    await db.commit()
+    return True, replaced
 
 async def set_lifecycle_state(db: AsyncSession, instance_id, state: str, from_states, **values) -> bool:
     """Move the instance to `state` only from one of `from_states` (atomic)"""
@@ -314,7 +341,11 @@ async def request_instance_termination(db: AsyncSession, instance_id, mode: str,
             select(AutoScalingGroup).where(AutoScalingGroup.id == inst.autoscaling_group_id)
         )).scalars().first()
 
-    if decrement_desired_capacity and inst.status not in ("failed", "terminating"):
+    if inst.status == lifecycle.DETACHING_STATUS:
+        raise Conflict("The instance is being detached from its group")
+
+    # an instance in standby no longer counts towards the desired capacity
+    if decrement_desired_capacity and inst.status not in lifecycle.NOT_SERVING:
         result = await db.execute(
             update(AutoScalingGroup)
             .where(
@@ -337,7 +368,7 @@ async def request_instance_termination(db: AsyncSession, instance_id, mode: str,
             inst.termination_time = now + timedelta(seconds=notice)
         else:
             inst.lifecycle_state = lifecycle.TERMINATING
-    elif state in (lifecycle.PENDING, lifecycle.PENDING_WAIT):
+    elif state in (lifecycle.PENDING, lifecycle.PENDING_WAIT, lifecycle.ENTERING_STANDBY, lifecycle.STANDBY):
         inst.lifecycle_state = lifecycle.TERMINATING
     if state == lifecycle.PENDING_WAIT or inst.lifecycle_state == lifecycle.TERMINATING_PROCEED:
         await _complete_open_actions(db, inst.instance_id, lifecycle.ABANDON, "cancelled", now)
@@ -447,7 +478,7 @@ async def get_unprovisioned_instances(db: AsyncSession):
     result = await db.execute(
         select(Instance).where(
             Instance.provisioned.is_(False),
-            Instance.status.notin_(["failed", "terminating"]),
+            Instance.status.notin_(lifecycle.NOT_SERVING),
             Instance.lifecycle_state == lifecycle.PENDING,
         )
     )
@@ -466,7 +497,7 @@ async def get_stuck_instances(db: AsyncSession, failed_minutes: int, unprovision
                 & (Instance.created_at <= db_ago(failed_minutes))
             ) | (
                 (Instance.provisioned.is_(False))
-                & (Instance.status.notin_(["failed", "terminating"]))
+                & (Instance.status.notin_(lifecycle.NOT_SERVING))
                 & (Instance.lifecycle_state == lifecycle.PENDING)
                 & (Instance.created_at <= db_ago(unprovisioned_minutes))
             )

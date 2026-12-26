@@ -18,6 +18,7 @@ from ovirt_autoscaling.db.models import (
     AutoScalingGroup,
     GroupNotification,
     Instance,
+    InstanceLbMember,
     LifecycleAction,
     LifecycleHook,
     NotificationTarget,
@@ -474,14 +475,16 @@ async def detach_instance(db: AsyncSession, instance_id, decrement_desired_capac
     """
     Like AWS DetachInstances: the VM keeps running outside the group, its row is removed.
     Only an instance in service; Conflict otherwise or at min_size with decrement. Returns a
-    copy of the instance as it was (None when it does not exist).
+    copy of the instance as it was (None when it does not exist). An instance registered in
+    load balancer pools is Detaching instead: the controller drains and deregisters it, then
+    removes the row and ends the activity.
     """
     inst = await _locked_instance(db, instance_id)
     if inst is None:
         return None
     if inst.autoscaling_group_id is None:
         raise Conflict("The instance is not in an autoscaling group")
-    if inst.lifecycle_state != lifecycle.IN_SERVICE or inst.status in ("failed", "terminating"):
+    if inst.lifecycle_state != lifecycle.IN_SERVICE or inst.status in lifecycle.NOT_SERVING:
         raise Conflict(f"Only an instance in service can be detached; this one is {inst.lifecycle_state}")
     if decrement_desired_capacity:
         result = await db.execute(
@@ -494,15 +497,24 @@ async def detach_instance(db: AsyncSession, instance_id, decrement_desired_capac
         if result.rowcount == 0:
             await db.rollback()
             raise Conflict("The group is at min_size: lower min_size to detach with decrement_desired_capacity")
-    snapshot = {column.name: getattr(inst, column.name) for column in Instance.__table__.columns}
+    members = (await db.execute(
+        select(func.count()).select_from(InstanceLbMember).where(InstanceLbMember.instance_id == inst.instance_id)
+    )).scalar_one()
     cause = ("the desired capacity was lowered by one" if decrement_desired_capacity
              else "the group launches a replacement")
     db.add(ScalingActivity(
         id=uuid.uuid4(), autoscaling_group_id=inst.autoscaling_group_id, instance_id=inst.instance_id,
         activity=lifecycle.ACTIVITY_DETACH, description=description, cause=f"Detached via the API; {cause}",
-        status=lifecycle.SUCCESSFUL, started_at=now, ended_at=now,
+        status=lifecycle.IN_PROGRESS if members else lifecycle.SUCCESSFUL, started_at=now,
+        ended_at=None if members else now,
     ))
     await db.execute(delete(LifecycleAction).where(LifecycleAction.instance_id == inst.instance_id))
+    if members:
+        inst.status, inst.lifecycle_state = lifecycle.DETACHING_STATUS, lifecycle.DETACHING
+        await db.commit()
+        await db.refresh(inst)
+        return inst
+    snapshot = {column.name: getattr(inst, column.name) for column in Instance.__table__.columns}
     await db.delete(inst)
     await db.commit()
     return Instance(**snapshot)
