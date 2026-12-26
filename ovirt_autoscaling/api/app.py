@@ -254,7 +254,9 @@ async def get_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)
     return await existing_group(db, group_id)
 
 
-@v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
+@v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"],
+           responses={**NOT_FOUND, 409: error("The launch template cannot change while an instance refresh has not "
+                                              "ended")})
 async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSession = Depends(get_session)):
     current = await existing_group(db, group_id)
     data = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
