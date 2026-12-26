@@ -96,11 +96,23 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def provision_sql(database: str, password: str, role: str = ROLE, schema: str = SCHEMA) -> str:
-    """Idempotent: creates or updates the role, creates the schema; run in `database` by a superuser"""
+def _ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def provision_sql(database: str, password: str, role: str = ROLE, schema: str = SCHEMA,
+                  engine_user: str | None = None) -> str:
+    """
+    Idempotent: creates or updates the role, creates the schema; run in `database` by a superuser.
+
+    engine_user (the owner of the engine database) becomes a member of the role: engine-backup
+    dumps the whole database as that user, and its restore sets the owners of the tables back.
+    A restore without owners (engine-backup --provision-db) leaves the schema to engine_user:
+    a re-run gives the schema and its tables and sequences back to the role.
+    """
     role, schema = _check_name(role), _check_name(schema)
-    db = '"' + database.replace('"', '""') + '"'
-    return f"""\
+    db = _ident(database)
+    sql = f"""\
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN
@@ -113,7 +125,28 @@ $$;
 GRANT CONNECT ON DATABASE {db} TO {role};
 CREATE SCHEMA IF NOT EXISTS {schema} AUTHORIZATION {role};
 REVOKE ALL ON SCHEMA {schema} FROM PUBLIC;
+ALTER SCHEMA {schema} OWNER TO {role};
+DO $$
+DECLARE
+    item record;
+BEGIN
+    FOR item IN
+        SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = '{schema}' AND c.relkind IN ('r', 'S', 'v', 'p')
+          AND pg_get_userbyid(c.relowner) <> '{role}'
+          AND NOT (c.relkind = 'S' AND EXISTS (
+              SELECT FROM pg_depend d WHERE d.objid = c.oid AND d.deptype IN ('a', 'i')))
+    LOOP
+        EXECUTE format('ALTER %s %I.%I OWNER TO {role}',
+                       CASE item.relkind WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END,
+                       '{schema}', item.relname);
+    END LOOP;
+END
+$$;
 """
+    if engine_user:
+        sql += f"GRANT {role} TO {_ident(engine_user)};\n"
+    return sql
 
 
 def pg_hba_with_role(text: str, database: str, engine_user: str, role: str = ROLE) -> str | None:
@@ -214,7 +247,8 @@ class EnginePlan:
 
 def plan_engine(db: EngineDb, conf_dir: Path) -> EnginePlan:
     password = existing_password(conf_dir) or secrets.token_urlsafe(24)
-    return EnginePlan(engine_url(db, password), SCHEMA, provision_sql(db.database, password), db.local)
+    return EnginePlan(engine_url(db, password), SCHEMA, provision_sql(db.database, password, engine_user=db.user),
+                      db.local)
 
 
 def prepare_local_engine_db(db: EngineDb, plan: EnginePlan, psql=run_psql) -> None:

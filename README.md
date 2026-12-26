@@ -380,6 +380,10 @@ the database, writes `[DATABASE]` to `/etc/ovirt-autoscaling/conf.d/10-database.
   is prepared through psql as `postgres`: role, schema, and `pg_hba.conf` lines like the ones
   engine-setup writes for the engine user. For a remote one the SQL is printed for its
   administrator (`--print-sql` only prints it); then run `db upgrade`. A re-run keeps the password.
+  The engine user becomes a member of the role: `engine-backup` dumps the whole engine database
+  as that user, the schema included, and its restore sets the owners back. After a restore
+  without owners (`engine-backup --provision-db`), run `db setup --engine` again: it gives the
+  schema and its tables back to the role.
 - `db setup --url URL [--schema NAME]`: a database of its own, e.g.
   `mariadb://autoscaling:secret@db.example.com/ovirt_autoscaling` or
   `sqlite:////var/lib/ovirt-autoscaling/autoscaling.db` (one host only).

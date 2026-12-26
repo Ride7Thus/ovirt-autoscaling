@@ -106,6 +106,8 @@ def test_print_sql_for_the_engine_database(tmp_path, monkeypatch, capsys):
     assert setup_tool.main(["db", "setup", "--engine", "--engine-config", str(conf), "--print-sql"]) == 0
     out = capsys.readouterr().out
     assert "CREATE SCHEMA IF NOT EXISTS ovirt_autoscaling AUTHORIZATION ovirt_autoscaling" in out
+    # engine-backup runs pg_dump as the engine user
+    assert 'GRANT ovirt_autoscaling TO "engine";' in out
     assert not (tmp_path / "etc" / "conf.d").exists()
 
 
@@ -245,6 +247,7 @@ def test_engine_database_role_gets_its_schema_only(new_database, tmp_path, monke
     asyncio.run(_execute(engine_url, "CREATE TABLE vds (id integer)"))  # an engine table
     db = setup.EngineDb("localhost", 0, "engine", "x", database)
     role = f"asg_{uuid.uuid4().hex[:8]}"
+    engine_user = f"eng_{uuid.uuid4().hex[:8]}"
     password = "pa:ss@w/rd"
     try:
         asyncio.run(_run_script(engine_url, setup.provision_sql(database, password, role=role, schema=role)))
@@ -269,9 +272,49 @@ def test_engine_database_role_gets_its_schema_only(new_database, tmp_path, monke
         assert setup.engine_url(db, password, role).password == password
         # idempotent
         asyncio.run(_run_script(engine_url, setup.provision_sql(database, password, role=role, schema=role)))
+
+        # engine-backup dumps as the engine user: it is a member of the role and reads the schema
+        asyncio.run(_execute(engine_url, f"CREATE ROLE {engine_user} NOLOGIN"))
+        asyncio.run(_run_script(engine_url, setup.provision_sql(database, password, role=role, schema=role,
+                                                                engine_user=engine_user)))
+
+        async def as_engine():
+            engine = make_engine(async_url(engine_url), poolclass=NullPool)
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(text(f"SET ROLE {engine_user}"))
+                    return (await conn.execute(text(f"SELECT count(*) FROM {role}.alembic_version"))).scalar()
+            finally:
+                await engine.dispose()
+
+        assert asyncio.run(as_engine()) == 1
+        # a restore without owners leaves the schema to the engine user; a re-run gives it back
+        asyncio.run(_run_script(engine_url, f"""
+            ALTER SCHEMA {role} OWNER TO {engine_user};
+            ALTER TABLE {role}.instance OWNER TO {engine_user};
+            ALTER TABLE {role}.alembic_version OWNER TO {engine_user};
+        """))
+        asyncio.run(_run_script(engine_url, setup.provision_sql(database, password, role=role, schema=role,
+                                                                engine_user=engine_user)))
+
+        async def owners():
+            engine = make_engine(async_url(engine_url), poolclass=NullPool)
+            try:
+                async with engine.connect() as conn:
+                    rows = await conn.execute(text(
+                        "SELECT DISTINCT pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n "
+                        f"ON n.oid = c.relnamespace WHERE n.nspname = '{role}' AND c.relkind IN ('r', 'S')"))
+                    schema_owner = (await conn.execute(text(
+                        f"SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = '{role}'"))).scalar()
+                    return {r[0] for r in rows}, schema_owner
+            finally:
+                await engine.dispose()
+
+        assert asyncio.run(owners()) == ({role}, role)
     finally:
         asyncio.run(_run_script(engine_url, f"""
             DROP SCHEMA IF EXISTS {role} CASCADE;
+            DROP ROLE IF EXISTS {engine_user};
             DO $$ BEGIN
                 IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN
                     REVOKE ALL ON DATABASE "{database}" FROM {role};
