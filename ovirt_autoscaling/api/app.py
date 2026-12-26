@@ -11,9 +11,12 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Response, Security, status
+import ovirtsdk4 as sdk
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Response, Security, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import PlainTextResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +32,11 @@ from ovirt_autoscaling.api.schemas import (
     GroupUpdate,
     Info,
     Instance,
+    LaunchTemplate,
+    LaunchTemplateCreate,
+    LaunchTemplateUpdate,
+    LaunchTemplateVersion,
+    LaunchTemplateVersionCreate,
     Policy,
     PolicyCreate,
     PolicyUpdate,
@@ -43,7 +51,8 @@ from ovirt_autoscaling.db import crud
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
 from ovirt_autoscaling.db.models import ClusterConfigurationProfile, Instance as InstanceRow
-from ovirt_autoscaling.db.schemas import NULLABLE_GROUP_FIELDS, check_min_max
+from ovirt_autoscaling.db.schemas import DEFAULT_VERSION, LATEST_VERSION, LaunchTemplateData, check_min_max
+from ovirt_autoscaling.launch import InvalidVersion, check_naming_template, check_version
 
 logging.basicConfig(
     level=config.LOG_LEVEL,
@@ -170,10 +179,27 @@ async def existing_group(db: AsyncSession, group_id: uuid.UUID):
     return group
 
 
+def unprocessable(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+
+
 async def check_profile(db: AsyncSession, profile_id: uuid.UUID) -> None:
     if not await crud.get_cluster_configuration_profile(db, profile_id):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            detail=f"Cluster profile {profile_id} does not exist")
+        raise unprocessable(f"Cluster profile {profile_id} does not exist")
+
+
+async def check_launch(db: AsyncSession, template_id: uuid.UUID, ref: str, naming_template: str) -> None:
+    """The launch template version a group launches exists and can name its VMs"""
+    template = await crud.get_launch_template(db, template_id)
+    if template is None:
+        raise unprocessable(f"Launch template {template_id} does not exist")
+    version = await crud.get_launch_template_version(db, template_id, crud.version_number(template, ref))
+    if version is None:
+        raise unprocessable(f"Launch template {template.name} has no version {ref}")
+    try:
+        check_naming_template(version.init_kind, naming_template)
+    except InvalidVersion as e:
+        raise unprocessable(str(e))
 
 
 @v2.get("/groups", response_model=list[Group], tags=["groups"])
@@ -184,6 +210,7 @@ async def list_groups(db: AsyncSession = Depends(get_session)):
 @v2.post("/groups", response_model=Group, status_code=status.HTTP_201_CREATED, tags=["groups"])
 async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_session)):
     await check_profile(db, payload.cluster_configuration_profile_id)
+    await check_launch(db, payload.launch_template_id, payload.launch_template_version, payload.naming_template)
     return await crud.create_autoscaling_group(db, payload.model_dump())
 
 
@@ -195,16 +222,20 @@ async def get_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)
 @v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
 async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSession = Depends(get_session)):
     current = await existing_group(db, group_id)
-    data = {
-        key: value for key, value in payload.model_dump(exclude_unset=True).items()
-        if value is not None or key in NULLABLE_GROUP_FIELDS
-    }
+    data = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
     try:
         check_min_max(data.get("min_size", current.min_size), data.get("max_size", current.max_size))
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise unprocessable(str(e))
     if "cluster_configuration_profile_id" in data:
         await check_profile(db, data["cluster_configuration_profile_id"])
+    if data.keys() & {"launch_template_id", "launch_template_version", "naming_template"}:
+        await check_launch(
+            db,
+            data.get("launch_template_id", current.launch_template_id),
+            data.get("launch_template_version", current.launch_template_version),
+            data.get("naming_template", current.naming_template),
+        )
     return await crud.update_autoscaling_group(db, group_id, data)
 
 
@@ -340,6 +371,162 @@ async def delete_cluster_profile(profile_id: uuid.UUID, db: AsyncSession = Depen
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     if not profile:
         raise not_found("Cluster profile")
+
+
+# ---- Launch templates ----
+
+async def engine_check(coro):
+    """A check against the engine: 422 when it fails, 502 / 504 when the engine is not reachable"""
+    try:
+        return await coro
+    except InvalidVersion as e:
+        raise unprocessable(str(e))
+    except sdk.Error as e:
+        if "timed out" in str(e).lower() or "timeout" in str(e).lower():
+            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=f"The engine did not answer: {e}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"The engine could not be asked: {e}")
+
+
+async def existing_launch_template(db: AsyncSession, template_id: uuid.UUID):
+    template = await crud.get_launch_template(db, template_id)
+    if template is None:
+        raise not_found("Launch template")
+    return template
+
+
+async def check_group_names(db: AsyncSession, template_id: uuid.UUID, init_kind: str | None, refs: set[str]) -> None:
+    """The groups that launch a sysprep version from now on ('$Latest' / '$Default') can name its VMs"""
+    for group in await crud.groups_using_launch_template(db, template_id):
+        if group.launch_template_version in refs:
+            try:
+                check_naming_template(init_kind, group.naming_template)
+            except InvalidVersion as e:
+                raise unprocessable(f"Group {group.name}: {e}")
+
+
+VERSION_PATH = Path(pattern=r"^(\$Default|\$Latest|[1-9][0-9]{0,8})$",
+                    description="A version number, '$Default' or '$Latest'")
+
+
+@v2.get("/launch-templates", response_model=list[LaunchTemplate], tags=["launch templates"])
+async def list_launch_templates(db: AsyncSession = Depends(get_session)):
+    return await crud.list_launch_templates(db)
+
+
+@v2.post("/launch-templates", response_model=LaunchTemplate, status_code=status.HTTP_201_CREATED,
+         tags=["launch templates"], responses={409: error("The name is taken")})
+async def create_launch_template(payload: LaunchTemplateCreate, db: AsyncSession = Depends(get_session)):
+    """A launch template with its version 1, which is the default and the latest one"""
+    init_kind, _ = await engine_check(check_version(controller.ovirt, payload.version))
+    try:
+        return await crud.create_launch_template(db, payload.name, payload.description, payload.version.model_dump(),
+                                                 init_kind)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+
+
+@v2.get("/launch-templates/{launch_template_id}", response_model=LaunchTemplate, tags=["launch templates"],
+        responses=NOT_FOUND)
+async def get_launch_template(launch_template_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    return await existing_launch_template(db, launch_template_id)
+
+
+@v2.patch("/launch-templates/{launch_template_id}", response_model=LaunchTemplate, tags=["launch templates"],
+          responses={**NOT_FOUND, 409: error("The name is taken")})
+async def update_launch_template(launch_template_id: uuid.UUID, payload: LaunchTemplateUpdate,
+                                 db: AsyncSession = Depends(get_session)):
+    """default_version: groups with '$Default' launch that version from now on"""
+    await existing_launch_template(db, launch_template_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if changes.get("default_version") is not None:
+        version = await crud.get_launch_template_version(db, launch_template_id, changes["default_version"])
+        if version is None:
+            raise unprocessable(f"Version {changes['default_version']} does not exist")
+        await check_group_names(db, launch_template_id, version.init_kind, {DEFAULT_VERSION})
+    try:
+        template = await crud.update_launch_template(db, launch_template_id, changes)
+    except ValueError as e:
+        raise unprocessable(str(e))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if template is None:
+        raise not_found("Launch template")
+    return template
+
+
+@v2.delete("/launch-templates/{launch_template_id}", status_code=status.HTTP_204_NO_CONTENT,
+           tags=["launch templates"], responses={**NOT_FOUND, 409: error("A group uses the launch template")})
+async def delete_launch_template(launch_template_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    try:
+        template = await crud.delete_launch_template(db, launch_template_id)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if template is None:
+        raise not_found("Launch template")
+
+
+@v2.get("/launch-templates/{launch_template_id}/versions", response_model=list[LaunchTemplateVersion],
+        tags=["launch templates"], responses=NOT_FOUND)
+async def list_launch_template_versions(launch_template_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """The newest first"""
+    await existing_launch_template(db, launch_template_id)
+    return await crud.list_launch_template_versions(db, launch_template_id)
+
+
+@v2.post("/launch-templates/{launch_template_id}/versions", response_model=LaunchTemplateVersion,
+         status_code=status.HTTP_201_CREATED, tags=["launch templates"], responses=NOT_FOUND)
+async def create_launch_template_version(launch_template_id: uuid.UUID, payload: LaunchTemplateVersionCreate,
+                                         db: AsyncSession = Depends(get_session)):
+    """
+    Versions are never changed: a change is a new version. It becomes the latest one, so groups
+    with '$Latest' launch it from now on; the default version stays.
+
+    The engine objects it names must exist; custom_script must be what the OS of the template
+    reads (cloud-config YAML, ignition JSON without /etc/hostname, sysprep XML). warnings tells
+    what is accepted but may not work as expected (a static IP address for more than one VM).
+    """
+    await existing_launch_template(db, launch_template_id)
+    given = payload.model_dump(exclude_unset=True)
+    source = given.pop("source_version", None)
+    if source is not None:
+        base = await crud.get_launch_template_version(db, launch_template_id, source)
+        if base is None:
+            raise unprocessable(f"Version {source} does not exist")
+        given = {**crud.version_data(base), **given}
+    try:
+        data = LaunchTemplateData(**given)
+    except ValidationError as e:
+        raise RequestValidationError([{**err, "loc": ("body", *err["loc"])} for err in e.errors(include_url=False)])
+
+    init_kind, warnings = await engine_check(check_version(controller.ovirt, data))
+    await check_group_names(db, launch_template_id, init_kind, {LATEST_VERSION})
+    version = await crud.create_launch_template_version(db, launch_template_id, data.model_dump(), init_kind)
+    if version is None:
+        raise not_found("Launch template")
+    return LaunchTemplateVersion.model_validate(version).model_copy(update={"warnings": warnings})
+
+
+@v2.get("/launch-templates/{launch_template_id}/versions/{version}", response_model=LaunchTemplateVersion,
+        tags=["launch templates"], responses=NOT_FOUND)
+async def get_launch_template_version(launch_template_id: uuid.UUID, version: str = VERSION_PATH,
+                                      db: AsyncSession = Depends(get_session)):
+    found = await crud.resolve_launch_template_version(db, launch_template_id, version)
+    if found is None:
+        raise not_found("Launch template version")
+    return found
+
+
+@v2.delete("/launch-templates/{launch_template_id}/versions/{version}", status_code=status.HTTP_204_NO_CONTENT,
+           tags=["launch templates"],
+           responses={**NOT_FOUND, 409: error("The default or latest version, or one groups or instances use")})
+async def delete_launch_template_version(launch_template_id: uuid.UUID, version: int = Path(gt=0),
+                                         db: AsyncSession = Depends(get_session)):
+    try:
+        deleted = await crud.delete_launch_template_version(db, launch_template_id, version)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if deleted is None:
+        raise not_found("Launch template version")
 
 
 # ---- Instances ----

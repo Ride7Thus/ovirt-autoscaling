@@ -1,13 +1,16 @@
 import asyncio
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import ovirtsdk4 as sdk
+import ovirtsdk4.types as types
 import pytest
 
 from ovirt_autoscaling import ovirt as ovirt_client
 from ovirt_autoscaling.events import Notifier
-from ovirt_autoscaling.ovirt import OVirtClient
+from ovirt_autoscaling.launch import LaunchSpec, build_initialization
+from ovirt_autoscaling.ovirt import OVirtClient, vm_spec
 from tests.conftest import FakeOVirt
 
 
@@ -84,33 +87,42 @@ def test_create_vm_adopts_vm_created_by_failed_request(monkeypatch):
     async def find(name):
         return created if name == created.name else None
 
-    async def specs(template_id):
-        return {"cpu": 2, "ram_gb": 4.0, "cluster_id": "cluster", "has_init": True}
-
     monkeypatch.setattr(client, "_run", failing_run)
     monkeypatch.setattr(client, "find_vm_by_name", find)
-    monkeypatch.setattr(client, "get_template_specs", specs)
 
-    assert asyncio.run(client.create_vm("web-abc123", "tmpl", "cluster")) is created
+    assert asyncio.run(client.create_vm("web-abc123", LAUNCH)) is created
     assert asyncio.run(client.get_vm_name("vm-1")) == "web-abc123"
     with pytest.raises(sdk.Error):
-        asyncio.run(client.create_vm("other-name", "tmpl", "cluster"))
+        asyncio.run(client.create_vm("other-name", LAUNCH))
 
 
-@pytest.mark.parametrize("initialization, has_init", [
-    (None, False),
-    (SimpleNamespace(host_name="template-host", custom_script="#cloud-config"), True),
+LAUNCH = LaunchSpec(launch_template_id="lt", version_number=1, template_id="tmpl", cluster_id="cluster")
+
+
+@pytest.mark.parametrize("initialization, init", [
+    (None, None),
+    (SimpleNamespace(host_name="template-host", custom_script="#cloud-config", user_name="cloud"),
+     {"custom_script": "#cloud-config", "user_name": "cloud", "authorized_ssh_keys": None, "dns_servers": None,
+      "dns_search": None, "timezone": None}),
 ])
-def test_template_specs_count_threads(initialization, has_init):
+def test_template_specs_count_threads(initialization, init):
     topology = SimpleNamespace(sockets=1, cores=4, threads=2)
     template = SimpleNamespace(cpu=SimpleNamespace(topology=topology), memory=8 * 1024 ** 3,
-                               cluster=SimpleNamespace(id="c1"), initialization=initialization)
+                               cluster=SimpleNamespace(id="c1"), initialization=initialization,
+                               os=SimpleNamespace(type="rhel_9x64"))
+    attachments = [SimpleNamespace(bootable=False, disk=SimpleNamespace(id="data")),
+                   SimpleNamespace(bootable=True, disk=SimpleNamespace(id="boot"))]
+    sizes = {"data": 100 * 1024 ** 3, "boot": 20 * 1024 ** 3}
     conn = SimpleNamespace(system_service=lambda: SimpleNamespace(
         templates_service=lambda: SimpleNamespace(
-            template_service=lambda tid: SimpleNamespace(get=lambda: template))))
+            template_service=lambda tid: SimpleNamespace(
+                get=lambda: template,
+                disk_attachments_service=lambda: SimpleNamespace(list=lambda: attachments))),
+        disks_service=lambda: SimpleNamespace(
+            disk_service=lambda did: SimpleNamespace(get=lambda: SimpleNamespace(provisioned_size=sizes[did])))))
 
     assert OVirtClient._get_template_sync(conn, "t1") == {
-        "cpu": 8, "ram_gb": 8.0, "cluster_id": "c1", "has_init": has_init,
+        "cpu": 8, "ram_gb": 8.0, "cluster_id": "c1", "os_type": "rhel_9x64", "init": init, "disk_gb": 20.0,
     }
 
 
@@ -141,34 +153,53 @@ def test_ovirt_calls_run_in_parallel_with_own_connections_and_timeout(monkeypatc
     assert all(c.closed for c in connections)
 
 
-def test_vm_spec_sets_the_group_size_only_when_given():
-    from ovirt_autoscaling.ovirt import vm_spec
-
-    sized = vm_spec("vcluster-demo-abc123", "tmpl", "cluster", cpu=8, ram_gb=16)
+def test_vm_spec_sets_the_version_size_only_when_given():
+    sized = vm_spec("vcluster-demo-abc123", replace(LAUNCH, cpu=8, memory_gb=16), "cluster")
     assert sized.cpu.topology.sockets == 1 and sized.cpu.topology.cores == 8
     assert sized.memory == 16 * 2 ** 30
     assert sized.memory_policy.guaranteed == sized.memory_policy.max == 16 * 2 ** 30
 
-    plain = vm_spec("web-abc123", "tmpl", "cluster")
+    plain = vm_spec("web-abc123", LAUNCH, "cluster")
     assert plain.cpu is None and plain.memory is None and plain.memory_policy is None
     assert plain.template.id == "tmpl" and plain.cluster.id == "cluster"
+    assert plain.instance_type is None and plain.placement_policy is None and plain.custom_properties is None
+
+
+def test_vm_spec_of_a_full_version():
+    launch = replace(
+        LAUNCH, instance_type_id="it-1", cpu_profile_id="cp-1",
+        placement={"affinity": "pinned", "host_ids": ["h1"], "affinity_group_ids": ["ag"]},
+        custom_properties=({"name": "sap_agent", "value": "true"},),
+    )
+    spec = vm_spec("web-abc123", launch, "other-cluster")
+    assert spec.cluster.id == "other-cluster"
+    assert spec.instance_type.id == "it-1" and spec.cpu_profile.id == "cp-1"
+    assert spec.placement_policy.affinity == types.VmAffinity.PINNED
+    assert [h.id for h in spec.placement_policy.hosts] == ["h1"]
+    assert [(p.name, p.value) for p in spec.custom_properties] == [("sap_agent", "true")]
 
 
 def test_vm_spec_sets_the_vm_name_as_host_name_of_templates_with_initialization():
     """
     The engine copies the template initialization (cloud-init, ignition, sysprep) into the VM and
-    merges this one into it; for ignition it adds /etc/hostname from host_name itself
+    lays this one over it; for ignition it adds /etc/hostname from host_name itself
     """
-    from ovirt_autoscaling.ovirt import vm_spec
-
-    spec = vm_spec("web-abc123", "tmpl", "cluster", has_init=True)
+    init = build_initialization({"custom_script": None}, None, vm_name="web-abc123", group="g", tags={})
+    spec = vm_spec("web-abc123", LAUNCH, "cluster", init)
     assert spec.initialization.host_name == "web-abc123"
     assert spec.initialization.regenerate_ssh_keys is True
     # nothing else is overridden: the rest comes from the template
     assert spec.initialization.custom_script is None and spec.initialization.user_name is None
 
-    assert vm_spec("web-abc123", "tmpl", "cluster").initialization is None
-    assert vm_spec("web-abc123", "tmpl", "cluster", has_init=True).disk_attachments is None
+    assert vm_spec("web-abc123", LAUNCH, "cluster").initialization is None
+    assert spec.disk_attachments is None
+
+    static = build_initialization(None, {"nic_configurations": [
+        {"name": "eth0", "boot_protocol": "static", "address": "10.0.0.5", "netmask": "255.255.255.0",
+         "gateway": "10.0.0.1", "on_boot": True}]}, vm_name="web-abc123", group="g", tags={})
+    nic = vm_spec("web-abc123", LAUNCH, "cluster", static).initialization.nic_configurations[0]
+    assert nic.boot_protocol == types.BootProtocol.STATIC
+    assert (nic.ip.address, nic.ip.netmask, nic.ip.gateway) == ("10.0.0.5", "255.255.255.0", "10.0.0.1")
 
 
 @pytest.mark.parametrize("has_init", [True, False])
@@ -186,18 +217,92 @@ def test_create_vm_clones_the_template_disks_in_their_format(monkeypatch, has_in
     async def run(fn, *args, retry=True):
         return fn(conn, *args)
 
-    async def specs(template_id):
-        return {"cpu": 2, "ram_gb": 4.0, "cluster_id": "cluster", "has_init": has_init}
+    async def specs(template_id, fresh=False):
+        return {"cpu": 2, "ram_gb": 4.0, "cluster_id": "template-cluster"}
 
     monkeypatch.setattr(client, "_run", run)
     monkeypatch.setattr(client, "get_template_specs", specs)
 
-    vm = asyncio.run(client.create_vm("web-abc123", "tmpl", "cluster"))
+    init = {"host_name": "web-abc123", "regenerate_ssh_keys": True} if has_init else None
+    vm = asyncio.run(client.create_vm("web-abc123", replace(LAUNCH, cluster_id=None), init))
 
     spec, clone = calls[0]
     assert vm.id == "vm-1"
     assert clone is True
     assert spec.disk_attachments is None
+    assert spec.cluster.id == "template-cluster"  # the version names none
     assert (spec.initialization is not None) is has_init
     if has_init:
         assert spec.initialization.host_name == "web-abc123"
+
+
+class FakeVmApi:
+    """The services prepare_vm uses, recording the changes"""
+
+    def __init__(self, status="down"):
+        self.changes = []
+        self.vm = SimpleNamespace(id="vm-1", status=status, cluster=SimpleNamespace(id="c1"))
+        self.nics = [SimpleNamespace(id="n1", name="nic1", vnic_profile=SimpleNamespace(id="old"))]
+        self.attachments = [SimpleNamespace(id="a1", bootable=True, disk=SimpleNamespace(id="d1"))]
+        self.members = {"ag1": [], "ag2": [SimpleNamespace(id="vm-1")], "l1": []}
+
+    def members_service(self, key):
+        return SimpleNamespace(list=lambda: self.members[key],
+                               add=lambda vm: self.changes.append(("member", key, vm.id)))
+
+    def system_service(self):
+        vm_service = SimpleNamespace(
+            get=lambda: self.vm,
+            update=lambda vm: self.changes.append(("init", vm.initialization.custom_script)),
+            nics_service=lambda: SimpleNamespace(
+                list=lambda: self.nics,
+                add=lambda nic: self.changes.append(("add nic", nic.name, nic.vnic_profile.id)),
+                nic_service=lambda nid: SimpleNamespace(
+                    update=lambda nic: self.changes.append(("nic", nid, nic.vnic_profile.id)))),
+            disk_attachments_service=lambda: SimpleNamespace(
+                list=lambda: self.attachments,
+                attachment_service=lambda aid: SimpleNamespace(
+                    update=lambda a: self.changes.append(("disk", aid, a.disk.provisioned_size)))),
+        )
+        return SimpleNamespace(
+            vms_service=lambda: SimpleNamespace(vm_service=lambda vid: vm_service),
+            disks_service=lambda: SimpleNamespace(disk_service=lambda did: SimpleNamespace(
+                get=lambda: SimpleNamespace(provisioned_size=10 * 1024 ** 3, status=types.DiskStatus.OK))),
+            clusters_service=lambda: SimpleNamespace(cluster_service=lambda cid: SimpleNamespace(
+                affinity_groups_service=lambda: SimpleNamespace(
+                    group_service=lambda gid: SimpleNamespace(vms_service=lambda: self.members_service(gid))))),
+            affinity_labels_service=lambda: SimpleNamespace(
+                label_service=lambda lid: SimpleNamespace(vms_service=lambda: self.members_service(lid))),
+        )
+
+
+def runner(conn):
+    """_run of a client whose SDK connection is `conn`"""
+    async def run(fn, *args, retry=True):
+        return fn(conn, *args)
+    return run
+
+
+def test_prepare_vm_applies_what_needs_the_vm_before_its_first_start(monkeypatch):
+    client = OVirtClient()
+    api = FakeVmApi()
+    monkeypatch.setattr(client, "_run", runner(api))
+    launch = replace(
+        LAUNCH, disk_size_gb=20,
+        vnic_profiles=({"nic": "nic1", "vnic_profile_id": "new"}, {"nic": "nic2", "vnic_profile_id": "p2"}),
+        placement={"affinity_group_ids": ["ag1", "ag2"], "affinity_label_ids": ["l1"]},
+    )
+    asyncio.run(client.prepare_vm("vm-1", launch, {"custom_script": "id: vm-1"}, "[test]"))
+
+    assert api.changes == [
+        ("nic", "n1", "new"), ("add nic", "nic2", "p2"),
+        ("member", "ag1", "vm-1"), ("member", "l1", "vm-1"),  # ag2 has it already
+        ("init", "id: vm-1"),
+        ("disk", "a1", 20 * 1024 ** 3),
+    ]
+
+    # a VM that was started before is not changed again
+    started = FakeVmApi(status="up")
+    monkeypatch.setattr(client, "_run", runner(started))
+    asyncio.run(client.prepare_vm("vm-1", launch, None, "[test]"))
+    assert started.changes == []

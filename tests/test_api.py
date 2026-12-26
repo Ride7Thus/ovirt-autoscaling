@@ -8,7 +8,15 @@ import httpx
 from ovirt_autoscaling.api import app as main
 from ovirt_autoscaling.db import crud
 from ovirt_autoscaling.db.database import get_db
-from tests.conftest import make_controller, make_group, make_instance, requires_db, run_with_db, settle
+from tests.conftest import (
+    make_controller,
+    make_group,
+    make_instance,
+    make_launch_template,
+    requires_db,
+    run_with_db,
+    settle,
+)
 
 pytestmark = requires_db
 
@@ -33,10 +41,16 @@ async def make_profile(client, cpu_max=60, ram_max=110):
     return resp.json()
 
 
-def group_payload(profile_id, **overrides):
+async def make_launch(**data) -> str:
+    """Id of a new launch template (made in the DB: the API would check it against the engine)"""
+    async with get_db() as db:
+        return str((await make_launch_template(db, **data)).id)
+
+
+def group_payload(profile_id, launch_template_id, **overrides):
     payload = {
         "name": "runners",
-        "template_id": str(uuid.uuid4()),
+        "launch_template_id": launch_template_id,
         "cluster_configuration_profile_id": profile_id,
         "min_size": 1,
         "max_size": 5,
@@ -66,10 +80,11 @@ def test_group_and_policy_validation():
         profile = await make_profile(client)
         assert (await client.post("/cluster-profiles", json={"cpu_max": 0, "ram_max": 110})).status_code == 422
 
-        assert (await client.post("/groups", json=group_payload(profile["id"], min_size=6))).status_code == 422
-        resp = await client.post("/groups", json=group_payload(str(uuid.uuid4())))
+        launch = await make_launch()
+        assert (await client.post("/groups", json=group_payload(profile["id"], launch, min_size=6))).status_code == 422
+        resp = await client.post("/groups", json=group_payload(str(uuid.uuid4()), launch))
         assert resp.status_code == 422 and "does not exist" in resp.json()["detail"]
-        resp = await client.post("/groups", json=group_payload(profile["id"]))
+        resp = await client.post("/groups", json=group_payload(profile["id"], launch))
         assert resp.status_code == 201
         group = resp.json()
         assert group["marked_for_deletion"] is False and group["scaling_mode"] == "metrics"
@@ -228,10 +243,11 @@ def test_delete_on_standby_is_stored_for_the_active_controller(monkeypatch):
 def test_scaling_mode_of_a_group():
     async def scenario(client):
         profile = await make_profile(client)
-        group = (await client.post("/groups", json=group_payload(profile["id"]))).json()
+        launch = await make_launch()
+        group = (await client.post("/groups", json=group_payload(profile["id"], launch))).json()
         assert group["scaling_mode"] == "metrics"
 
-        bad = group_payload(profile["id"], scaling_mode="schedule")
+        bad = group_payload(profile["id"], launch, scaling_mode="schedule")
         assert (await client.post("/groups", json=bad)).status_code == 422
         resp = await client.patch(f"/groups/{group['id']}", json={"scaling_mode": "manual"})
         assert resp.status_code == 200 and resp.json()["scaling_mode"] == "manual"
@@ -242,7 +258,7 @@ def test_scaling_mode_of_a_group():
 def test_set_desired_capacity():
     async def scenario(client):
         profile = await make_profile(client)
-        group = (await client.post("/groups", json=group_payload(profile["id"], max_size=5))).json()
+        group = (await client.post("/groups", json=group_payload(profile["id"], await make_launch(), max_size=5))).json()
         url = f"/groups/{group['id']}/set-desired-capacity"
 
         resp = await client.post(url, json={"desired_capacity": 4})
@@ -279,7 +295,7 @@ def test_dwh_source_needs_policies_of_two_minutes_at_least(monkeypatch):
 
     async def scenario(client):
         profile = await make_profile(client)
-        group = (await client.post("/groups", json=group_payload(profile["id"]))).json()
+        group = (await client.post("/groups", json=group_payload(profile["id"], await make_launch()))).json()
         policies = f"/groups/{group['id']}/policies"
 
         resp = await client.post(policies, json=policy_payload(evaluation_period=1))
@@ -317,7 +333,7 @@ def test_health_metrics_and_info():
 def test_profile_in_use_cannot_be_deleted():
     async def scenario(client):
         profile = await make_profile(client)
-        group = (await client.post("/groups", json=group_payload(profile["id"]))).json()
+        group = (await client.post("/groups", json=group_payload(profile["id"], await make_launch()))).json()
 
         resp = await client.delete(f"/cluster-profiles/{profile['id']}")
         assert resp.status_code == 409 and "runners" in resp.json()["detail"]

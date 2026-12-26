@@ -13,9 +13,13 @@ from ovirt_autoscaling.db.models import (
     ClusterConfigurationProfile,
     ControllerLease,
     Instance,
+    LaunchTemplate,
+    LaunchTemplateVersion,
     ScalingRule,
 )
 from ovirt_autoscaling.db.schemas import (
+    DEFAULT_VERSION,
+    LATEST_VERSION,
     AutoScalingGroupCreate,
     AutoScalingGroupUpdate,
     AutoScalingTimerUpdate,
@@ -23,6 +27,7 @@ from ovirt_autoscaling.db.schemas import (
     ClusterConfigurationProfileUpdate,
     InstanceCreate,
     InstanceUpdate,
+    LaunchTemplateData,
     ScalingRuleCreate,
     ScalingRuleUpdate,
 )
@@ -444,6 +449,198 @@ async def delete_cluster_configuration_profile(db: AsyncSession, profile_id):
         await db.rollback()
         raise Conflict("The profile is used by an autoscaling group")
     return db_profile
+
+# ----------------------------
+# Launch templates
+# ----------------------------
+def version_row(data: dict, init_kind: str | None) -> dict:
+    """Column values of a version from its data (validated by LaunchTemplateData)"""
+    version = LaunchTemplateData(**data)
+    row = version.model_dump(mode="json")
+    # unset initialization fields stay the template's: keep only those that were given
+    row["initialization"] = (
+        version.initialization.model_dump(mode="json", exclude_none=True) if version.initialization else None
+    )
+    row["init_kind"] = init_kind
+    return row
+
+
+def version_data(version: LaunchTemplateVersion) -> dict:
+    """The data of a stored version, as LaunchTemplateData takes it"""
+    return {name: getattr(version, name) for name in LaunchTemplateData.model_fields}
+
+
+async def list_launch_templates(db: AsyncSession):
+    result = await db.execute(select(LaunchTemplate).order_by(LaunchTemplate.name))
+    return result.scalars().all()
+
+
+async def get_launch_template(db: AsyncSession, template_id, for_update: bool = False):
+    query = select(LaunchTemplate).where(LaunchTemplate.id == template_id).execution_options(populate_existing=True)
+    if for_update:
+        query = query.with_for_update()
+    return (await db.execute(query)).scalars().first()
+
+
+async def _check_name_free(db: AsyncSession, name: str, own_id=None) -> None:
+    query = select(LaunchTemplate.id).where(LaunchTemplate.name == name)
+    if own_id is not None:
+        query = query.where(LaunchTemplate.id != own_id)
+    if (await db.execute(query)).first():
+        raise Conflict(f"A launch template named {name} exists")
+
+
+async def _commit_named(db: AsyncSession, name: str) -> None:
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise Conflict(f"A launch template named {name} exists")
+
+
+async def create_launch_template(db: AsyncSession, name: str, description: str | None, data: dict,
+                                 init_kind: str | None):
+    """A launch template with its first version; Conflict when the name is taken"""
+    await _check_name_free(db, name)
+    template = LaunchTemplate(id=uuid.uuid4(), name=name, description=description, default_version=1, latest_version=1)
+    db.add(template)
+    db.add(LaunchTemplateVersion(launch_template_id=template.id, version_number=1, **version_row(data, init_kind)))
+    await _commit_named(db, name)
+    await db.refresh(template)
+    return template
+
+
+async def update_launch_template(db: AsyncSession, template_id, changes: dict):
+    """name, description, default_version. ValueError for a version that does not exist"""
+    template = await get_launch_template(db, template_id, for_update=True)
+    if template is None:
+        return None
+    if changes.get("default_version") is not None:
+        if await get_launch_template_version(db, template_id, changes["default_version"]) is None:
+            await db.rollback()
+            raise ValueError(f"Version {changes['default_version']} does not exist")
+    if changes.get("name") is not None:
+        await _check_name_free(db, changes["name"], own_id=template.id)
+    for key in ("name", "description", "default_version"):
+        if key in changes and (changes[key] is not None or key == "description"):
+            setattr(template, key, changes[key])
+    await _commit_named(db, template.name)
+    await db.refresh(template)
+    return template
+
+
+async def groups_using_launch_template(db: AsyncSession, template_id):
+    result = await db.execute(
+        select(AutoScalingGroup)
+        .where(AutoScalingGroup.launch_template_id == template_id)
+        .order_by(AutoScalingGroup.name)
+    )
+    return result.scalars().all()
+
+
+def _group_names(groups) -> str:
+    return ", ".join(f"{g.name} (being deleted)" if g.marked_for_deletion else g.name for g in groups)
+
+
+async def delete_launch_template(db: AsyncSession, template_id):
+    template = await get_launch_template(db, template_id)
+    if template is None:
+        return None
+    groups = await groups_using_launch_template(db, template_id)
+    if groups:
+        raise Conflict(f"The launch template is used by autoscaling group(s): {_group_names(groups)}")
+    await db.delete(template)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise Conflict("The launch template is used by an autoscaling group")
+    return template
+
+
+async def list_launch_template_versions(db: AsyncSession, template_id):
+    result = await db.execute(
+        select(LaunchTemplateVersion)
+        .where(LaunchTemplateVersion.launch_template_id == template_id)
+        .order_by(LaunchTemplateVersion.version_number.desc())
+    )
+    return result.scalars().all()
+
+
+async def get_launch_template_version(db: AsyncSession, template_id, number: int):
+    result = await db.execute(
+        select(LaunchTemplateVersion).where(
+            LaunchTemplateVersion.launch_template_id == template_id,
+            LaunchTemplateVersion.version_number == number,
+        )
+    )
+    return result.scalars().first()
+
+
+def version_number(template: LaunchTemplate, ref: str) -> int:
+    """The number a version reference ('$Default', '$Latest' or a number) stands for"""
+    if ref == DEFAULT_VERSION:
+        return template.default_version
+    if ref == LATEST_VERSION:
+        return template.latest_version
+    return int(ref)
+
+
+async def resolve_launch_template_version(db: AsyncSession, template_id, ref: str):
+    """The version a group launches; None when the template or the version does not exist"""
+    template = await get_launch_template(db, template_id)
+    if template is None:
+        return None
+    return await get_launch_template_version(db, template_id, version_number(template, ref))
+
+
+async def create_launch_template_version(db: AsyncSession, template_id, data: dict, init_kind: str | None):
+    """The next version (latest_version + 1), which becomes $Latest"""
+    template = await get_launch_template(db, template_id, for_update=True)
+    if template is None:
+        return None
+    number = template.latest_version + 1
+    version = LaunchTemplateVersion(launch_template_id=template.id, version_number=number,
+                                    **version_row(data, init_kind))
+    db.add(version)
+    template.latest_version = number
+    await db.commit()
+    await db.refresh(version)
+    return version
+
+
+async def delete_launch_template_version(db: AsyncSession, template_id, number: int):
+    """
+    Conflict for the default and the latest version, a version a group launches by its number
+    and one instances were created with (their records keep it)
+    """
+    template = await get_launch_template(db, template_id, for_update=True)
+    version = await get_launch_template_version(db, template_id, number) if template else None
+    if version is None:
+        await db.rollback()
+        return None
+    reason = None
+    if number == template.default_version:
+        reason = "The default version cannot be deleted: make another version the default first"
+    elif number == template.latest_version:
+        reason = "The latest version cannot be deleted"
+    else:
+        groups = [g for g in await groups_using_launch_template(db, template_id)
+                  if g.launch_template_version == str(number)]
+        if groups:
+            reason = f"Version {number} is launched by autoscaling group(s): {_group_names(groups)}"
+        elif (await db.execute(
+            select(func.count()).select_from(Instance).where(
+                Instance.launch_template_id == template_id, Instance.launch_template_version == number)
+        )).scalar_one():
+            reason = f"Instances were created with version {number}"
+    if reason:
+        await db.rollback()
+        raise Conflict(reason)
+    await db.delete(version)
+    await db.commit()
+    return version
+
 
 # ----------------------------
 # AutoScalingTimer CRUD

@@ -2,6 +2,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
 from ovirt_autoscaling.db.database import async_url, make_engine
@@ -43,9 +44,20 @@ def do_run_migrations(connection):
         context.run_migrations()
 
 
+def _sqlite_foreign_keys_off(dbapi_connection, connection_record):
+    # SQLite changes a table by copying it and dropping the old one: with foreign keys on,
+    # that DROP would delete the rows of the child tables (ON DELETE CASCADE)
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=OFF")
+    cursor.close()
+
+
 async def run_migrations_online():
     """Run migrations in 'online' mode."""
     connectable = make_engine(url, poolclass=NullPool)
+    if url.get_backend_name() == "sqlite":
+        # runs after the engine's own connect listener, which turns them on
+        event.listen(connectable.sync_engine, "connect", _sqlite_foreign_keys_off)
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()

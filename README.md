@@ -9,8 +9,8 @@ background controller that keeps every group at the capacity it needs.
 - **Controller** (`ovirt_autoscaling/controller`): every `[CONTROLLER] interval` seconds it
   reconciles every group (only one controller per database is active, see *Leader lease*).
 
-Version 2.0 is being reworked: lifecycle hooks and notifications, launch templates, instance
-refresh, load balancers of ovirt-provider-ovn and RPM/container packages are still to come.
+Version 2.0 is being reworked: lifecycle hooks and notifications, instance refresh and load
+balancers of ovirt-provider-ovn are still to come.
 
 ## How a group is scaled
 
@@ -79,19 +79,54 @@ deleted in the next cycle.
 
 ### New instances
 
-A new instance gets its DB id first, and the VM is created from the template as
-`<naming_template>-<last 6 chars of the id>`. Its disks are clones of the template disks in
-their format and allocation (thin stays thin, preallocated stays preallocated), so the VM does
-not depend on the template.
+A new instance gets its DB id first, and the VM is created as
+`<naming_template>-<last 6 chars of the id>` from the launch template version of the group
+(see *Launch templates*). Its disks are clones of the template disks in their format and
+allocation (thin stays thin, preallocated stays preallocated), so the VM does not depend on the
+template. The instance records the version it was created with.
 
 The engine copies the initialization of the template (cloud-init, ignition or sysprep) into
-the new VM, host name included. So for a template with initialization the VM name is set as
-host name and the SSH host keys are regenerated; the rest (users, keys, scripts, network)
-comes from the template. A template without initialization gets none.
+the new VM, host name included. The VM gets the template's initialization with the version's
+laid over it, and its own name as host name; the SSH host keys are regenerated unless the
+version says otherwise. A template without initialization gets none, unless the version has one.
 
-The VM is started; once the guest agent reports an IP address the instance is in service.
-Any failure marks it `failed`; the watchdog removes failed instances and the group gets a
-replacement. After a restart, instances that were still starting are resumed.
+Before the first start the VM gets what needs it to exist: the vNIC profiles, the affinity
+groups and labels, the initialization again when `custom_script` uses `{{ vm_id }}`, and the boot
+disk grown to `disk_size_gb`. Then the VM is started; once the guest agent reports an IP
+address the instance is in service. Any failure marks it `failed`; the watchdog removes failed
+instances and the group gets a replacement. After a restart, instances that were still starting
+are resumed with the version they were created with.
+
+## Launch templates
+
+What a VM is launched with lives in a launch template, as in EC2: a name and numbered versions
+that never change (a change is a new version). A group names a launch template and the version
+to launch: a number, `$Default` (the one the template marks as default) or `$Latest`. The
+migration to launch templates gave every group a template of its own whose version 1 holds its
+former `template_id`, `vm_cpu` and `vm_ram`.
+
+| Field of a version | |
+|---|---|
+| `template_id`, `cluster_id` | the oVirt template; the template's cluster when not given |
+| `cpu`, `memory_gb` | vCPUs (cores of one socket) and GiB instead of the template's; the memory is fully guaranteed (no ballooning) |
+| `instance_type_id` | sizes the VM instead (not together with `cpu` / `memory_gb`) |
+| `cpu_profile_id`, `custom_properties` | as in oVirt |
+| `vnic_profiles` | `[{nic, vnic_profile_id}]`: the profile of a template NIC, or a NIC added |
+| `disk_size_gb` | the boot disk is grown to it before the first start (never shrunk) |
+| `placement` | `affinity` (`migratable`, `user_migratable`, `pinned`), `host_ids`, `affinity_group_ids`, `affinity_label_ids` |
+| `initialization` | laid over the template's: `custom_script`, `user_name`, `authorized_ssh_keys`, `dns_servers`, `dns_search`, `timezone`, `regenerate_ssh_keys`, `nic_configurations` |
+| `tags` | tags of the instances; a group tag with the same key wins |
+
+`custom_script` is what the OS of the template reads: cloud-config YAML for cloud-init, an
+ignition config (JSON) for CoreOS-like OS types, a sysprep answer file (XML) for Windows. It may
+use `{{ vm_name }}`, `{{ vm_id }}`, `{{ group }}` and `{{ tags.<key> }}`. A new version is
+checked before it is stored: the engine objects it names exist, the script parses (with the
+placeholders filled in), an ignition config does not write `/etc/hostname` (the engine writes
+the VM name there), `disk_size_gb` is not below the template's boot disk. A static address in
+`nic_configurations` is accepted with a warning: every VM of the version gets it. With sysprep
+the VM name is the Windows computer name of at most 15 characters, so the groups of such a
+version have a `naming_template` of at most 8. The cluster profile limit is computed with the
+size of the version.
 
 ## Kubernetes node groups
 
@@ -120,9 +155,8 @@ the cloud-init of the template, so the Node name is the VM name.
   its VM is down or gone. A cancelled drain uncordons the node.
 - **Other removals** (group deletion, `DELETE /v2/instances/{vm_id}` without `drain`, failed instances)
   delete the VM right away and then the Node object, again once it is no longer Ready.
-- **VM size.** `vm_cpu` (vCPUs, as cores of one socket) and `vm_ram` (GiB) replace the
-  template's size for new VMs, so one template serves several node profiles. The memory is
-  fully guaranteed (no ballooning). The cluster profile limit is computed with this size.
+- **VM size.** `cpu` and `memory_gb` of the launch template version replace the template's size,
+  so one template serves several node profiles.
 - Pods that wait for room inside a vCluster stay in its own API and are not seen by the host
   cluster, so growth follows the request share only.
 
@@ -145,13 +179,16 @@ rules:
 ```
 
 Example: a vCluster node group of 8 vCPU / 16 GiB nodes that grows above 80 % requests and
-shrinks below 40 %.
+shrinks below 40 %. First the launch template (`POST /v2/launch-templates`), then the group:
 
 ```json
-{"name": "vcluster-demo", "naming_template": "vcluster-demo", "template_id": "<template>",
+{"name": "vcluster-node", "version": {"template_id": "<template>", "cpu": 8, "memory_gb": 16}}
+```
+
+```json
+{"name": "vcluster-demo", "naming_template": "vcluster-demo", "launch_template_id": "<launch template>",
  "cluster_configuration_profile_id": "<profile>", "min_size": 1, "max_size": 4, "desired_capacity": 1,
- "soft_scale_down_enabled": false,
- "kubernetes_node": true, "vm_cpu": 8, "vm_ram": 16}
+ "soft_scale_down_enabled": false, "kubernetes_node": true}
 ```
 
 Rules: `cpu_requests > 80` and `ram_requests > 80` (`adjustment_value` 1), `cpu_requests < 40`
@@ -316,11 +353,13 @@ the database, writes `[DATABASE]` to `/etc/ovirt-autoscaling/conf.d/10-database.
   `sqlite:////var/lib/ovirt-autoscaling/autoscaling.db` (one host only).
 - `db upgrade`: applies new migrations (after a package update).
 
-The migrations are part of the package (`ovirt_autoscaling/db/alembic`); 2.0 starts with a
-single one. A 1.x database is not upgraded in place (`db upgrade` refuses it): set up a new
-database and copy the data with `db import --from <URL of the 1.x database>` (`--dry-run`
-checks only). Profiles, groups, rules, instances and cooldowns keep their ids; `ansible_role`
-is dropped. The target has to be empty; stop the 1.x service first, the groups own its VMs.
+The migrations are part of the package (`ovirt_autoscaling/db/alembic`); 2.0 starts with one
+that squashes those of 1.x. A 1.x database is not upgraded in place (`db upgrade` refuses it):
+set up a new database and copy the data with `db import --from <URL of the 1.x database>`
+(`--dry-run` checks only). Profiles, groups, rules, instances and cooldowns keep their ids;
+every group gets a launch template whose version 1 holds its `template_id`, `vm_cpu` and
+`vm_ram`; `ansible_role` is dropped. The target has to be empty; stop the 1.x service first,
+the groups own its VMs.
 
 ### Leader lease
 
@@ -355,6 +394,8 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/groups/{id}/instances` | `GET` |
 | `/v2/groups/{id}/policies`, `/v2/policies/{id}` | scaling policies (the rules of the `metrics` mode): `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
 | `/v2/cluster-profiles`, `/v2/cluster-profiles/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while a group uses it) |
+| `/v2/launch-templates`, `/v2/launch-templates/{id}` | `GET`, `POST` (with version 1); `GET`, `PATCH` (`name`, `description`, `default_version`), `DELETE` (409 while a group uses it) |
+| `/v2/launch-templates/{id}/versions`, `.../versions/{version}` | `GET` (newest first), `POST` (`source_version` + the fields that change); `GET` (number, `$Default`, `$Latest`), `DELETE` (409 for the default and the latest version and for one a group or an instance uses) |
 | `/v2/instances?autoscaling_group_id=`, `/v2/instances/{vm_id}` | `GET`; `GET`, `DELETE`, see below |
 
 - Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
@@ -362,8 +403,10 @@ from the code, the GUI is built against it); the service also serves it at `/doc
   `evaluation_period` and `adjustment_value` > 0, `threshold` in (0, 100].
 - Groups: `min_size <= max_size`, sizes >= 0; `desired_capacity` is clamped by the controller.
   `scaling_mode` is `metrics` or `manual`. `tags` is a map of strings (keys up to 128
-  characters, values up to 256). `PATCH` changes the fields given; `vm_cpu` / `vm_ram` may be
-  set to `null` (the template's size again).
+  characters, values up to 256). `launch_template_version` is a number, `$Default` (when not
+  given) or `$Latest`, and has to exist. `PATCH` changes the fields given.
+- Instances: `launch_template_id` and `launch_template_version` are the version the VM was
+  created with.
 
 The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 

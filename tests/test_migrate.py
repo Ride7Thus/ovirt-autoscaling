@@ -16,7 +16,14 @@ from ovirt_autoscaling import config
 from ovirt_autoscaling.db import migrate
 from ovirt_autoscaling.db.database import async_url, make_engine
 from ovirt_autoscaling.db.importer import ImportFailed, import_database
-from ovirt_autoscaling.db.models import AutoScalingGroup, AutoScalingTimer, Instance, ScalingRule
+from ovirt_autoscaling.db.models import (
+    AutoScalingGroup,
+    AutoScalingTimer,
+    Instance,
+    LaunchTemplate,
+    LaunchTemplateVersion,
+    ScalingRule,
+)
 from ovirt_autoscaling.db.setup import SetupError
 from tests.conftest import TEST_DATABASE_URL, requires_db
 
@@ -77,9 +84,102 @@ def _head():
     return ScriptDirectory.from_config(migrate.alembic_config()).get_current_head()
 
 
-def test_there_is_a_single_migration():
+INITIAL = "0a1f6c2e9d40"  # 2.0 starts here: the 1.x migrations are squashed into it
+LAUNCH_TEMPLATES = "5c8d3b7a1f24"
+
+
+def test_the_migrations_form_one_line_from_the_squashed_initial_one():
     script = ScriptDirectory.from_config(migrate.alembic_config())
-    assert [r.revision for r in script.walk_revisions()] == [_head()]
+    assert [r.revision for r in script.walk_revisions()] == [LAUNCH_TEMPLATES, INITIAL]
+    assert _head() == LAUNCH_TEMPLATES
+
+
+@requires_db
+def test_launch_template_migration_makes_v1_of_every_group_and_goes_back(database):
+    """Groups of before launch templates keep launching what they did, and their instances keep their rows"""
+    cfg = migrate.alembic_config()
+    command.upgrade(cfg, INITIAL)
+    groups = {"runners": (uuid.uuid4(), uuid.uuid4(), 8, 16), "web": (uuid.uuid4(), uuid.uuid4(), None, None),
+              "web ": (uuid.uuid4(), uuid.uuid4(), None, 4)}
+    vm = uuid.uuid4()
+    statements = [f"INSERT INTO cluster_configuration_profile (id, cpu_max, ram_max) VALUES ('{_db_uuid(PROFILE)}', 64, 256)"]
+    for name, (group_id, template_id, cpu, ram) in groups.items():
+        statements.append(
+            "INSERT INTO autoscaling_group (id, name, template_id, marked_for_deletion, scaling_mode, tags, "
+            "soft_scale_down_enabled, kubernetes_node, vm_cpu, vm_ram, cluster_configuration_profile_id, min_size, "
+            f"max_size, desired_capacity, naming_template) VALUES ('{_db_uuid(group_id)}', '{name.strip()}', "
+            f"'{_db_uuid(template_id)}', false, 'metrics', '{{}}', true, false, {_sql(cpu)}, {_sql(ram)}, "
+            f"'{_db_uuid(PROFILE)}', 1, 3, 1, 'vm')"
+        )
+    statements.append(
+        "INSERT INTO instance (id, instance_id, status, provisioned, autoscaling_group_id) VALUES "
+        f"('{_db_uuid(uuid.uuid4())}', '{_db_uuid(vm)}', 'up', true, '{_db_uuid(groups['runners'][0])}')"
+    )
+    asyncio.run(_execute(database, *statements))
+
+    command.upgrade(cfg, "head")
+    command.check(cfg)
+
+    async def read():
+        engine = make_engine(database, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                templates = {row.id: row for row in await conn.execute(select(LaunchTemplate.__table__))}
+                versions = {row.launch_template_id: row for row in await conn.execute(
+                    select(LaunchTemplateVersion.__table__))}
+                group_rows = (await conn.execute(select(AutoScalingGroup.__table__))).all()
+                instance = (await conn.execute(select(Instance.__table__))).one()
+                return templates, versions, group_rows, instance
+        finally:
+            await engine.dispose()
+
+    templates, versions, group_rows, instance = asyncio.run(read())
+    assert len(templates) == len(versions) == 3
+    by_id = {row.id: row for row in group_rows}
+    names = set()
+    for name, (group_id, template_id, cpu, ram) in groups.items():
+        group = by_id[group_id]
+        assert group.launch_template_version == "$Default"
+        template = templates[group.launch_template_id]
+        version = versions[template.id]
+        assert (template.default_version, template.latest_version, version.version_number) == (1, 1, 1)
+        assert (version.template_id, version.cpu, version.memory_gb) == (template_id, cpu, ram)
+        assert (version.vnic_profiles, version.custom_properties, version.tags) == ([], [], {})
+        names.add(template.name)
+    # two groups named alike get launch templates of different names
+    assert "runners" in names and "web" in names and len(names) == 3
+    assert instance.instance_id == vm  # SQLite: the table copies did not cascade to the instances
+    assert (instance.launch_template_id, instance.launch_template_version) == (
+        by_id[groups["runners"][0]].launch_template_id, 1)
+
+    command.downgrade(cfg, INITIAL)
+
+    async def read_back():
+        engine = make_engine(database, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                rows = await conn.execute(text("SELECT id, template_id, vm_cpu, vm_ram FROM autoscaling_group"))
+                return {_py_uuid(row[0]): (_py_uuid(row[1]), row[2], row[3]) for row in rows}
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(read_back()) == {group_id: (template_id, cpu, ram)
+                                        for group_id, template_id, cpu, ram in groups.values()}
+    assert set(_state(database)[0]) == {"cluster_configuration_profile", "autoscaling_group", "scaling_rule",
+                                        "instance", "autoscaling_timer", "controller_lease"}
+
+
+def _db_uuid(value: uuid.UUID) -> str:
+    """A UUID as the database stores it: native on PostgreSQL, 32 hex characters elsewhere"""
+    return str(value) if _backend() == "postgresql" else value.hex
+
+
+def _py_uuid(value) -> uuid.UUID:
+    return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def _sql(value) -> str:
+    return "NULL" if value is None else str(value)
 
 
 @requires_db
@@ -133,7 +233,7 @@ def test_postgres_schema_holds_the_tables_and_the_revision(database, monkeypatch
 # db import from 1.x
 # ---------------------------------------------------------------------------
 
-PROFILE, GROUP, RULE, INSTANCE, VM = (uuid.uuid4() for _ in range(5))
+PROFILE, GROUP, RULE, INSTANCE, VM, TEMPLATE = (uuid.uuid4() for _ in range(6))
 
 
 def v1_schema(latest: bool = True) -> list[str]:
@@ -168,7 +268,7 @@ def v1_schema(latest: bool = True) -> list[str]:
         f"INSERT INTO cluster_configuration_profile (id, cpu_max, ram_max) VALUES ('{PROFILE}', 64, 256)",
         "INSERT INTO autoscaling_group (id, name, template_id, marked_for_deletion, cluster_configuration_profile_id, "
         "min_size, max_size, desired_capacity, naming_template, ansible_role, soft_scale_down_enabled"
-        f"{', kubernetes_node, vm_cpu' if latest else ''}) VALUES ('{GROUP}', 'runners', gen_random_uuid(), false, "
+        f"{', kubernetes_node, vm_cpu' if latest else ''}) VALUES ('{GROUP}', 'runners', '{TEMPLATE}', false, "
         f"'{PROFILE}', 1, 5, 2, 'runner', 'tvbs-runner', true{', true, 8' if latest else ''})",
         "INSERT INTO scaling_rule (id, metric_name, comparison_operator, adjustment_type, adjustment_value, "
         "evaluation_period, threshold, scaling_rule_type, autoscaling_group_id) "
@@ -187,7 +287,8 @@ async def _read_target():
             rule = (await conn.execute(select(ScalingRule.__table__))).one()
             instance = (await conn.execute(select(Instance.__table__))).one()
             timer = (await conn.execute(select(AutoScalingTimer.__table__))).one()
-            return group, rule, instance, timer
+            version = (await conn.execute(select(LaunchTemplateVersion.__table__))).one()
+            return group, rule, instance, timer, version
     finally:
         await engine.dispose()
 
@@ -205,14 +306,19 @@ def test_import_copies_a_1x_database(new_database, monkeypatch, latest, target):
     assert dry["rows"]["instance"] == 1
     result = asyncio.run(import_database(source))
 
-    assert result["rows"] == {"cluster_configuration_profile": 1, "autoscaling_group": 1, "scaling_rule": 1,
+    assert result["rows"] == {"launch_template": 1, "launch_template_version": 1,
+                              "cluster_configuration_profile": 1, "autoscaling_group": 1, "scaling_rule": 1,
                               "instance": 1, "autoscaling_timer": 1}
     assert result["dropped"] == {"autoscaling_group": ["ansible_role"]}
-    group, rule, instance, timer = asyncio.run(_read_target())
+    group, rule, instance, timer, version = asyncio.run(_read_target())
     assert (group.id, group.name, group.desired_capacity, group.tags) == (GROUP, "runners", 2, {})
-    assert (group.kubernetes_node, group.vm_cpu) == ((True, 8) if latest else (False, None))
+    # what the group launched is version 1 of its own launch template
+    assert (group.launch_template_id, group.launch_template_version) == (version.launch_template_id, "$Default")
+    assert (version.version_number, version.template_id) == (1, TEMPLATE)
+    assert (group.kubernetes_node, version.cpu) == ((True, 8) if latest else (False, None))
     assert (rule.id, rule.threshold) == (RULE, 72.5)
     assert (instance.id, instance.instance_id, instance.provisioned) == (INSTANCE, VM, True)
+    assert (instance.launch_template_id, instance.launch_template_version) == (version.launch_template_id, 1)
     assert instance.provisioned_at == datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
     assert instance.termination_requested is None
     assert timer.not_before_down == datetime(2026, 12, 1, 11, tzinfo=timezone.utc)

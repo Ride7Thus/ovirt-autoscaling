@@ -14,7 +14,7 @@ from tests.conftest import (
     run_with_db,
     settle,
 )
-from tests.test_api import api, group_payload, make_profile, policy_payload
+from tests.test_api import api, group_payload, make_launch, make_profile, policy_payload
 from tests.test_controller import load, name_vms
 from tests.test_k8s import node, pod
 
@@ -138,7 +138,7 @@ def test_draining_node_whose_drain_cannot_be_checked_waits_unless_its_vm_is_down
     run_with_db(scenario)
 
 
-def test_vm_size_of_the_group_is_used_for_new_vms_and_the_profile_limit():
+def test_vm_size_of_the_launch_template_version_is_used_for_new_vms_and_the_profile_limit():
     async def scenario():
         async with get_db() as db:
             group = await make_group(db, desired=3, cpu_max=16, ram_max=64, naming="vcluster-demo",
@@ -219,22 +219,19 @@ def test_drain_requested_via_api_cordons_the_node():
 def test_api_accepts_kubernetes_groups_and_request_rules():
     async def scenario(client):
         profile = await make_profile(client, cpu_max=64, ram_max=256)
-        payload = group_payload(profile["id"], kubernetes_node=True, vm_cpu=8, vm_ram=32)
+        launch = await make_launch(cpu=8, memory_gb=32)
+        payload = group_payload(profile["id"], launch, kubernetes_node=True)
         group = (await client.post("/groups", json=payload)).json()
-        assert (group["kubernetes_node"], group["vm_cpu"], group["vm_ram"]) == (True, 8, 32)
+        assert group["kubernetes_node"] is True
 
-        bad = group_payload(profile["id"], vm_cpu=0)
-        assert (await client.post("/groups", json=bad)).status_code == 422
-
-        updated = (await client.patch(f"/groups/{group['id']}", json={"vm_ram": 16})).json()
-        assert (updated["kubernetes_node"], updated["vm_cpu"], updated["vm_ram"]) == (True, 8, 16)
         kept = (await client.patch(f"/groups/{group['id']}", json={"desired_capacity": 2})).json()
-        assert (kept["kubernetes_node"], kept["vm_ram"]) == (True, 16)
-        cleared = (await client.patch(f"/groups/{group['id']}", json={"vm_cpu": None, "name": None})).json()
-        assert (cleared["vm_cpu"], cleared["vm_ram"], cleared["name"]) == (None, 16, group["name"])
+        assert kept["kubernetes_node"] is True
+        # null means "not changed"
+        unchanged = (await client.patch(f"/groups/{group['id']}", json={"kubernetes_node": None, "name": None})).json()
+        assert (unchanged["kubernetes_node"], unchanged["name"]) == (True, group["name"])
 
-        plain = (await client.post("/groups", json=group_payload(profile["id"], name="runners"))).json()
-        assert (plain["kubernetes_node"], plain["vm_cpu"], plain["vm_ram"]) == (False, None, None)
+        plain = (await client.post("/groups", json=group_payload(profile["id"], launch, name="runners"))).json()
+        assert plain["kubernetes_node"] is False
 
         policies = f"/groups/{group['id']}/policies"
         assert (await client.post(policies, json=policy_payload(metric_name="cpu_requests"))).status_code == 201

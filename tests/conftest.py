@@ -62,13 +62,23 @@ def run_with_db(scenario):
 # DB factories
 # ---------------------------------------------------------------------------
 
+async def make_launch_template(db, name=None, **data):
+    """A launch template with version 1 made of `data` (template_id is made up when not given)"""
+    data.setdefault("template_id", uuid.uuid4())
+    init_kind = data.pop("init_kind", None)
+    return await crud.create_launch_template(db, name or f"lt-{uuid.uuid4().hex[:8]}", None, data, init_kind)
+
+
 async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners", kubernetes_node=False,
-                     vm_cpu=None, vm_ram=None, scaling_mode="metrics"):
+                     vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default"):
     profile = await crud.create_cluster_configuration_profile(db, {"cpu_max": cpu_max, "ram_max": ram_max})
+    if launch_template is None:
+        launch_template = await make_launch_template(db, cpu=vm_cpu, memory_gb=vm_ram)
     return await crud.create_autoscaling_group(db, {
         "name": name,
-        "template_id": uuid.uuid4(),
+        "launch_template_id": launch_template.id,
+        "launch_template_version": version,
         "cluster_configuration_profile_id": profile.id,
         "min_size": min_size,
         "max_size": max_size,
@@ -78,8 +88,6 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "tags": {"team": "ci"},
         "soft_scale_down_enabled": soft,
         "kubernetes_node": kubernetes_node,
-        "vm_cpu": vm_cpu,
-        "vm_ram": vm_ram,
     })
 
 
@@ -96,8 +104,9 @@ async def make_rule(db, group, metric="cpu", op=">", threshold=70, ep=3, adj=1):
     })
 
 
-async def make_instance(db, group, *, status="up", provisioned=True, provisioned_ago=120, created_ago=180):
-    """Instance whose timestamps lie in the past (computed on the DB clock)"""
+async def make_instance(db, group, *, status="up", provisioned=True, provisioned_ago=120, created_ago=180,
+                        launch=(None, None)):
+    """Instance whose timestamps lie in the past (computed on the DB clock); launch: (template id, version)"""
     inst = Instance(
         id=uuid.uuid4(),
         instance_id=uuid.uuid4(),
@@ -105,6 +114,8 @@ async def make_instance(db, group, *, status="up", provisioned=True, provisioned
         provisioned=provisioned,
         provisioned_at=db_ago(provisioned_ago) if provisioned else None,
         autoscaling_group_id=group.id,
+        launch_template_id=launch[0],
+        launch_template_version=launch[1],
         created_at=db_ago(created_ago),
     )
     db.add(inst)
@@ -118,11 +129,17 @@ async def make_instance(db, group, *, status="up", provisioned=True, provisioned
 # ---------------------------------------------------------------------------
 
 class FakeOVirt:
-    def __init__(self, cpu=2, ram_gb=4.0):
-        self.specs = {"cpu": cpu, "ram_gb": ram_gb, "cluster_id": "cluster-1"}
+    def __init__(self, cpu=2, ram_gb=4.0, init=None, os_type="rhel_9x64", disk_gb=10.0):
+        self.specs = {"cpu": cpu, "ram_gb": ram_gb, "cluster_id": "cluster-1", "os_type": os_type, "init": init,
+                      "disk_gb": disk_gb}
+        self.instance_types: dict[str, dict] = {}
+        self.missing: list[str] = []  # what missing_references answers
         self.vms: dict[str, SimpleNamespace] = {}
         self.created: list[str] = []
         self.sizes: dict[str, tuple] = {}
+        self.launches: dict[str, object] = {}         # VM name -> LaunchSpec
+        self.initializations: dict[str, dict] = {}    # VM name -> initialization it was created with
+        self.prepared: list[tuple] = []               # (VM id, LaunchSpec, initialization)
         self.destroyed: list[str] = []
         self.events: list[str] = []
         self.ready = True
@@ -132,15 +149,28 @@ class FakeOVirt:
     def add_vm(self, ovirt_id, name, status="up"):
         self.vms[str(ovirt_id)] = SimpleNamespace(id=str(ovirt_id), name=name, status=status)
 
-    async def get_template_specs(self, template_id):
+    async def get_template_specs(self, template_id, fresh=False):
         return self.specs
 
-    async def create_vm(self, name, template_id, cluster_id, cpu=None, ram_gb=None):
+    async def get_instance_type_specs(self, instance_type_id):
+        return self.instance_types[str(instance_type_id)]
+
+    async def missing_references(self, version):
+        return self.missing
+
+    async def create_vm(self, name, launch, initialization=None):
         vm = SimpleNamespace(id=str(uuid.uuid4()), name=name, status="image_locked")
         self.vms[vm.id] = vm
         self.created.append(name)
-        self.sizes[name] = (cpu, ram_gb)
+        self.sizes[name] = (launch.cpu, launch.memory_gb)
+        self.launches[name] = launch
+        self.initializations[name] = initialization
         return vm
+
+    async def prepare_vm(self, ovirt_id, launch, initialization, ctx):
+        if str(ovirt_id) not in self.vms:
+            raise VmNotFound(ovirt_id)
+        self.prepared.append((str(ovirt_id), launch, initialization))
 
     async def get_vm(self, ovirt_id):
         return self.vms.get(str(ovirt_id))

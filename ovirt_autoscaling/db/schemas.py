@@ -14,16 +14,137 @@ TerminationMode = Literal["drain", "immediate"]
 ScalingMode = Literal["manual", "metrics"]
 
 
-NULLABLE_GROUP_FIELDS = {"vm_cpu", "vm_ram"}
-
 TagKey = Annotated[str, Field(min_length=1, max_length=128)]
 TagValue = Annotated[str, Field(max_length=256)]
 Tags = dict[TagKey, TagValue]
+
+# The version of a launch template a group launches: a number, the default or the latest one
+DEFAULT_VERSION = "$Default"
+LATEST_VERSION = "$Latest"
+VersionRef = Annotated[str, Field(
+    pattern=r"^(\$Default|\$Latest|[1-9][0-9]{0,8})$",
+    description="A version number, '$Default' or '$Latest'",
+)]
+# How the guest is initialized; it follows from the OS type of the template
+InitKind = Literal["cloud_init", "ignition", "sysprep"]
+LaunchName = Annotated[str, Field(min_length=1, max_length=128)]
+Description = Annotated[str, Field(max_length=255)]
 
 
 def check_min_max(min_size: Optional[int], max_size: Optional[int]) -> None:
     if min_size is not None and max_size is not None and min_size > max_size:
         raise ValueError(f"min_size ({min_size}) must not exceed max_size ({max_size})")
+
+
+# ----------------------------
+# Launch templates
+# ----------------------------
+
+class NicConfiguration(BaseModel):
+    """Network of a guest NIC set by cloud-init / sysprep"""
+    name: str = Field(min_length=1, description="NIC name in the guest, e.g. eth0")
+    boot_protocol: Literal["dhcp", "static", "none"] = "dhcp"
+    address: Optional[str] = None
+    netmask: Optional[str] = None
+    gateway: Optional[str] = None
+    on_boot: bool = True
+
+    @model_validator(mode="after")
+    def _static_needs_address(self):
+        if self.boot_protocol == "static" and not (self.address and self.netmask):
+            raise ValueError(f"NIC {self.name}: a static configuration needs address and netmask")
+        return self
+
+
+class Initialization(BaseModel):
+    """
+    Laid over the initialization of the template: the fields given replace the template's, the
+    others stay. The VM name always becomes the host name. custom_script is cloud-init
+    cloud-config (YAML), an ignition config (JSON) or a sysprep answer file (XML), as the OS of
+    the template needs; it may use {{ vm_name }}, {{ vm_id }}, {{ group }} and {{ tags.<key> }}.
+    """
+    custom_script: Optional[str] = Field(default=None, max_length=65536)
+    user_name: Optional[str] = None
+    authorized_ssh_keys: Optional[str] = None
+    dns_servers: Optional[str] = Field(default=None, description="Separated by spaces")
+    dns_search: Optional[str] = Field(default=None, description="Separated by spaces")
+    timezone: Optional[str] = None
+    regenerate_ssh_keys: Optional[bool] = Field(default=None, description="True when not given")
+    nic_configurations: Optional[list[NicConfiguration]] = None
+
+
+class VnicProfileAssignment(BaseModel):
+    """The vNIC profile of a VM NIC; a NIC the template does not have is added"""
+    nic: str = Field(min_length=1, description="NIC name in oVirt, e.g. nic1")
+    vnic_profile_id: uuid.UUID
+
+
+class Placement(BaseModel):
+    affinity: Optional[Literal["migratable", "user_migratable", "pinned"]] = None
+    host_ids: list[uuid.UUID] = Field(default_factory=list, description="Hosts the VM may run on")
+    affinity_group_ids: list[uuid.UUID] = Field(
+        default_factory=list, description="Affinity groups of the cluster the VM is added to"
+    )
+    affinity_label_ids: list[uuid.UUID] = Field(default_factory=list, description="Affinity labels of the VM")
+
+
+class CustomProperty(BaseModel):
+    name: str = Field(min_length=1)
+    value: str
+
+
+class LaunchTemplateData(BaseModel):
+    """What a VM is started with, like the data of an EC2 launch template version"""
+    description: Optional[Description] = None
+    template_id: uuid.UUID = Field(description="The oVirt template the VM is cloned from")
+    cluster_id: Optional[uuid.UUID] = Field(default=None, description="The template's cluster when not given")
+    cpu: Optional[int] = Field(default=None, gt=0, description="vCPUs instead of the template's")
+    memory_gb: Optional[int] = Field(default=None, gt=0, description="GiB of RAM instead of the template's")
+    instance_type_id: Optional[uuid.UUID] = Field(
+        default=None, description="Sizes the VM; not together with cpu / memory_gb"
+    )
+    cpu_profile_id: Optional[uuid.UUID] = None
+    disk_size_gb: Optional[int] = Field(
+        default=None, gt=0, description="The boot disk is grown to this size before the first start"
+    )
+    vnic_profiles: list[VnicProfileAssignment] = Field(default_factory=list)
+    placement: Optional[Placement] = None
+    custom_properties: list[CustomProperty] = Field(default_factory=list)
+    initialization: Optional[Initialization] = None
+    tags: Tags = Field(
+        default_factory=dict, description="Tags of the instances; a group tag with the same key wins"
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.instance_type_id and (self.cpu or self.memory_gb):
+            raise ValueError("cpu / memory_gb cannot be set together with instance_type_id")
+        nics = [assignment.nic for assignment in self.vnic_profiles]
+        if len(set(nics)) != len(nics):
+            raise ValueError("vnic_profiles: every NIC may be given once")
+        return self
+
+
+class LaunchTemplateVersionResponse(LaunchTemplateData):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    launch_template_id: uuid.UUID
+    version_number: int
+    init_kind: Optional[InitKind] = Field(default=None, description="From the OS type of the template")
+    created_at: datetime
+
+
+class LaunchTemplateResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    description: Optional[str] = None
+    default_version: int
+    latest_version: int
+    created_at: datetime
+    updated_at: datetime
 
 
 class ScalingRuleBase(BaseModel):
@@ -70,7 +191,8 @@ class ScalingRuleResponse(ScalingRuleBase):
 
 class AutoScalingGroupBase(BaseModel):
     name: str
-    template_id: uuid.UUID
+    launch_template_id: uuid.UUID
+    launch_template_version: VersionRef = DEFAULT_VERSION
     cluster_configuration_profile_id: uuid.UUID
     min_size: int
     max_size: int
@@ -80,8 +202,6 @@ class AutoScalingGroupBase(BaseModel):
     tags: Tags = Field(default_factory=dict)
     soft_scale_down_enabled: bool = True
     kubernetes_node: bool = False
-    vm_cpu: Optional[int] = None
-    vm_ram: Optional[int] = None
 
 
 class AutoScalingGroupCreate(AutoScalingGroupBase):
@@ -89,8 +209,6 @@ class AutoScalingGroupCreate(AutoScalingGroupBase):
     naming_template: str = Field(min_length=1)
     min_size: int = Field(ge=0)
     max_size: int = Field(ge=0)
-    vm_cpu: Optional[int] = Field(default=None, gt=0, description="vCPUs of new VMs instead of the template's")
-    vm_ram: Optional[int] = Field(default=None, gt=0, description="GiB of RAM of new VMs instead of the template's")
     # Clamped into [min_size, max_size] by the controller
     desired_capacity: int = Field(ge=0)
 
@@ -102,7 +220,8 @@ class AutoScalingGroupCreate(AutoScalingGroupBase):
 
 class AutoScalingGroupUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1)
-    template_id: Optional[uuid.UUID] = None
+    launch_template_id: Optional[uuid.UUID] = None
+    launch_template_version: Optional[VersionRef] = None
     cluster_configuration_profile_id: Optional[uuid.UUID] = None
     min_size: Optional[int] = Field(default=None, ge=0)
     max_size: Optional[int] = Field(default=None, ge=0)
@@ -112,8 +231,6 @@ class AutoScalingGroupUpdate(BaseModel):
     tags: Optional[Tags] = None
     soft_scale_down_enabled: Optional[bool] = None
     kubernetes_node: Optional[bool] = None
-    vm_cpu: Optional[int] = Field(default=None, gt=0)
-    vm_ram: Optional[int] = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _check_sizes(self):
@@ -143,6 +260,9 @@ class InstanceBase(BaseModel):
     status: str
     provisioned: bool = False
     autoscaling_group_id: Optional[uuid.UUID] = None
+    # The launch template version the VM was created with
+    launch_template_id: Optional[uuid.UUID] = None
+    launch_template_version: Optional[int] = None
 
 
 class InstanceCreate(InstanceBase):

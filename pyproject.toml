@@ -20,6 +20,7 @@ dependencies = [
     "fastapi>=0.110",
     "ovirt-engine-sdk-python>=4.6",
     "pydantic>=2.6",
+    "PyYAML>=6.0",
     "SQLAlchemy>=2.0.30",
     "uvicorn>=0.29",
 ]

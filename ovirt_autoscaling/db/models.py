@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import JSON, Boolean, Column, ForeignKey, Integer
+from sqlalchemy import JSON, Boolean, Column, ForeignKey, Integer, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from ovirt_autoscaling.db.database import Base
@@ -47,12 +47,73 @@ class ClusterConfigurationProfile(Base):
     updated_at = updated_at()
 
 
+class LaunchTemplate(Base):
+    """Like an EC2 launch template: named, with immutable numbered versions"""
+    __tablename__ = "launch_template"
+    __table_args__ = (UniqueConstraint("name", name="uq_launch_template_name"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    name = Column(Str(), nullable=False)
+    description = Column(Str(), nullable=True)
+    default_version = Column(Integer, nullable=False)
+    latest_version = Column(Integer, nullable=False)
+    created_at = created_at()
+    updated_at = updated_at()
+
+    versions = relationship(
+        "LaunchTemplateVersion",
+        back_populates="launch_template",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
+
+
+class LaunchTemplateVersion(Base):
+    """A version is never changed: a change is a new version"""
+    __tablename__ = "launch_template_version"
+    __table_args__ = (
+        UniqueConstraint("launch_template_id", "version_number", name="uq_launch_template_version"),
+    )
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    launch_template_id = Column(
+        Uuid,
+        ForeignKey("launch_template.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    version_number = Column(Integer, nullable=False)
+    description = Column(Str(), nullable=True)
+    template_id = Column(Uuid, nullable=False)
+    cluster_id = Column(Uuid, nullable=True)
+    cpu = Column(Integer, nullable=True)
+    memory_gb = Column(Integer, nullable=True)
+    instance_type_id = Column(Uuid, nullable=True)
+    cpu_profile_id = Column(Uuid, nullable=True)
+    disk_size_gb = Column(Integer, nullable=True)
+    vnic_profiles = Column(JSON, nullable=False, default=list)
+    placement = Column(JSON, nullable=True)
+    custom_properties = Column(JSON, nullable=False, default=list)
+    initialization = Column(JSON, nullable=True)
+    # cloud_init / ignition / sysprep, from the OS type of the template when the version was made
+    init_kind = Column(Str(), nullable=True)
+    tags = Column(JSON, nullable=False, default=dict)
+    created_at = created_at()
+
+    launch_template = relationship("LaunchTemplate", back_populates="versions")
+
+
 class AutoScalingGroup(Base):
     __tablename__ = "autoscaling_group"
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
     name = Column(Str(), nullable=False)
-    template_id = Column(Uuid, nullable=False)
+    launch_template_id = Column(
+        Uuid,
+        ForeignKey("launch_template.id", name="fk_autoscaling_group_launch_template"),
+        nullable=False
+    )
+    # A version number, '$Default' or '$Latest'
+    launch_template_version = Column(Str(), nullable=False, default="$Default", server_default="$Default")
     marked_for_deletion = Column(Boolean, nullable=False, default=False)
     # 'metrics': the scaling rules change desired_capacity; 'manual': only the API does
     scaling_mode = Column(Str(), nullable=False, default="metrics", server_default="metrics")
@@ -60,8 +121,6 @@ class AutoScalingGroup(Base):
     tags = Column(JSON, nullable=False, default=dict)
     soft_scale_down_enabled = Column(Boolean, nullable=False, default=True)
     kubernetes_node = Column(Boolean, nullable=False, default=False)
-    vm_cpu = Column(Integer, nullable=True)
-    vm_ram = Column(Integer, nullable=True)
 
     cluster_configuration_profile_id = Column(
         Uuid,
@@ -84,6 +143,7 @@ class AutoScalingGroup(Base):
     )
 
     cluster_configuration_profile = relationship("ClusterConfigurationProfile")
+    launch_template = relationship("LaunchTemplate")
     instances = relationship(
         "Instance",
         back_populates="autoscaling_group",
@@ -115,6 +175,10 @@ class Instance(Base):
         ForeignKey("autoscaling_group.id", ondelete="CASCADE"),
         nullable=True
     )
+    # The launch template version the VM was created with (no foreign key: a version used by
+    # instances cannot be deleted, see crud.delete_launch_template_version)
+    launch_template_id = Column(Uuid, nullable=True)
+    launch_template_version = Column(Integer, nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")

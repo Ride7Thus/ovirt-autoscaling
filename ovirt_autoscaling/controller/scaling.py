@@ -6,7 +6,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from ovirt_autoscaling import config
@@ -25,6 +25,7 @@ from ovirt_autoscaling.db.crud import (
     get_immediate_terminations,
     get_instance,
     get_instances_by_group,
+    get_launch_template_version,
     get_scaling_rules_by_autoscaling_group,
     get_stuck_instances,
     get_unprovisioned_instances,
@@ -32,12 +33,14 @@ from ovirt_autoscaling.db.crud import (
     list_instances,
     mark_instance_draining,
     release_lease,
+    resolve_launch_template_version,
     set_instance_status,
     update_autoscaling_group,
     update_instance,
 )
 from ovirt_autoscaling.db.database import get_db
 from ovirt_autoscaling.k8s import KubernetesClient, is_ready, share_after_removal
+from ovirt_autoscaling.launch import LaunchSpec, build_initialization, instance_tags, uses_vm_id
 from ovirt_autoscaling.metrics.service import MetricsAnalyzer
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.ovirt import OVirtClient, VmNotFound, new_instance_name, vm_status
@@ -94,16 +97,16 @@ class GroupInfo:
     """Plain copy of the group fields background tasks need (no ORM objects across sessions)"""
     id: str
     name: str
-    template_id: str
     naming_template: str
     kubernetes_node: bool = False
-    vm_cpu: int | None = None
-    vm_ram: int | None = None
+    # The launch template version new VMs are created with (resumed ones: the one they were created with)
+    launch: LaunchSpec | None = None
+    tags: dict = field(default_factory=dict)
 
     @classmethod
-    def of(cls, group) -> "GroupInfo":
-        return cls(str(group.id), group.name, str(group.template_id), group.naming_template,
-                   bool(group.kubernetes_node), group.vm_cpu, group.vm_ram)
+    def of(cls, group, launch: LaunchSpec | None = None) -> "GroupInfo":
+        tags = instance_tags(launch.tags if launch else None, group.tags)
+        return cls(str(group.id), group.name, group.naming_template, bool(group.kubernetes_node), launch, tags)
 
 
 class ScalingController:
@@ -125,7 +128,8 @@ class ScalingController:
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
         self._deleting: set[str] = set()                           # oVirt ids being deleted
         self._drain_started: dict[str, float] = {}
-        self._tasks: set[asyncio.Task] = set()                     # background tasks (kept referenced)
+        self._launch: dict[str, LaunchSpec | None] = {}            # group id -> version of its last evaluation
+        self._tasks: set[asyncio.Task] = set()                  # background tasks (kept referenced)
         self._keyed_tasks: dict[str, asyncio.Task] = {}            # at most one running task per key
         self._critical: set[asyncio.Future] = set()                # "VM created -> DB row written" sections
         self._main_task: asyncio.Task | None = None
@@ -367,11 +371,16 @@ class ScalingController:
         if group.marked_for_deletion:
             return
         profile = await get_cluster_configuration_profile(db, group.cluster_configuration_profile_id)
+        version = await resolve_launch_template_version(db, group.launch_template_id, group.launch_template_version)
+        launch = LaunchSpec.of(version) if version is not None else None
         await self._end_read(db)
-        specs = await self.ovirt.get_template_specs(group.template_id)
-        vm_cpu, vm_ram_gb = policy.vm_size(specs, group.vm_cpu, group.vm_ram)
+        self._launch[str(group.id)] = launch
         profile_limit = None
-        if profile:
+        if launch is None:
+            logger.error(f"[{group.name}] Launch template version {group.launch_template_version} "
+                         f"of {group.launch_template_id} not found: no instances can be created")
+        elif profile:
+            vm_cpu, vm_ram_gb = await self._vm_size(launch)
             profile_limit = policy.profile_instance_limit(profile.cpu_max, profile.ram_max, vm_cpu, vm_ram_gb)
         capacity_limit = group.max_size if profile_limit is None else min(group.max_size, profile_limit)
 
@@ -617,7 +626,16 @@ class ScalingController:
             )
             return 0
 
-        info = GroupInfo.of(group)
+        launch = self._launch.get(str(group.id))
+        if launch is None:
+            self.notifier.send_error(
+                f"[{group.name}] Cannot scale up: launch template version {group.launch_template_version} "
+                f"not found", throttle_key=f"{group.id}:launch"
+            )
+            return 0
+        self.notifier.reset(f"{group.id}:launch")
+
+        info = GroupInfo.of(group, launch)
         self._creating[info.id] += count
         for task_num in range(1, count + 1):
             self._spawn(self._create_instance(info, task_num), name=f"create:{group.name}")
@@ -644,10 +662,13 @@ class ScalingController:
         """Returns the oVirt id, or None when nothing was created"""
         ctx = f"[{info.name}:{name}]"
         ovirt_id = None
+        launch = info.launch
         try:
-            specs = await self.ovirt.get_template_specs(info.template_id)
-            logger.info(f"{ctx} Task #{task_num}: creating VM")
-            vm = await self.ovirt.create_vm(name, info.template_id, specs["cluster_id"], cpu=info.vm_cpu, ram_gb=info.vm_ram)
+            specs = await self.ovirt.get_template_specs(launch.template_id)
+            initialization = build_initialization(specs.get("init"), launch.initialization, vm_name=name,
+                                                  group=info.name, tags=info.tags)
+            logger.info(f"{ctx} Task #{task_num}: creating VM (launch template version {launch.version_number})")
+            vm = await self.ovirt.create_vm(name, launch, initialization)
             ovirt_id = str(vm.id)
             async with get_db() as db:
                 await create_instance(
@@ -657,6 +678,8 @@ class ScalingController:
                         "status": str(vm.status),
                         "autoscaling_group_id": info.id,
                         "provisioned": False,
+                        "launch_template_id": launch.launch_template_id,
+                        "launch_template_version": launch.version_number,
                     },
                     id=db_id
                 )
@@ -684,6 +707,9 @@ class ScalingController:
             if not await self.ovirt.wait_until_created(ovirt_id, ctx):
                 await self._mark_failed(ovirt_id, ctx, "VM did not become ready")
                 return
+
+            if info.launch is not None:
+                await self._prepare(info, ovirt_id, name, ctx)
 
             for attempt in range(self.start_retries):
                 if await self.ovirt.start_vm(ovirt_id, ctx):
@@ -727,6 +753,25 @@ class ScalingController:
             logger.exception(f"{ctx} Bring-up failed: {e}")
             await self._mark_failed(ovirt_id, ctx, str(e))
 
+    async def _vm_size(self, launch: LaunchSpec) -> tuple[int, float]:
+        """vCPUs and GiB of RAM of a VM of the version: its own, the instance type's or the template's"""
+        if launch.instance_type_id:
+            base = await self.ovirt.get_instance_type_specs(launch.instance_type_id)
+        else:
+            base = await self.ovirt.get_template_specs(launch.template_id)
+        return policy.vm_size(base, launch.cpu, launch.memory_gb)
+
+    async def _prepare(self, info: GroupInfo, ovirt_id: str, name: str, ctx: str):
+        """What the version needs once the VM exists, before its first start"""
+        launch = info.launch
+        specs = await self.ovirt.get_template_specs(launch.template_id)
+        script = (launch.initialization or {}).get("custom_script") or (specs.get("init") or {}).get("custom_script")
+        initialization = None
+        if uses_vm_id(script):
+            initialization = build_initialization(specs.get("init"), launch.initialization, vm_name=name,
+                                                  group=info.name, tags=info.tags, vm_id=ovirt_id)
+        await self.ovirt.prepare_vm(ovirt_id, launch, initialization, ctx)
+
     async def _mark_in_service(self, ovirt_id: str, ctx: str, attempts: int = 6) -> bool:
         """
         Retried: if this write is lost, the healthy VM looks stuck in provisioning
@@ -764,6 +809,12 @@ class ScalingController:
         async with get_db() as db:
             instances = await get_unprovisioned_instances(db)
             groups = {str(g.id): g for g in await list_autoscaling_groups(db)}
+            launches = {}
+            for inst in instances:
+                key = (inst.launch_template_id, inst.launch_template_version)
+                if inst.launch_template_id is not None and key not in launches:
+                    version = await get_launch_template_version(db, *key)
+                    launches[key] = LaunchSpec.of(version) if version is not None else None
 
         for inst in instances:
             ovirt_id = str(inst.instance_id)
@@ -772,7 +823,10 @@ class ScalingController:
                 continue
             name = await self._vm_name(inst, group.naming_template)
             logger.info(f"[{group.name}:{name}] Resuming provisioning after restart")
-            self._spawn(self._bring_up(GroupInfo.of(group), ovirt_id, name, resume=True), name=f"resume:{name}")
+            # the version the VM was created with: it is prepared with that one
+            launch = launches.get((inst.launch_template_id, inst.launch_template_version))
+            self._spawn(self._bring_up(GroupInfo.of(group, launch), ovirt_id, name, resume=True),
+                        name=f"resume:{name}")
 
     # ------------------------------------------------------------------
     # Scale in: drain -> wait until idle -> delete
@@ -1150,6 +1204,7 @@ class ScalingController:
         logger.info(f"[{group.name}] Autoscaling group deleted")
         self.notifier.send_info(f"[{group.name}] Autoscaling group deleted")
         self._creating.pop(group_id, None)
+        self._launch.pop(group_id, None)
 
     async def cleanup_failed_instances(self):
         """

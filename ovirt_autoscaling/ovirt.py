@@ -9,6 +9,7 @@ import ovirtsdk4 as sdk
 import ovirtsdk4.types as types
 
 from ovirt_autoscaling import config
+from ovirt_autoscaling.launch import TEMPLATE_INIT_FIELDS, LaunchSpec
 
 logger = logging.getLogger(__name__)
 
@@ -159,15 +160,15 @@ class OVirtClient:
                 return vm
         return None
 
-    async def create_vm(self, name: str, template_id, cluster_id: str, cpu: int | None = None,
-                        ram_gb: int | None = None):
+    async def create_vm(self, name: str, launch: LaunchSpec, initialization: dict | None = None):
         """
-        Create a VM from template. Returns the SDK Vm object.
+        Create a VM from the template of a launch template version. Returns the SDK Vm object.
 
-        The disks are cloned with the format and allocation of the template disks.
+        The disks are cloned with the format and allocation of the template disks. What can only
+        be done once the VM exists is done by prepare_vm.
         """
-        specs = await self.get_template_specs(template_id)
-        spec = vm_spec(name, template_id, cluster_id, cpu, ram_gb, has_init=specs.get("has_init", False))
+        cluster_id = launch.cluster_id or (await self.get_template_specs(launch.template_id))["cluster_id"]
+        spec = vm_spec(name, launch, cluster_id, initialization)
 
         def _add(conn):
             return conn.system_service().vms_service().add(spec, clone=True)
@@ -184,6 +185,71 @@ class OVirtClient:
 
         self.remember_name(vm.id, vm.name)
         return vm
+
+    def _prepare_sync(self, conn, ovirt_id: str, launch: LaunchSpec, initialization: dict | None):
+        """Returns the id of the boot disk when it was grown (it is locked a while), else None"""
+        vm_service = self._vm_service(conn, ovirt_id)
+        vm = vm_service.get()
+        if vm_status(vm) != "down":
+            return None  # started before: prepared already
+        system = conn.system_service()
+
+        if launch.vnic_profiles:
+            nics_service = vm_service.nics_service()
+            nics = {nic.name: nic for nic in nics_service.list()}
+            for assignment in launch.vnic_profiles:
+                profile_id = str(assignment["vnic_profile_id"])
+                nic = nics.get(assignment["nic"])
+                if nic is None:
+                    nics_service.add(types.Nic(name=assignment["nic"], vnic_profile=types.VnicProfile(id=profile_id),
+                                               interface=types.NicInterface.VIRTIO))
+                elif nic.vnic_profile is None or nic.vnic_profile.id != profile_id:
+                    nics_service.nic_service(nic.id).update(types.Nic(vnic_profile=types.VnicProfile(id=profile_id)))
+
+        placement = launch.placement or {}
+        if placement.get("affinity_group_ids"):
+            groups_service = system.clusters_service().cluster_service(vm.cluster.id).affinity_groups_service()
+            for group_id in placement["affinity_group_ids"]:
+                _add_member(groups_service.group_service(str(group_id)).vms_service(), ovirt_id)
+        for label_id in placement.get("affinity_label_ids") or []:
+            _add_member(system.affinity_labels_service().label_service(str(label_id)).vms_service(), ovirt_id)
+
+        if initialization is not None:
+            vm_service.update(types.Vm(initialization=sdk_initialization(initialization)))
+
+        if launch.disk_size_gb:
+            size = launch.disk_size_gb * 1024 ** 3
+            attachments_service = vm_service.disk_attachments_service()
+            attachments = attachments_service.list()
+            boot = next((a for a in attachments if a.bootable), attachments[0] if attachments else None)
+            if boot is None:
+                raise RuntimeError("The VM has no disk to grow to disk_size_gb")
+            disk = system.disks_service().disk_service(boot.disk.id).get()
+            if (disk.provisioned_size or 0) < size:
+                attachments_service.attachment_service(boot.id).update(
+                    types.DiskAttachment(disk=types.Disk(provisioned_size=size))
+                )
+                return boot.disk.id
+        return None
+
+    async def prepare_vm(self, ovirt_id: str, launch: LaunchSpec, initialization: dict | None, ctx: str):
+        """
+        Before the first start: vNIC profiles, affinity groups and labels, the initialization
+        again when it needs the VM id, and the boot disk grown to disk_size_gb (waited for).
+        Every step is skipped when it is done already, so it may run again after a restart.
+        """
+        grown = await self._run(self._prepare_sync, str(ovirt_id), launch, initialization)
+        if grown is None:
+            return
+        logger.info(f"{ctx} Boot disk grown to {launch.disk_size_gb} GiB, waiting for it")
+        elapsed = 0
+        while elapsed < config.OVIRT_VM_READY_TIMEOUT:
+            disk = await self._run(lambda conn: conn.system_service().disks_service().disk_service(grown).get())
+            if disk.status == types.DiskStatus.OK:
+                return
+            await asyncio.sleep(config.OVIRT_VM_READY_INTERVAL)
+            elapsed += config.OVIRT_VM_READY_INTERVAL
+        raise RuntimeError(f"The boot disk was not ready {config.OVIRT_VM_READY_TIMEOUT}s after growing it")
 
     async def wait_until_created(self, ovirt_id: str, ctx: str) -> bool:
         """Wait until a freshly created VM leaves image_locked. False if it ends up broken"""
@@ -399,24 +465,86 @@ class OVirtClient:
 
     @staticmethod
     def _get_template_sync(conn, template_id: str) -> dict:
-        tmpl = conn.system_service().templates_service().template_service(str(template_id)).get()
-        topo = tmpl.cpu.topology
-        cpu_count = (topo.sockets or 1) * (topo.cores or 1) * (topo.threads or 1)
-        ram_gb = tmpl.memory / (1024 ** 3)
+        system = conn.system_service()
+        template_service = system.templates_service().template_service(str(template_id))
+        tmpl = template_service.get()
+        attachments = template_service.disk_attachments_service().list()
+        boot = next((a for a in attachments if a.bootable), attachments[0] if attachments else None)
+        disk_gb = None
+        if boot is not None:
+            disk = system.disks_service().disk_service(boot.disk.id).get()
+            disk_gb = (disk.provisioned_size or 0) / 1024 ** 3
         return {
-            "cpu": cpu_count,
-            "ram_gb": ram_gb,
+            "cpu": _cpu_count(tmpl.cpu),
+            "ram_gb": tmpl.memory / (1024 ** 3),
             "cluster_id": tmpl.cluster.id,
-            # cloud-init / ignition / sysprep settings that new VMs inherit
-            "has_init": tmpl.initialization is not None,
+            "os_type": tmpl.os.type if tmpl.os is not None else None,
+            # the cloud-init / ignition / sysprep settings new VMs inherit (None: the template has none)
+            "init": _initialization_dict(tmpl.initialization),
+            "disk_gb": disk_gb,
         }
 
-    async def get_template_specs(self, template_id) -> dict:
-        """vCPUs, RAM (GiB), cluster and initialization of a template; cached per process"""
+    async def get_template_specs(self, template_id, fresh: bool = False) -> dict:
+        """
+        vCPUs, RAM (GiB), cluster, OS type, initialization and boot disk size (GiB) of a
+        template; cached per process (fresh: read again)
+        """
         key = str(template_id)
-        if key not in self._template_specs:
+        if fresh or key not in self._template_specs:
             self._template_specs[key] = await self._run(self._get_template_sync, key)
         return self._template_specs[key]
+
+    async def get_instance_type_specs(self, instance_type_id) -> dict:
+        """vCPUs and RAM (GiB) of an instance type"""
+        def read(conn):
+            itype = conn.system_service().instance_types_service().instance_type_service(str(instance_type_id)).get()
+            return {"cpu": _cpu_count(itype.cpu), "ram_gb": itype.memory / (1024 ** 3)}
+
+        return await self._run(read)
+
+    @staticmethod
+    def _missing_references_sync(conn, version) -> list[str]:
+        system = conn.system_service()
+        checks = [
+            ("template", version.template_id, lambda i: system.templates_service().template_service(i)),
+            ("cluster", version.cluster_id, lambda i: system.clusters_service().cluster_service(i)),
+            ("instance type", version.instance_type_id,
+             lambda i: system.instance_types_service().instance_type_service(i)),
+            ("CPU profile", version.cpu_profile_id, lambda i: system.cpu_profiles_service().profile_service(i)),
+        ]
+        checks += [("vNIC profile", a.vnic_profile_id, lambda i: system.vnic_profiles_service().profile_service(i))
+                   for a in version.vnic_profiles]
+        placement = version.placement
+        if placement is not None:
+            checks += [("host", i, lambda i: system.hosts_service().host_service(i)) for i in placement.host_ids]
+            checks += [("affinity label", i, lambda i: system.affinity_labels_service().label_service(i))
+                       for i in placement.affinity_label_ids]
+
+        missing = []
+
+        def check(kind, ref, service):
+            try:
+                return service(str(ref)).get()
+            except sdk.NotFoundError:
+                missing.append(f"{kind} {ref}")
+                return None
+
+        found = {}
+        for kind, ref, service in checks:
+            if ref is not None:
+                found[kind] = check(kind, ref, service)
+
+        if placement is not None and placement.affinity_group_ids:
+            cluster_id = version.cluster_id or (found.get("template") and found["template"].cluster.id)
+            if cluster_id:
+                groups = system.clusters_service().cluster_service(str(cluster_id)).affinity_groups_service()
+                for group_id in placement.affinity_group_ids:
+                    check("affinity group", group_id, groups.group_service)
+        return missing
+
+    async def missing_references(self, version) -> list[str]:
+        """The engine objects a launch template version names that do not exist ('<kind> <id>')"""
+        return await self._run(self._missing_references_sync, version)
 
     # ---- events ----
 
@@ -424,28 +552,84 @@ class OVirtClient:
         return await self._run(lambda conn: conn.system_service().events_service().add(event))
 
 
-def vm_spec(name: str, template_id, cluster_id: str, cpu: int | None = None, ram_gb: int | None = None,
-            has_init: bool = False) -> types.Vm:
+def _cpu_count(cpu) -> int:
+    topo = cpu.topology
+    return (topo.sockets or 1) * (topo.cores or 1) * (topo.threads or 1)
+
+
+def _initialization_dict(init) -> dict | None:
+    """The fields of the template initialization new VMs inherit and launch.py may lay over"""
+    if init is None:
+        return None
+    return {key: getattr(init, key, None) for key in TEMPLATE_INIT_FIELDS}
+
+
+def _add_member(vms_service, ovirt_id: str) -> None:
+    """Add the VM to an affinity group / label unless it is a member already"""
+    if all(vm.id != ovirt_id for vm in vms_service.list()):
+        vms_service.add(types.Vm(id=ovirt_id))
+
+
+def sdk_initialization(init: dict) -> types.Initialization:
+    """The initialization built by launch.build_initialization as an SDK object"""
+    nics = None
+    if init.get("nic_configurations") is not None:
+        nics = [
+            types.NicConfiguration(
+                name=nic["name"],
+                boot_protocol=types.BootProtocol(nic.get("boot_protocol") or "dhcp"),
+                on_boot=nic.get("on_boot", True),
+                ip=types.Ip(address=nic.get("address"), netmask=nic.get("netmask"), gateway=nic.get("gateway"),
+                            version=types.IpVersion.V4) if nic.get("address") else None,
+            )
+            for nic in init["nic_configurations"]
+        ]
+    return types.Initialization(
+        host_name=init.get("host_name"),
+        regenerate_ssh_keys=init.get("regenerate_ssh_keys"),
+        custom_script=init.get("custom_script"),
+        user_name=init.get("user_name"),
+        authorized_ssh_keys=init.get("authorized_ssh_keys"),
+        dns_servers=init.get("dns_servers"),
+        dns_search=init.get("dns_search"),
+        timezone=init.get("timezone"),
+        nic_configurations=nics,
+    )
+
+
+def vm_spec(name: str, launch: LaunchSpec, cluster_id: str, initialization: dict | None = None) -> types.Vm:
     """
-    The engine copies the initialization (cloud-init, ignition, sysprep) of the template into
-    the new VM and merges the one given here into it. Without it every VM would get the host
-    name of the template, so the VM name is set as host name and the SSH host keys are
-    regenerated. A template without initialization gets none: the VM would get a payload
-    it was not built for.
+    The VM a launch template version describes. The engine copies the initialization
+    (cloud-init, ignition, sysprep) of the template into the new VM and lays the one given here
+    over it; launch.build_initialization sets the VM name as host name, otherwise every VM
+    would get the host name of the template.
     """
     fields = {
         "name": name,
-        "template": types.Template(id=str(template_id)),
+        "template": types.Template(id=str(launch.template_id)),
         "cluster": types.Cluster(id=str(cluster_id)),
     }
-    if cpu:
-        fields["cpu"] = types.Cpu(topology=types.CpuTopology(sockets=1, cores=cpu, threads=1))
-    if ram_gb:
-        memory = ram_gb * 1024 ** 3
+    if launch.cpu:
+        fields["cpu"] = types.Cpu(topology=types.CpuTopology(sockets=1, cores=launch.cpu, threads=1))
+    if launch.memory_gb:
+        memory = launch.memory_gb * 1024 ** 3
         fields["memory"] = memory
         fields["memory_policy"] = types.MemoryPolicy(guaranteed=memory, max=memory)
-    if has_init:
-        fields["initialization"] = types.Initialization(host_name=name, regenerate_ssh_keys=True)
+    if launch.instance_type_id:
+        fields["instance_type"] = types.InstanceType(id=str(launch.instance_type_id))
+    if launch.cpu_profile_id:
+        fields["cpu_profile"] = types.CpuProfile(id=str(launch.cpu_profile_id))
+    placement = launch.placement or {}
+    if placement.get("affinity") or placement.get("host_ids"):
+        fields["placement_policy"] = types.VmPlacementPolicy(
+            affinity=types.VmAffinity(placement["affinity"]) if placement.get("affinity") else None,
+            hosts=[types.Host(id=str(host)) for host in placement.get("host_ids") or []] or None,
+        )
+    if launch.custom_properties:
+        fields["custom_properties"] = [types.CustomProperty(name=p["name"], value=p["value"])
+                                       for p in launch.custom_properties]
+    if initialization is not None:
+        fields["initialization"] = sdk_initialization(initialization)
     return types.Vm(**fields)
 
 

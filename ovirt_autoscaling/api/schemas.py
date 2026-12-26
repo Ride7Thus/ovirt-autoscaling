@@ -16,7 +16,12 @@ from ovirt_autoscaling.db.schemas import (
     ClusterConfigurationProfileResponse,
     ClusterConfigurationProfileUpdate,
     ComparisonOperator,
+    Description,
     InstanceResponse,
+    LaunchName,
+    LaunchTemplateData,
+    LaunchTemplateResponse,
+    LaunchTemplateVersionResponse,
     MetricName,
     SetDesiredCapacity,
 )
@@ -31,7 +36,38 @@ class GroupCreate(AutoScalingGroupCreate):
 
 
 class GroupUpdate(AutoScalingGroupUpdate):
-    """Only the fields given change; vm_cpu / vm_ram may be set to null (the template's again)"""
+    """Only the fields given change"""
+
+
+class LaunchTemplate(LaunchTemplateResponse):
+    """default_version is what groups with '$Default' launch, latest_version what '$Latest' ones do"""
+
+
+class LaunchTemplateCreate(BaseModel):
+    name: LaunchName
+    description: Optional[Description] = None
+    version: LaunchTemplateData = Field(description="The data of version 1")
+
+
+class LaunchTemplateUpdate(BaseModel):
+    name: Optional[LaunchName] = None
+    description: Optional[Description] = None
+    default_version: Optional[int] = Field(default=None, gt=0)
+
+
+class LaunchTemplateVersion(LaunchTemplateVersionResponse):
+    warnings: list[str] = Field(
+        default_factory=list, description="Only in the answer to its creation: what may not work as expected"
+    )
+
+
+class LaunchTemplateVersionCreate(LaunchTemplateData):
+    """
+    A new version, which becomes the latest: the data of source_version with the fields given
+    here laid over it, or, without source_version, these fields alone
+    """
+    source_version: Optional[int] = Field(default=None, gt=0)
+    template_id: Optional[uuid.UUID] = Field(default=None, description="Required without source_version")
 
 
 class DesiredCapacity(SetDesiredCapacity):
