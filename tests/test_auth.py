@@ -258,11 +258,13 @@ def test_plugin_choice_and_its_settings(monkeypatch):
 
 
 def test_every_v2_path_but_tokens_needs_a_token_in_the_contract():
+    """Open: /v2/tokens, and the lifecycle actions by their token (the action token is the permission)"""
     spec = main.app.openapi()
     for path, operations in spec["paths"].items():
         for method, operation in operations.items():
             secured = bool(operation.get("security"))
-            assert secured == (path.startswith("/v2") and path != "/v2/tokens"), (method, path)
+            public = path == "/v2/tokens" or path.startswith("/v2/lifecycle-actions/{token}/")
+            assert secured == (path.startswith("/v2") and not public), (method, path)
 
 
 def test_every_error_answer_of_the_contract_has_the_error_body():

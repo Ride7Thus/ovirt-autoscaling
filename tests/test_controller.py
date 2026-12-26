@@ -174,16 +174,21 @@ def test_drained_instance_returns_to_service_when_capacity_is_needed():
         async with get_db() as db:
             group = await make_group(db, desired=3)
             instances = [await make_instance(db, group) for _ in range(2)]
-            draining = await make_instance(db, group, status="terminating")
+            # in its termination notice: it can return to service
+            draining = await make_instance(db, group, status="terminating", lifecycle_state="InService:TerminationNotice",
+                                           termination_time=datetime.now(timezone.utc) + timedelta(seconds=60))
+            # its termination has started: it cannot
+            started = await make_instance(db, group, status="terminating", lifecycle_state="Terminating:Wait")
 
         controller = make_controller()
-        name_vms(controller.ovirt, group, instances + [draining])
+        name_vms(controller.ovirt, group, instances + [draining, started])
 
         await controller.evaluate_and_scale(str(group.id))
         await settle(controller)
 
         _, current = await load(group.id)
-        assert statuses(current) == ["up", "up", "up"]
+        assert statuses(current) == ["terminating", "up", "up", "up"]
+        assert [i.lifecycle_state for i in current if i.status == "up"] == ["InService"] * 3
         assert controller.ovirt.created == [] and controller.ovirt.destroyed == []
 
     run_with_db(scenario)
@@ -440,7 +445,7 @@ def test_timer_upsert_and_conditional_status():
             timer = await crud.create_or_update_autoscaling_timer(db, group.id, {"not_before_down": second})
             assert timer.not_before_down == second
 
-            inst = await make_instance(db, group, status="terminating")
+            inst = await make_instance(db, group, status="terminating", lifecycle_state="InService:TerminationNotice")
             assert not await crud.set_instance_status(db, inst.instance_id, "up")
             assert await crud.cancel_instance_drain(db, inst.instance_id)
             assert (await crud.get_instance(db, inst.instance_id)).status == "up"

@@ -160,7 +160,8 @@ def test_cancelled_drain_uncordons_the_node():
         async with get_db() as db:
             group = await make_group(db, desired=2, naming="vcluster-demo", kubernetes_node=True)
             serving = await make_instance(db, group)
-            draining = await make_instance(db, group, status="terminating")
+            # cordoned in its termination notice
+            draining = await make_instance(db, group, status="terminating", lifecycle_state="InService:TerminationNotice")
         ovirt = FakeOVirt()
         name_vms(ovirt, group, [serving, draining])
         k8s = FakeKubernetes()

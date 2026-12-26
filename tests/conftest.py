@@ -35,6 +35,7 @@ os.environ["OVIRT_AUTOSCALING__PROMETHEUS__URL"] = "http://prometheus.invalid"
 from ovirt_autoscaling.db import crud  # noqa: E402
 from ovirt_autoscaling.db.models import Instance  # noqa: E402
 from ovirt_autoscaling.db.types import db_ago  # noqa: E402
+from ovirt_autoscaling.lifecycle import initial_state  # noqa: E402
 from ovirt_autoscaling.ovirt import VmNotFound  # noqa: E402
 from ovirt_autoscaling.controller.policy import RuleEval  # noqa: E402
 
@@ -71,7 +72,9 @@ async def make_launch_template(db, name=None, **data):
 
 async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners", kubernetes_node=False,
-                     vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default"):
+                     vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default",
+                     notice=0, protect_new=False):
+    """notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120)"""
     profile = await crud.create_cluster_configuration_profile(db, {"cpu_max": cpu_max, "ram_max": ram_max})
     if launch_template is None:
         launch_template = await make_launch_template(db, cpu=vm_cpu, memory_gb=vm_ram)
@@ -88,6 +91,8 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "tags": {"team": "ci"},
         "soft_scale_down_enabled": soft,
         "kubernetes_node": kubernetes_node,
+        "termination_notice_seconds": notice,
+        "new_instances_protected_from_scale_in": protect_new,
     })
 
 
@@ -105,8 +110,11 @@ async def make_rule(db, group, metric="cpu", op=">", threshold=70, ep=3, adj=1):
 
 
 async def make_instance(db, group, *, status="up", provisioned=True, provisioned_ago=120, created_ago=180,
-                        launch=(None, None)):
-    """Instance whose timestamps lie in the past (computed on the DB clock); launch: (template id, version)"""
+                        launch=(None, None), lifecycle_state=None, protected=False, termination_time=None):
+    """
+    Instance whose timestamps lie in the past (computed on the DB clock); launch: (template id,
+    version); the lifecycle state follows from status and provisioned when not given
+    """
     inst = Instance(
         id=uuid.uuid4(),
         instance_id=uuid.uuid4(),
@@ -116,6 +124,9 @@ async def make_instance(db, group, *, status="up", provisioned=True, provisioned
         autoscaling_group_id=group.id,
         launch_template_id=launch[0],
         launch_template_version=launch[1],
+        lifecycle_state=lifecycle_state or initial_state(status, provisioned),
+        protected_from_scale_in=protected,
+        termination_time=termination_time,
         created_at=db_ago(created_ago),
     )
     db.add(inst)
@@ -194,6 +205,12 @@ class FakeOVirt:
     async def wait_for_vm_ip(self, ovirt_id, ctx, timeout=0, interval=0):
         vm = self.vms[str(ovirt_id)]
         return (vm.name, self.ip) if self.ip else None
+
+    async def get_vm_name_and_ip(self, ovirt_id):
+        vm = self.vms.get(str(ovirt_id))
+        if vm is None:
+            raise VmNotFound(ovirt_id)
+        return vm.name, self.ip
 
     async def destroy_vm(self, ovirt_id, ctx):
         self.destroyed.append(str(ovirt_id))
@@ -276,7 +293,57 @@ class FakeKubernetes:
         pass
 
 
-def make_controller(ovirt=None, metrics=None, k8s=None):
+class FakeDispatcher:
+    """Records the messages instead of delivering them; every one is 'delivered'"""
+
+    def __init__(self):
+        self.sent: list[tuple[str, dict]] = []   # (target name, message)
+        self.fail: set[str] = set()              # names of targets deliver() fails for
+        self._tasks: set[asyncio.Task] = set()
+
+    def send(self, target, message, *, group=None, on_delivered=None):
+        self.sent.append((target.name, message))
+        if on_delivered is not None:
+            task = asyncio.get_running_loop().create_task(on_delivered())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def deliver(self, target, message, group=None):
+        from ovirt_autoscaling.notifications import DeliveryError
+
+        if target.name in self.fail:
+            raise DeliveryError("HTTP 500")
+        self.sent.append((target.name, message))
+
+    def events(self, name: str | None = None) -> list[str]:
+        return [m.get("Event") or m.get("LifecycleTransition") for n, m in self.sent if name in (None, n)]
+
+    async def drain(self, timeout=5):
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def close(self):
+        pass
+
+
+class FakeClock:
+    """The controller's clock, moved by the tests"""
+
+    def __init__(self):
+        from datetime import datetime, timezone
+
+        self.now = datetime.now(timezone.utc)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds: float):
+        from datetime import timedelta
+
+        self.now += timedelta(seconds=seconds)
+
+
+def make_controller(ovirt=None, metrics=None, k8s=None, clock=None):
     from ovirt_autoscaling.events import Notifier
     from ovirt_autoscaling.controller.scaling import ScalingController
 
@@ -285,6 +352,9 @@ def make_controller(ovirt=None, metrics=None, k8s=None):
     controller.notifier = Notifier(controller.ovirt)
     controller.metrics = metrics or FakeMetrics()
     controller.k8s = k8s or FakeKubernetes()
+    controller.dispatcher = FakeDispatcher()
+    if clock is not None:
+        controller.clock = clock
     return controller
 
 
@@ -293,3 +363,4 @@ async def settle(controller):
     while controller._tasks:
         await asyncio.gather(*list(controller._tasks), return_exceptions=True)
     await controller.notifier.drain()
+    await controller.dispatcher.drain()

@@ -36,6 +36,27 @@ def check_min_max(min_size: Optional[int], max_size: Optional[int]) -> None:
         raise ValueError(f"min_size ({min_size}) must not exceed max_size ({max_size})")
 
 
+# The VM learns of the warning through its metadata within about a minute (stage 11), so a
+# shorter warning is not given; 0 turns it off
+MIN_TERMINATION_NOTICE = 60
+MAX_TERMINATION_NOTICE = 3600
+
+
+def check_termination_notice(seconds: Optional[int]) -> None:
+    if seconds and not MIN_TERMINATION_NOTICE <= seconds <= MAX_TERMINATION_NOTICE:
+        raise ValueError(f"termination_notice_seconds must be 0 (no warning) or within "
+                         f"[{MIN_TERMINATION_NOTICE}, {MAX_TERMINATION_NOTICE}]")
+
+
+TerminationNotice = Annotated[int, Field(
+    ge=0, le=MAX_TERMINATION_NOTICE,
+    description=f"Seconds between the termination warning and the termination: 0 (no warning) or "
+                f"{MIN_TERMINATION_NOTICE}..{MAX_TERMINATION_NOTICE}",
+)]
+LifecycleState = Literal["Pending", "Pending:Wait", "InService", "InService:TerminationNotice", "Terminating",
+                         "Terminating:Wait", "Terminating:Proceed"]
+
+
 # ----------------------------
 # Launch templates
 # ----------------------------
@@ -202,6 +223,10 @@ class AutoScalingGroupBase(BaseModel):
     tags: Tags = Field(default_factory=dict)
     soft_scale_down_enabled: bool = True
     kubernetes_node: bool = False
+    termination_notice_seconds: TerminationNotice = 120
+    new_instances_protected_from_scale_in: bool = Field(
+        default=False, description="New instances are protected from scale in (they can still be removed via the API)"
+    )
 
 
 class AutoScalingGroupCreate(AutoScalingGroupBase):
@@ -215,6 +240,7 @@ class AutoScalingGroupCreate(AutoScalingGroupBase):
     @model_validator(mode="after")
     def _check_sizes(self):
         check_min_max(self.min_size, self.max_size)
+        check_termination_notice(self.termination_notice_seconds)
         return self
 
 
@@ -231,10 +257,13 @@ class AutoScalingGroupUpdate(BaseModel):
     tags: Optional[Tags] = None
     soft_scale_down_enabled: Optional[bool] = None
     kubernetes_node: Optional[bool] = None
+    termination_notice_seconds: Optional[TerminationNotice] = None
+    new_instances_protected_from_scale_in: Optional[bool] = None
 
     @model_validator(mode="after")
     def _check_sizes(self):
         check_min_max(self.min_size, self.max_size)
+        check_termination_notice(self.termination_notice_seconds)
         return self
 
 
@@ -263,10 +292,12 @@ class InstanceBase(BaseModel):
     # The launch template version the VM was created with
     launch_template_id: Optional[uuid.UUID] = None
     launch_template_version: Optional[int] = None
+    lifecycle_state: LifecycleState = "Pending"
+    protected_from_scale_in: bool = False
 
 
 class InstanceCreate(InstanceBase):
-    pass
+    instance_token: Optional[str] = None
 
 
 class InstanceUpdate(BaseModel):
@@ -275,6 +306,9 @@ class InstanceUpdate(BaseModel):
     provisioned: Optional[bool] = None
     provisioned_at: Optional[datetime] = None
     autoscaling_group_id: Optional[uuid.UUID] = None
+    lifecycle_state: Optional[LifecycleState] = None
+    termination_time: Optional[datetime] = None
+    protected_from_scale_in: Optional[bool] = None
 
 
 class InstanceResponse(InstanceBase):
@@ -282,7 +316,12 @@ class InstanceResponse(InstanceBase):
 
     id: uuid.UUID
     provisioned_at: Optional[datetime] = None
-    termination_requested: Optional[TerminationMode] = None
+    termination_requested: Optional[TerminationMode] = Field(
+        default=None, description="Removal requested via the API: 'drain' (gracefully) or 'immediate' (force)"
+    )
+    termination_time: Optional[datetime] = Field(
+        default=None, description="InService:TerminationNotice: when the termination starts"
+    )
     created_at: datetime
     updated_at: datetime
 

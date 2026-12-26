@@ -252,11 +252,21 @@ def plan_scale_out(gap: int, failed_count: int, min_size: int, serving_count: in
     return ScaleOutPlan(create=gap - failed_count)
 
 
-def drain_order(idle_instances: list, loads: dict[str, float]) -> list:
-    """Candidates for removal: lowest load first, then oldest"""
+def drain_order(idle_instances: list, loads: dict[str, float], launch=None) -> list:
+    """
+    Candidates for removal: instances of another launch template version than the group
+    launches (`launch`, a LaunchSpec) first, then the lowest load, then the oldest
+    """
+    def current(inst) -> bool:
+        if launch is None:
+            return True
+        return (str(inst.launch_template_id), inst.launch_template_version) == \
+            (str(launch.launch_template_id), launch.version_number)
+
     return sorted(
         idle_instances,
         key=lambda inst: (
+            current(inst),
             loads.get(str(inst.instance_id), 0.0),
             ensure_aware(inst.provisioned_at) or EPOCH,
         )

@@ -15,6 +15,7 @@ from sqlalchemy.pool import NullPool
 from ovirt_autoscaling.db.database import make_engine
 from ovirt_autoscaling.db.launch_v1 import launch_templates_for
 from ovirt_autoscaling.db.models import Base
+from ovirt_autoscaling.lifecycle import initial_state
 
 # parents first
 TABLES = ("cluster_configuration_profile", "autoscaling_group", "scaling_rule", "instance", "autoscaling_timer")
@@ -64,6 +65,7 @@ def _add_launch_templates(rows: dict[str, list[dict]]) -> None:
         template = by_group.get(instance["autoscaling_group_id"])
         instance["launch_template_id"] = template
         instance["launch_template_version"] = 1 if template else None
+        instance["lifecycle_state"] = initial_state(instance.get("status"), bool(instance.get("provisioned")))
 
 
 async def _check_empty(target: AsyncEngine) -> None:

@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -7,14 +7,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from ovirt_autoscaling import lifecycle
 from ovirt_autoscaling.db.models import (
     AutoScalingGroup,
     AutoScalingTimer,
     ClusterConfigurationProfile,
     ControllerLease,
+    GroupNotification,
     Instance,
     LaunchTemplate,
     LaunchTemplateVersion,
+    LifecycleAction,
+    LifecycleHook,
+    ScalingActivity,
     ScalingRule,
 )
 from ovirt_autoscaling.db.schemas import (
@@ -159,10 +164,8 @@ async def finalize_autoscaling_group_deletion(db: AsyncSession, group_id):
     if cnt > 0:
         raise RuntimeError(f"Group {group_id} still has {cnt} instances")
 
-    await db.execute(
-        delete(ScalingRule)
-        .where(ScalingRule.autoscaling_group_id == group_id)
-    )
+    for model in (ScalingRule, LifecycleAction, LifecycleHook, GroupNotification, ScalingActivity):
+        await db.execute(delete(model).where(model.autoscaling_group_id == group_id))
 
     result = await db.execute(
         delete(AutoScalingGroup)
@@ -214,6 +217,7 @@ async def delete_instance(db: AsyncSession, instance_id):
     db_instance = await get_instance(db, instance_id)
     if not db_instance:
         return None
+    await db.execute(delete(LifecycleAction).where(LifecycleAction.instance_id == db_instance.instance_id))
     await db.delete(db_instance)
     await db.commit()
     return db_instance
@@ -240,28 +244,58 @@ async def set_instance_status(db: AsyncSession, instance_id, status: str) -> boo
     """
     return await _update_instance_if(db, instance_id, Instance.status.notin_(["failed", "terminating"]), status=status)
 
-async def mark_instance_draining(db: AsyncSession, instance_id) -> bool:
-    """Drain started by the controller: only while the instance is serving"""
+async def mark_instance_draining(db: AsyncSession, instance_id, termination_time: datetime | None = None) -> bool:
+    """
+    Scale in by the controller, only while the instance is serving: the termination notice
+    until termination_time, or right away the termination (Terminating) without one
+    """
+    state = lifecycle.TERMINATION_NOTICE if termination_time else lifecycle.TERMINATING
     return await _update_instance_if(
         db, instance_id, Instance.status.notin_(["failed", "terminating"]),
-        status="terminating", termination_requested=None
+        status="terminating", termination_requested=None, lifecycle_state=state, termination_time=termination_time
     )
 
 async def cancel_instance_drain(db: AsyncSession, instance_id) -> bool:
-    """Return a drained instance to service, unless its removal was requested via API"""
+    """
+    Return an instance in its termination notice to service; not once the termination has
+    started, nor when its removal was requested via API
+    """
     return await _update_instance_if(
-        db, instance_id, (Instance.status == "terminating") & Instance.termination_requested.is_(None),
-        status="up"
+        db, instance_id,
+        (Instance.status == "terminating") & Instance.termination_requested.is_(None)
+        & (Instance.lifecycle_state == lifecycle.TERMINATION_NOTICE),
+        status="up", lifecycle_state=lifecycle.IN_SERVICE, termination_time=None
     )
 
-async def request_instance_termination(db: AsyncSession, instance_id, mode: str, decrement_desired_capacity: bool):
+async def mark_instance_in_service(db: AsyncSession, instance_id, now: datetime) -> bool:
+    """Pending / Pending:Wait -> InService, unless the instance failed or is being removed meanwhile"""
+    return await _update_instance_if(
+        db, instance_id,
+        Instance.lifecycle_state.in_([lifecycle.PENDING, lifecycle.PENDING_WAIT])
+        & Instance.status.notin_(["failed", "terminating"]),
+        provisioned=True, provisioned_at=now, lifecycle_state=lifecycle.IN_SERVICE
+    )
+
+async def set_lifecycle_state(db: AsyncSession, instance_id, state: str, from_states, **values) -> bool:
+    """Move the instance to `state` only from one of `from_states` (atomic)"""
+    return await _update_instance_if(
+        db, instance_id, Instance.lifecycle_state.in_(list(from_states)), lifecycle_state=state, **values
+    )
+
+async def request_instance_termination(db: AsyncSession, instance_id, mode: str, decrement_desired_capacity: bool,
+                                       now: datetime | None = None):
     """
-    Removal requested via API ('drain': once idle, 'immediate'): marks the instance and,
+    Removal requested via API ('drain': gracefully, 'immediate': force): marks the instance and,
     optionally, lowers desired_capacity of its group in one transaction.
+
+    'drain': an instance in service gets the termination notice of its group, then the
+    terminating lifecycle hooks run and a Kubernetes node is drained; 'immediate': the VM is
+    deleted right away, without notice and hooks. Open launching actions are abandoned.
     Returns the instance (None if it does not exist); raises Conflict if it cannot be done.
     Nothing is written in these two cases. A repeated request does not lower desired_capacity
     again; 'immediate' wins over 'drain'.
     """
+    now = now or datetime.now(timezone.utc)
     inst = (await db.execute(
         select(Instance)
         .where(Instance.instance_id == instance_id)
@@ -273,6 +307,12 @@ async def request_instance_termination(db: AsyncSession, instance_id, mode: str,
 
     if inst.autoscaling_group_id is None and (mode == "drain" or decrement_desired_capacity):
         raise Conflict("The instance is not in an autoscaling group: it can only be deleted right away")
+
+    group = None
+    if inst.autoscaling_group_id is not None:
+        group = (await db.execute(
+            select(AutoScalingGroup).where(AutoScalingGroup.id == inst.autoscaling_group_id)
+        )).scalars().first()
 
     if decrement_desired_capacity and inst.status not in ("failed", "terminating"):
         result = await db.execute(
@@ -287,12 +327,36 @@ async def request_instance_termination(db: AsyncSession, instance_id, mode: str,
         if result.rowcount == 0:
             raise Conflict("The group is at min_size: lower min_size to scale it down")
 
+    state = inst.lifecycle_state
+    if mode == "immediate" or inst.status == "failed":
+        inst.lifecycle_state, inst.termination_time = lifecycle.TERMINATING_PROCEED, None
+    elif state == lifecycle.IN_SERVICE:
+        notice = group.termination_notice_seconds if group else 0
+        if notice:
+            inst.lifecycle_state = lifecycle.TERMINATION_NOTICE
+            inst.termination_time = now + timedelta(seconds=notice)
+        else:
+            inst.lifecycle_state = lifecycle.TERMINATING
+    elif state in (lifecycle.PENDING, lifecycle.PENDING_WAIT):
+        inst.lifecycle_state = lifecycle.TERMINATING
+    if state == lifecycle.PENDING_WAIT or inst.lifecycle_state == lifecycle.TERMINATING_PROCEED:
+        await _complete_open_actions(db, inst.instance_id, lifecycle.ABANDON, "cancelled", now)
+
     inst.status = "terminating"
     if inst.termination_requested != "immediate":
         inst.termination_requested = mode
     await db.commit()
     await db.refresh(inst)
     return inst
+
+
+async def _complete_open_actions(db: AsyncSession, instance_id, result: str, by: str, now: datetime) -> None:
+    await db.execute(
+        update(LifecycleAction)
+        .where(LifecycleAction.instance_id == instance_id, LifecycleAction.result.is_(None))
+        .values(result=result, completed_at=now, completed_by=by)
+        .execution_options(synchronize_session=False)
+    )
 
 async def set_desired_capacity(db: AsyncSession, group_id, desired: int, honor_cooldown: bool = False):
     """
@@ -376,11 +440,15 @@ async def count_instances_created_since(db: AsyncSession, group_id, minutes: int
     return result.scalar_one()
 
 async def get_unprovisioned_instances(db: AsyncSession):
-    """Instances still being created/provisioned (used to resume work after a restart)"""
+    """
+    Instances still being created/provisioned (used to resume work after a restart); those
+    waiting for their launching lifecycle actions are not brought up again
+    """
     result = await db.execute(
         select(Instance).where(
             Instance.provisioned.is_(False),
-            Instance.status.notin_(["failed", "terminating"])
+            Instance.status.notin_(["failed", "terminating"]),
+            Instance.lifecycle_state == lifecycle.PENDING,
         )
     )
     return result.scalars().all()
@@ -388,7 +456,8 @@ async def get_unprovisioned_instances(db: AsyncSession):
 async def get_stuck_instances(db: AsyncSession, failed_minutes: int, unprovisioned_minutes: int):
     """
     Failed instances older than `failed_minutes` and instances that are still
-    unprovisioned after `unprovisioned_minutes`. Ages are computed on the DB clock.
+    unprovisioned after `unprovisioned_minutes` (not those waiting for lifecycle actions:
+    these have their own timeouts). Ages are computed on the DB clock.
     """
     result = await db.execute(
         select(Instance).where(
@@ -398,6 +467,7 @@ async def get_stuck_instances(db: AsyncSession, failed_minutes: int, unprovision
             ) | (
                 (Instance.provisioned.is_(False))
                 & (Instance.status.notin_(["failed", "terminating"]))
+                & (Instance.lifecycle_state == lifecycle.PENDING)
                 & (Instance.created_at <= db_ago(unprovisioned_minutes))
             )
         )

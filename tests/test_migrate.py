@@ -86,12 +86,13 @@ def _head():
 
 INITIAL = "0a1f6c2e9d40"  # 2.0 starts here: the 1.x migrations are squashed into it
 LAUNCH_TEMPLATES = "5c8d3b7a1f24"
+LIFECYCLE = "8e4b1d6c2a07"
 
 
 def test_the_migrations_form_one_line_from_the_squashed_initial_one():
     script = ScriptDirectory.from_config(migrate.alembic_config())
-    assert [r.revision for r in script.walk_revisions()] == [LAUNCH_TEMPLATES, INITIAL]
-    assert _head() == LAUNCH_TEMPLATES
+    assert [r.revision for r in script.walk_revisions()] == [LIFECYCLE, LAUNCH_TEMPLATES, INITIAL]
+    assert _head() == LIFECYCLE
 
 
 @requires_db
@@ -151,6 +152,9 @@ def test_launch_template_migration_makes_v1_of_every_group_and_goes_back(databas
     assert instance.instance_id == vm  # SQLite: the table copies did not cascade to the instances
     assert (instance.launch_template_id, instance.launch_template_version) == (
         by_id[groups["runners"][0]].launch_template_id, 1)
+    # the lifecycle migration: the state follows from status and provisioned
+    assert (instance.lifecycle_state, instance.protected_from_scale_in) == ("InService", False)
+    assert all(row.termination_notice_seconds == 120 for row in group_rows)
 
     command.downgrade(cfg, INITIAL)
 

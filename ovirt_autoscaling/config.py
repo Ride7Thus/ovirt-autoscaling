@@ -51,6 +51,9 @@ def _options() -> dict[str, Option]:
         "API_PORT": o("API", "port", 8098, int),
         # The path prefix the proxy serves the API at (links of /docs); written to auto.conf
         "API_ROOT_PATH": o("API", "root-path", None),
+        # The URL VMs and hook consumers reach the API at ({{ api_url }}, CompleteUrl of lifecycle
+        # messages); not set: https://<host of [OVIRT] url>/ovirt-autoscaling-api
+        "API_PUBLIC_URL": o("API", "public-url", None),
         "API_RELOAD": o("API", "reload", False, bool),
         "LOG_LEVEL": o("LOGGING", "level", "INFO"),
 
@@ -129,6 +132,13 @@ def _options() -> dict[str, Option]:
         "LEADER_LEASE_TTL": o("CONTROLLER", "leader-lease-ttl", 0, int),
         # Worker threads for the other synchronous calls (DNS resolution, ...)
         "THREAD_POOL_SIZE": o("CONTROLLER", "thread-pool-size", 32, int),
+        # Scaling activities older than this are removed
+        "ACTIVITY_RETENTION_DAYS": o("CONTROLLER", "activity-retention-days", 42, int),
+
+        # --- Notifications: lifecycle hooks and group notifications ---
+        # Seconds one delivery attempt may take, and the attempts after the first one
+        "NOTIFICATIONS_TIMEOUT": o("NOTIFICATIONS", "timeout", 10, int),
+        "NOTIFICATIONS_RETRIES": o("NOTIFICATIONS", "retries", 5, int),
     }
 
 
@@ -195,6 +205,19 @@ def load(files: list[Path] | None = None, environ=None) -> dict[str, object]:
 
 
 globals().update(load())
+
+
+def public_api_url() -> str | None:
+    """[API] public-url, or the API behind the Apache of the engine of [OVIRT] url"""
+    from urllib.parse import urlsplit
+
+    values = globals()
+    if values["API_PUBLIC_URL"]:
+        return values["API_PUBLIC_URL"].rstrip("/")
+    parts = urlsplit(values["OVIRT_URL"] or "")
+    if parts.scheme and parts.netloc:
+        return f"https://{parts.netloc}/ovirt-autoscaling-api"
+    return None
 
 
 def missing_required() -> list[str]:

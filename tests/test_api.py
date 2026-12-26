@@ -41,6 +41,11 @@ async def make_profile(client, cpu_max=60, ram_max=110):
     return resp.json()
 
 
+async def make_instance_of(group, **kwargs):
+    async with get_db() as db:
+        return await make_instance(db, group, **kwargs)
+
+
 async def make_launch(**data) -> str:
     """Id of a new launch template (made in the DB: the API would check it against the engine)"""
     async with get_db() as db:
@@ -166,7 +171,7 @@ def test_scale_down_chosen_instance(monkeypatch):
             group = await make_group(db, desired=3, min_size=1)
             instances = [await make_instance(db, group) for _ in range(3)]
         chosen = instances[1]
-        params = {"drain": "true", "decrement_desired_capacity": "true"}
+        params = {"decrement_desired_capacity": "true"}
 
         resp = await client.delete(f"/instances/{chosen.instance_id}", params=params)
         assert resp.status_code == 202
@@ -211,8 +216,9 @@ def test_immediate_delete_on_active_controller(monkeypatch):
             group = await make_group(db, desired=2)
             inst = await make_instance(db, group)
 
-        resp = await client.delete(f"/instances/{inst.instance_id}")
+        resp = await client.delete(f"/instances/{inst.instance_id}", params={"force": "true"})
         assert resp.status_code == 202 and resp.json()["termination_requested"] == "immediate"
+        assert resp.json()["lifecycle_state"] == "Terminating:Proceed"
         await settle(controller)
 
         assert controller.ovirt.destroyed == [str(inst.instance_id)]
@@ -232,10 +238,19 @@ def test_delete_on_standby_is_stored_for_the_active_controller(monkeypatch):
             group = await make_group(db)
             inst = await make_instance(db, group)
 
-        resp = await client.delete(f"/instances/{inst.instance_id}")
+        resp = await client.delete(f"/instances/{inst.instance_id}", params={"force": "true"})
         assert resp.status_code == 202 and resp.json()["termination_requested"] == "immediate"
         assert controller._deleting == set()
         assert controller.ovirt.destroyed == []
+
+        # gracefully: the termination notice of the group
+        async with get_db() as db:
+            await crud.update_autoscaling_group(db, group.id, {"termination_notice_seconds": 120})
+        other = await make_instance_of(group)
+        resp = await client.delete(f"/instances/{other.instance_id}")
+        body = resp.json()
+        assert resp.status_code == 202 and body["termination_requested"] == "drain"
+        assert body["lifecycle_state"] == "InService:TerminationNotice" and body["termination_time"]
 
     api(scenario)
 

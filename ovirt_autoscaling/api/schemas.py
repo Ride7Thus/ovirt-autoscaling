@@ -4,7 +4,7 @@ The models of the API v2. Their class names are the schema names of the OpenAPI 
 """
 import uuid
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -114,6 +114,194 @@ class ClusterProfileUpdate(ClusterConfigurationProfileUpdate):
 
 class Instance(InstanceResponse):
     """instance_id is the oVirt VM id; id is the row id (its last 6 characters end the VM name)"""
+
+
+class InstanceProtection(BaseModel):
+    """Like AWS SetInstanceProtection"""
+    protected_from_scale_in: bool
+
+
+class DetachInstance(BaseModel):
+    """Like AWS DetachInstances"""
+    decrement_desired_capacity: bool = Field(
+        default=False, description="Lower desired_capacity by one (409 at min_size); otherwise the group "
+                                   "launches a replacement"
+    )
+
+
+# ---- Lifecycle hooks ----
+
+HookName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9\-_/.]+$")]
+Transition = Literal["autoscaling:EC2_INSTANCE_LAUNCHING", "autoscaling:EC2_INSTANCE_TERMINATING"]
+LifecycleResult = Literal["CONTINUE", "ABANDON"]
+
+
+class LifecycleHookCreate(BaseModel):
+    """
+    Like an AWS lifecycle hook. Instances wait in Pending:Wait (launching: after the VM got its
+    address, before it is in service) or Terminating:Wait (terminating: after the termination
+    notice, before a Kubernetes node is drained and the VM deleted) until the action is
+    completed, or its heartbeat timeout runs out (then default_result applies). ABANDON of a
+    launching action deletes the VM; the group launches another one.
+    """
+    name: HookName
+    transition: Transition
+    default_result: LifecycleResult = "ABANDON"
+    heartbeat_timeout: int = Field(default=3600, ge=30, le=7200, description="Seconds")
+    notification_target_id: Optional[uuid.UUID] = Field(
+        default=None, description="Where the message of an action goes; without one the action is completed "
+                                  "via the API only"
+    )
+    notification_metadata: Optional[str] = Field(default=None, max_length=1023,
+                                                 description="Passed on in the message")
+
+
+class LifecycleHookUpdate(BaseModel):
+    name: Optional[HookName] = None
+    default_result: Optional[LifecycleResult] = None
+    heartbeat_timeout: Optional[int] = Field(default=None, ge=30, le=7200)
+    notification_target_id: Optional[uuid.UUID] = None
+    notification_metadata: Optional[str] = Field(default=None, max_length=1023)
+
+
+class LifecycleHook(LifecycleHookCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    autoscaling_group_id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+
+
+class LifecycleActionResult(BaseModel):
+    result: LifecycleResult
+
+
+class InstanceLifecycleActionResult(LifecycleActionResult):
+    lifecycle_hook_name: Optional[HookName] = Field(
+        default=None, description="Needed when the instance waits for several hooks"
+    )
+
+
+class LifecycleAction(BaseModel):
+    """An action of a lifecycle hook for one instance (its token is only in the message)"""
+    model_config = ConfigDict(from_attributes=True)
+
+    lifecycle_hook_id: Optional[uuid.UUID] = Field(default=None, description="None once the hook was deleted")
+    lifecycle_hook_name: str
+    instance_id: uuid.UUID
+    autoscaling_group_id: uuid.UUID
+    transition: Transition
+    started_at: datetime
+    expires_at: datetime = Field(description="The heartbeat timeout runs out")
+    global_timeout_at: datetime = Field(description="No heartbeat moves expires_at past it")
+    result: Optional[LifecycleResult] = None
+    completed_at: Optional[datetime] = None
+    completed_by: Optional[str] = Field(default=None, description="api, timeout, hook deleted, cancelled, ...")
+    notified_at: Optional[datetime] = None
+
+
+# ---- Notification targets ----
+
+TargetType = Literal["webhook", "sns", "sqs", "amqp"]
+
+
+class NotificationTargetBase(BaseModel):
+    """
+    Where messages go. webhook: url (HTTP POST of the JSON message, signed with the secret,
+    see docs/lifecycle.md); sns: topic_arn and region; sqs: url (the queue URL) and region;
+    amqp: url (amqp[s]://user@host[:port]/[vhost], the password is the secret), exchange
+    ('' or missing: the default exchange) and routing_key. sns / sqs: access_key_id with the
+    secret access key as secret, or none for the default credentials of botocore;
+    endpoint_url for an SNS / SQS compatible service.
+    """
+    name: Annotated[str, Field(min_length=1, max_length=128)]
+    type: TargetType
+    url: Optional[str] = Field(default=None, max_length=2048)
+    topic_arn: Optional[str] = Field(default=None, max_length=1024)
+    region: Optional[str] = Field(default=None, max_length=64)
+    endpoint_url: Optional[str] = Field(default=None, max_length=2048)
+    access_key_id: Optional[str] = Field(default=None, max_length=128)
+    exchange: Optional[str] = Field(default=None, max_length=255)
+    routing_key: Optional[str] = Field(default=None, max_length=255)
+    verify_tls: bool = True
+    ca_file: Optional[str] = Field(default=None, max_length=1024, description="CA bundle on the service host")
+
+
+class NotificationTargetCreate(NotificationTargetBase):
+    secret: Optional[str] = Field(default=None, max_length=4096,
+                                  description="Webhook HMAC key, AWS secret access key or AMQP password; never read back")
+
+
+class NotificationTargetUpdate(BaseModel):
+    """The fields given change; secret: a new one, '' removes it, missing keeps it"""
+    name: Optional[Annotated[str, Field(min_length=1, max_length=128)]] = None
+    url: Optional[str] = Field(default=None, max_length=2048)
+    topic_arn: Optional[str] = Field(default=None, max_length=1024)
+    region: Optional[str] = Field(default=None, max_length=64)
+    endpoint_url: Optional[str] = Field(default=None, max_length=2048)
+    access_key_id: Optional[str] = Field(default=None, max_length=128)
+    exchange: Optional[str] = Field(default=None, max_length=255)
+    routing_key: Optional[str] = Field(default=None, max_length=255)
+    verify_tls: Optional[bool] = None
+    ca_file: Optional[str] = Field(default=None, max_length=1024)
+    secret: Optional[str] = Field(default=None, max_length=4096)
+
+
+class NotificationTarget(NotificationTargetBase):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    secret_set: bool = Field(description="A secret is stored")
+    used_by: list[str] = Field(default_factory=list, description="Lifecycle hooks and groups that send to it")
+    created_at: datetime
+    updated_at: datetime
+
+
+class NotificationTestResult(BaseModel):
+    delivered: bool
+    error: Optional[str] = None
+
+
+# ---- Group notifications ----
+
+NotificationEvent = Literal[
+    "autoscaling:EC2_INSTANCE_LAUNCH", "autoscaling:EC2_INSTANCE_LAUNCH_ERROR",
+    "autoscaling:EC2_INSTANCE_TERMINATE", "autoscaling:EC2_INSTANCE_TERMINATE_ERROR",
+    "autoscaling:EC2_INSTANCE_TERMINATION_WARNING", "autoscaling:EC2_INSTANCE_TERMINATION_WARNING_CANCELLED",
+]
+
+
+class GroupNotificationPut(BaseModel):
+    """Like an AWS notification configuration: the events of the group the target gets"""
+    events: list[NotificationEvent] = Field(min_length=1)
+
+
+class GroupNotification(GroupNotificationPut):
+    model_config = ConfigDict(from_attributes=True)
+
+    autoscaling_group_id: uuid.UUID
+    notification_target_id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---- Scaling activities ----
+
+class Activity(BaseModel):
+    """What the group did, like an AWS scaling activity"""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    autoscaling_group_id: uuid.UUID
+    instance_id: Optional[uuid.UUID] = None
+    activity: Literal["launch", "terminate", "detach"]
+    description: str
+    cause: Optional[str] = None
+    status: Literal["InProgress", "Successful", "Failed", "Cancelled"]
+    status_message: Optional[str] = None
+    started_at: datetime
+    ended_at: Optional[datetime] = None
 
 
 class TokenRequest(BaseModel):

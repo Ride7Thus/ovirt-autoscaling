@@ -16,7 +16,8 @@ import yaml
 from ovirt_autoscaling.db.schemas import LaunchTemplateData
 
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[^\s{}]+)?)\s*\}\}")
-PLACEHOLDERS = ("vm_name", "vm_id", "group")
+# instance_token: lets the VM read its own metadata; api_url: where it reaches the API
+PLACEHOLDERS = ("vm_name", "vm_id", "group", "instance_token", "api_url")
 TAG_PREFIX = "tags."
 # Windows computer names (NetBIOS) have at most 15 characters, and the VM name becomes one
 SYSPREP_NAME_MAX = 15
@@ -96,9 +97,10 @@ def uses_vm_id(script: str | None) -> bool:
 
 
 def render(script: str, *, vm_name: str | None = None, vm_id: str | None = None, group: str | None = None,
-           tags: dict | None = None) -> str:
+           tags: dict | None = None, instance_token: str | None = None, api_url: str | None = None) -> str:
     """Fill in the placeholders whose value is known; a tag the instance does not have is empty"""
-    values = {"vm_name": vm_name, "vm_id": vm_id, "group": group}
+    values = {"vm_name": vm_name, "vm_id": vm_id, "group": group, "instance_token": instance_token,
+              "api_url": api_url}
 
     def value(match):
         key = match.group(1)
@@ -115,7 +117,8 @@ def render(script: str, *, vm_name: str | None = None, vm_id: str | None = None,
 # ---------------------------------------------------------------------------
 
 def build_initialization(template_init: dict | None, version_init: dict | None, *, vm_name: str,
-                         group: str, tags: dict, vm_id: str | None = None) -> dict | None:
+                         group: str, tags: dict, vm_id: str | None = None, instance_token: str | None = None,
+                         api_url: str | None = None) -> dict | None:
     """
     The initialization a new VM is created with, or None for a template without one when the
     version has none either (the VM would get a payload it was not built for).
@@ -133,7 +136,7 @@ def build_initialization(template_init: dict | None, version_init: dict | None, 
     merged["regenerate_ssh_keys"] = merged.get("regenerate_ssh_keys", True)
     if merged.get("custom_script"):
         merged["custom_script"] = render(merged["custom_script"], vm_name=vm_name, vm_id=vm_id, group=group,
-                                         tags=tags)
+                                         tags=tags, instance_token=instance_token, api_url=api_url)
     return merged
 
 
@@ -160,7 +163,7 @@ def check_custom_script(kind: str, script: str) -> None:
         )
     tags = {p[len(TAG_PREFIX):]: "tag" for p in placeholders(script) if p.startswith(TAG_PREFIX)}
     sample = render(script, vm_name="vm-abc123", vm_id="00000000-0000-0000-0000-000000000000", group="group",
-                    tags=tags)
+                    tags=tags, instance_token="token", api_url="https://engine.example/ovirt-autoscaling-api")
     if kind == "cloud_init":
         try:
             loaded = yaml.safe_load(sample)

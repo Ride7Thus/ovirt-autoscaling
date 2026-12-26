@@ -10,9 +10,10 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
+from urllib.parse import urlsplit
 
 import ovirtsdk4 as sdk
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Response, Security, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Response, Security, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import PlainTextResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
@@ -22,21 +23,37 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovirt_autoscaling import __version__, config
 from ovirt_autoscaling.api.schemas import (
+    Activity,
     ClusterProfile,
     ClusterProfileCreate,
     ClusterProfileUpdate,
     DesiredCapacity,
+    DetachInstance,
     Error,
     Group,
     GroupCreate,
+    GroupNotification,
+    GroupNotificationPut,
     GroupUpdate,
     Info,
     Instance,
+    InstanceLifecycleActionResult,
+    InstanceProtection,
     LaunchTemplate,
     LaunchTemplateCreate,
     LaunchTemplateUpdate,
     LaunchTemplateVersion,
     LaunchTemplateVersionCreate,
+    LifecycleAction,
+    LifecycleActionResult,
+    LifecycleHook,
+    LifecycleHookCreate,
+    LifecycleHookUpdate,
+    NotificationTarget,
+    NotificationTargetBase,
+    NotificationTargetCreate,
+    NotificationTargetUpdate,
+    NotificationTestResult,
     Policy,
     PolicyCreate,
     PolicyUpdate,
@@ -48,11 +65,13 @@ from ovirt_autoscaling.auth.authenticator import Authenticator
 from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
 from ovirt_autoscaling.db import crud
+from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
 from ovirt_autoscaling.db.models import ClusterConfigurationProfile, Instance as InstanceRow
 from ovirt_autoscaling.db.schemas import DEFAULT_VERSION, LATEST_VERSION, LaunchTemplateData, check_min_max
 from ovirt_autoscaling.launch import InvalidVersion, check_naming_template, check_version
+from ovirt_autoscaling.notifications import DeliveryError, Target, messages
 
 logging.basicConfig(
     level=config.LOG_LEVEL,
@@ -549,28 +568,32 @@ async def get_instance(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)
 
 
 @v2.delete("/instances/{vm_id}", response_model=Instance, status_code=status.HTTP_202_ACCEPTED, tags=["instances"],
-           responses={**NOT_FOUND, 409: error("decrement_desired_capacity at min_size, or drain outside a group")})
+           responses={**NOT_FOUND, 409: error("decrement_desired_capacity at min_size, or a graceful removal "
+                                              "outside a group")})
 async def delete_instance(
     vm_id: uuid.UUID,
-    drain: bool = False,
+    force: bool = False,
     decrement_desired_capacity: bool = False,
     db: AsyncSession = Depends(get_session)
 ):
     """
-    Remove this instance instead of one the controller would choose. With
-    drain=true&decrement_desired_capacity=true the group is scaled down by exactly this VM.
+    Remove this instance instead of one the controller would choose (like AWS
+    TerminateInstanceInAutoScalingGroup). With decrement_desired_capacity=true the group is
+    scaled down by exactly this VM.
 
-    - drain=true: the instance is taken out of service (a Kubernetes node is cordoned and
-      drained) and deleted once drained; drain=false: the VM is deleted right away
+    - gracefully (force=false): an instance in service gets the termination notice of its group,
+      then the terminating lifecycle hooks run, a Kubernetes node is drained and the VM deleted
+    - force=true: the VM is deleted right away, without notice, hooks and drain
     - decrement_desired_capacity=true: desired_capacity is lowered by one (409 at min_size);
-      otherwise the group creates a replacement
+      otherwise the group launches a replacement
 
-    The request is stored with the instance (termination_requested) and carried out by the
-    active controller. It is never cancelled, also not when the group needs capacity again.
+    The request is stored with the instance (termination_requested: 'drain' or 'immediate') and
+    carried out by the active controller. It is never cancelled, also not when the group needs
+    capacity again. Scale-in protection does not apply.
     """
     try:
         instance = await crud.request_instance_termination(
-            db, vm_id, DRAIN if drain else IMMEDIATE, decrement_desired_capacity
+            db, vm_id, IMMEDIATE if force else DRAIN, decrement_desired_capacity, now=controller.clock()
         )
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
@@ -583,5 +606,316 @@ async def delete_instance(
     return instance
 
 
+@v2.post("/instances/{vm_id}/set-protection", response_model=Instance, tags=["instances"], responses=NOT_FOUND)
+async def set_instance_protection(vm_id: uuid.UUID, payload: InstanceProtection,
+                                  db: AsyncSession = Depends(get_session)):
+    """Like AWS SetInstanceProtection: a protected instance is not chosen for scale in"""
+    instance = await lc.set_protection(db, vm_id, payload.protected_from_scale_in)
+    if not instance:
+        raise not_found("Instance")
+    return instance
+
+
+@v2.post("/instances/{vm_id}/detach", response_model=Instance, tags=["instances"],
+         responses={**NOT_FOUND, 409: error("Not in service, or decrement_desired_capacity at min_size")})
+async def detach_instance(vm_id: uuid.UUID, payload: DetachInstance, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS DetachInstances: the VM keeps running in oVirt but leaves the group (a
+    Kubernetes node is not touched, no lifecycle hooks run). Only an instance in service.
+    Answers the instance as it was.
+    """
+    instance = await crud.get_instance(db, vm_id)
+    if not instance:
+        raise not_found("Instance")
+    group = await crud.get_autoscaling_group(db, instance.autoscaling_group_id) if instance.autoscaling_group_id else None
+    name = await controller._vm_name(instance, group.naming_template) if group else str(vm_id)
+    try:
+        detached = await lc.detach_instance(db, vm_id, payload.decrement_desired_capacity, controller.clock(),
+                                            f"Detaching VM: {name}")
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not detached:
+        raise not_found("Instance")
+    logger.info(f"[{group.name if group else 'unassigned'}:{name}] Detached via the API")
+    return detached
+
+
+@v2.get("/instances/{vm_id}/lifecycle-actions", response_model=list[LifecycleAction], tags=["lifecycle"],
+        responses=NOT_FOUND)
+async def list_instance_lifecycle_actions(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """The lifecycle actions of the instance, open and completed ones of its current transition"""
+    if not await crud.get_instance(db, vm_id):
+        raise not_found("Instance")
+    return await lc.actions_of_instance(db, vm_id)
+
+
+@v2.post("/instances/{vm_id}/complete-lifecycle-action", response_model=LifecycleAction, tags=["lifecycle"],
+         responses={**NOT_FOUND, 409: error("Already completed, or several hooks wait: name one")})
+async def complete_instance_lifecycle_action(vm_id: uuid.UUID, payload: InstanceLifecycleActionResult,
+                                             db: AsyncSession = Depends(get_session)):
+    """Like AWS CompleteLifecycleAction with the instance id instead of the token"""
+    try:
+        action = await lc.complete_instance_action(db, vm_id, payload.lifecycle_hook_name, payload.result,
+                                                   controller.clock())
+    except LookupError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    controller.on_lifecycle_action_completed()
+    return action
+
+
+# ---- Lifecycle actions by their token (no SSO token: the action token is the permission) ----
+
+lifecycle_public = APIRouter(prefix="/v2/lifecycle-actions", tags=["lifecycle"])
+ACTION_ERRORS = {404: error("No such lifecycle action"), 409: error("The action is completed"),
+                 422: ERRORS[422]}
+
+
+@lifecycle_public.post("/{token}/complete", response_model=LifecycleAction, responses=ACTION_ERRORS)
+async def complete_lifecycle_action(token: str, payload: LifecycleActionResult,
+                                    db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS CompleteLifecycleAction: CONTINUE or ABANDON. The token comes in the message of
+    the action (LifecycleActionToken, CompleteUrl); it permits nothing else.
+    """
+    try:
+        action = await lc.complete_action(db, token, payload.result, controller.clock())
+    except LookupError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    controller.on_lifecycle_action_completed()
+    return action
+
+
+@lifecycle_public.post("/{token}/heartbeat", response_model=LifecycleAction, responses=ACTION_ERRORS)
+async def record_lifecycle_action_heartbeat(token: str, db: AsyncSession = Depends(get_session)):
+    """Like AWS RecordLifecycleActionHeartbeat: the heartbeat timeout starts again"""
+    try:
+        return await lc.heartbeat(db, token, controller.clock())
+    except LookupError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+
+
+# ---- Lifecycle hooks ----
+
+async def check_target_exists(db: AsyncSession, target_id: uuid.UUID | None) -> None:
+    if target_id is not None and not await lc.get_target(db, target_id):
+        raise unprocessable(f"Notification target {target_id} does not exist")
+
+
+def send_hook_test(group, hook, target_row) -> None:
+    """Like AWS: a new hook's target gets TEST_NOTIFICATION"""
+    if target_row is None:
+        return
+    message = messages.test_notification(controller.clock(), group_name=group.name, group_id=group.id,
+                                         hook_name=hook.name)
+    controller.dispatcher.send(Target.of(target_row), message, group=group.name)
+
+
+@v2.get("/groups/{group_id}/lifecycle-hooks", response_model=list[LifecycleHook], tags=["lifecycle"],
+        responses=NOT_FOUND)
+async def list_lifecycle_hooks(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    await existing_group(db, group_id)
+    return await lc.list_hooks(db, group_id)
+
+
+@v2.post("/groups/{group_id}/lifecycle-hooks", response_model=LifecycleHook, status_code=status.HTTP_201_CREATED,
+         tags=["lifecycle"], responses={**NOT_FOUND, 409: error("The group has a hook of that name")})
+async def create_lifecycle_hook(group_id: uuid.UUID, payload: LifecycleHookCreate,
+                                db: AsyncSession = Depends(get_session)):
+    """Applies to the transitions that start from now on; its target gets TEST_NOTIFICATION"""
+    group = await existing_group(db, group_id)
+    await check_target_exists(db, payload.notification_target_id)
+    try:
+        hook = await lc.create_hook(db, group_id, payload.model_dump())
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    target = await lc.get_target(db, hook.notification_target_id) if hook.notification_target_id else None
+    send_hook_test(group, hook, target)
+    return hook
+
+
+@v2.get("/lifecycle-hooks/{hook_id}", response_model=LifecycleHook, tags=["lifecycle"], responses=NOT_FOUND)
+async def get_lifecycle_hook(hook_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    hook = await lc.get_hook(db, hook_id)
+    if not hook:
+        raise not_found("Lifecycle hook")
+    return hook
+
+
+@v2.patch("/lifecycle-hooks/{hook_id}", response_model=LifecycleHook, tags=["lifecycle"],
+          responses={**NOT_FOUND, 409: error("The group has a hook of that name")})
+async def update_lifecycle_hook(hook_id: uuid.UUID, payload: LifecycleHookUpdate,
+                                db: AsyncSession = Depends(get_session)):
+    """The fields given change (notification_target_id / notification_metadata: null removes them)"""
+    changes = payload.model_dump(exclude_unset=True)
+    for key in ("name", "default_result", "heartbeat_timeout"):
+        if changes.get(key, "") is None:
+            del changes[key]
+    await check_target_exists(db, changes.get("notification_target_id"))
+    try:
+        hook = await lc.update_hook(db, hook_id, changes)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not hook:
+        raise not_found("Lifecycle hook")
+    return hook
+
+
+@v2.delete("/lifecycle-hooks/{hook_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["lifecycle"],
+           responses=NOT_FOUND)
+async def delete_lifecycle_hook(hook_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """Its open actions are completed first: launching ones with ABANDON, terminating ones with CONTINUE"""
+    if not await lc.delete_hook(db, hook_id, controller.clock()):
+        raise not_found("Lifecycle hook")
+    controller.on_lifecycle_action_completed()
+
+
+# ---- Notification targets ----
+
+def check_target(values: dict) -> None:
+    """The fields a target of its type needs; 422 otherwise"""
+    kind, url = values["type"], values.get("url") or ""
+    scheme = urlsplit(url).scheme
+    if kind in ("webhook", "sqs") and scheme not in ("http", "https"):
+        raise unprocessable(f"A {kind} target needs an http(s) url")
+    if kind in ("sns", "sqs") and not values.get("region"):
+        raise unprocessable(f"A {kind} target needs a region")
+    if kind == "sns" and not values.get("topic_arn"):
+        raise unprocessable("An sns target needs topic_arn")
+    if kind == "amqp":
+        if scheme not in ("amqp", "amqps"):
+            raise unprocessable("An amqp target needs an amqp:// or amqps:// url")
+        if urlsplit(url).password:
+            raise unprocessable("Give the AMQP password as secret, not in the url")
+
+
+async def target_out(db: AsyncSession, row) -> NotificationTarget:
+    fields = {name: getattr(row, name) for name in NotificationTarget.model_fields if hasattr(row, name)}
+    return NotificationTarget(**fields, secret_set=bool(row.secret), used_by=await lc.target_users(db, row.id))
+
+
+async def existing_target(db: AsyncSession, target_id: uuid.UUID):
+    target = await lc.get_target(db, target_id)
+    if target is None:
+        raise not_found("Notification target")
+    return target
+
+
+@v2.get("/notification-targets", response_model=list[NotificationTarget], tags=["notifications"])
+async def list_notification_targets(db: AsyncSession = Depends(get_session)):
+    return [await target_out(db, row) for row in await lc.list_targets(db)]
+
+
+@v2.post("/notification-targets", response_model=NotificationTarget, status_code=status.HTTP_201_CREATED,
+         tags=["notifications"], responses={409: error("The name is taken")})
+async def create_notification_target(payload: NotificationTargetCreate, db: AsyncSession = Depends(get_session)):
+    values = payload.model_dump()
+    check_target(values)
+    try:
+        return await target_out(db, await lc.create_target(db, values))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+
+
+@v2.get("/notification-targets/{target_id}", response_model=NotificationTarget, tags=["notifications"],
+        responses=NOT_FOUND)
+async def get_notification_target(target_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    return await target_out(db, await existing_target(db, target_id))
+
+
+@v2.patch("/notification-targets/{target_id}", response_model=NotificationTarget, tags=["notifications"],
+          responses={**NOT_FOUND, 409: error("The name is taken")})
+async def update_notification_target(target_id: uuid.UUID, payload: NotificationTargetUpdate,
+                                     db: AsyncSession = Depends(get_session)):
+    current = await existing_target(db, target_id)
+    changes = payload.model_dump(exclude_unset=True)
+    values = {key: getattr(current, key) for key in NotificationTargetBase.model_fields}
+    values.update({key: value for key, value in changes.items() if key != "secret"
+                   and (value is not None or key not in ("name", "verify_tls"))})
+    values["secret"] = changes.get("secret")
+    check_target(values)
+    try:
+        target = await lc.update_target(db, target_id, values)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not target:
+        raise not_found("Notification target")
+    return await target_out(db, target)
+
+
+@v2.delete("/notification-targets/{target_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["notifications"],
+           responses={**NOT_FOUND, 409: error("A lifecycle hook or a group sends to it")})
+async def delete_notification_target(target_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    try:
+        target = await lc.delete_target(db, target_id)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not target:
+        raise not_found("Notification target")
+
+
+@v2.post("/notification-targets/{target_id}/test", response_model=NotificationTestResult, tags=["notifications"],
+         responses=NOT_FOUND)
+async def test_notification_target(target_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """Deliver TEST_NOTIFICATION now, once, and tell whether the target accepted it"""
+    target = Target.of(await existing_target(db, target_id))
+    await db.commit()
+    try:
+        await controller.dispatcher.deliver(target, messages.test_notification(controller.clock(),
+                                                                               target_name=target.name))
+    except DeliveryError as e:
+        return NotificationTestResult(delivered=False, error=str(e))
+    return NotificationTestResult(delivered=True)
+
+
+# ---- Notifications of groups ----
+
+@v2.get("/groups/{group_id}/notifications", response_model=list[GroupNotification], tags=["notifications"],
+        responses=NOT_FOUND)
+async def list_group_notifications(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    await existing_group(db, group_id)
+    return await lc.list_group_notifications(db, group_id)
+
+
+@v2.put("/groups/{group_id}/notifications/{target_id}", response_model=GroupNotification, tags=["notifications"],
+        responses=NOT_FOUND)
+async def put_group_notification(group_id: uuid.UUID, target_id: uuid.UUID, payload: GroupNotificationPut,
+                                 db: AsyncSession = Depends(get_session)):
+    """Like AWS PutNotificationConfiguration: the events go to the target, which gets TEST_NOTIFICATION"""
+    group = await existing_group(db, group_id)
+    target = await existing_target(db, target_id)
+    try:
+        row = await lc.put_group_notification(db, group_id, target_id, sorted(set(payload.events)))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    controller.dispatcher.send(Target.of(target), messages.test_notification(
+        controller.clock(), group_name=group.name, group_id=group.id), group=group.name)
+    return row
+
+
+@v2.delete("/groups/{group_id}/notifications/{target_id}", status_code=status.HTTP_204_NO_CONTENT,
+           tags=["notifications"], responses=NOT_FOUND)
+async def delete_group_notification(group_id: uuid.UUID, target_id: uuid.UUID,
+                                    db: AsyncSession = Depends(get_session)):
+    if not await lc.delete_group_notification(db, group_id, target_id):
+        raise not_found("Notification")
+
+
+# ---- Scaling activities ----
+
+@v2.get("/groups/{group_id}/activities", response_model=list[Activity], tags=["groups"], responses=NOT_FOUND)
+async def list_activities(group_id: uuid.UUID, limit: int = Query(default=100, ge=1, le=1000),
+                          db: AsyncSession = Depends(get_session)):
+    """The newest first; kept [CONTROLLER] activity-retention-days"""
+    await existing_group(db, group_id)
+    return await lc.list_activities(db, group_id, limit)
+
+
 app.include_router(public)
+app.include_router(lifecycle_public)
 app.include_router(v2, responses=ERRORS)

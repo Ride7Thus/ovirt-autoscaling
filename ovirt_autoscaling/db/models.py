@@ -1,6 +1,8 @@
 import uuid
 
-from sqlalchemy import JSON, Boolean, Column, ForeignKey, Integer, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Column, ForeignKey, Index, Integer, Text, UniqueConstraint
+from sqlalchemy import false as sa_false
+from sqlalchemy import true as sa_true
 from sqlalchemy.orm import relationship
 
 from ovirt_autoscaling.db.database import Base
@@ -132,6 +134,9 @@ class AutoScalingGroup(Base):
     max_size = Column(Integer, nullable=False)
     desired_capacity = Column(Integer, nullable=False)
     naming_template = Column(Str(), nullable=False)
+    # Seconds between the termination warning and the start of the termination (0: no warning)
+    termination_notice_seconds = Column(Integer, nullable=False, default=120, server_default="120")
+    new_instances_protected_from_scale_in = Column(Boolean, nullable=False, default=False, server_default=sa_false())
     created_at = created_at()
     updated_at = updated_at()
 
@@ -179,9 +184,120 @@ class Instance(Base):
     # instances cannot be deleted, see crud.delete_launch_template_version)
     launch_template_id = Column(Uuid, nullable=True)
     launch_template_version = Column(Integer, nullable=True)
+    # AWS lifecycle state (lifecycle.py); status keeps 'failed' / 'terminating' for the controller
+    lifecycle_state = Column(Str(), nullable=False, default="Pending", server_default="Pending")
+    # When the termination starts (InService:TerminationNotice)
+    termination_time = Column(UtcDateTime(), nullable=True)
+    protected_from_scale_in = Column(Boolean, nullable=False, default=False, server_default=sa_false())
+    # Lets the VM read its own metadata ({{ instance_token }}); never shown by the API
+    instance_token = Column(Str(), nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")
+
+
+class NotificationTarget(Base):
+    """Where messages go: a webhook, an SNS topic, an SQS queue or an AMQP exchange"""
+    __tablename__ = "notification_target"
+    __table_args__ = (UniqueConstraint("name", name="uq_notification_target_name"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    name = Column(Str(), nullable=False)
+    type = Column(Str(), nullable=False)
+    # webhook URL, SQS queue URL or AMQP URL (without the password)
+    url = Column(Text, nullable=True)
+    topic_arn = Column(Text, nullable=True)
+    region = Column(Str(), nullable=True)
+    endpoint_url = Column(Text, nullable=True)
+    access_key_id = Column(Str(), nullable=True)
+    exchange = Column(Str(), nullable=True)
+    routing_key = Column(Str(), nullable=True)
+    verify_tls = Column(Boolean, nullable=False, default=True, server_default=sa_true())
+    ca_file = Column(Text, nullable=True)
+    # HMAC key of a webhook, AWS secret access key or AMQP password: written, never read back
+    secret = Column(Text, nullable=True)
+    created_at = created_at()
+    updated_at = updated_at()
+
+
+class LifecycleHook(Base):
+    """Like an AWS lifecycle hook: instances wait in Pending:Wait / Terminating:Wait for its action"""
+    __tablename__ = "lifecycle_hook"
+    __table_args__ = (UniqueConstraint("autoscaling_group_id", "name", name="uq_lifecycle_hook_name"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    autoscaling_group_id = Column(Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), nullable=False)
+    name = Column(Str(), nullable=False)
+    transition = Column(Str(), nullable=False)
+    default_result = Column(Str(), nullable=False, default="ABANDON")
+    heartbeat_timeout = Column(Integer, nullable=False, default=3600)
+    notification_target_id = Column(
+        Uuid, ForeignKey("notification_target.id", name="fk_lifecycle_hook_target"), nullable=True
+    )
+    notification_metadata = Column(Text, nullable=True)
+    created_at = created_at()
+    updated_at = updated_at()
+
+
+class LifecycleAction(Base):
+    """One hook of one instance's transition; the token is what may complete it"""
+    __tablename__ = "lifecycle_action"
+    __table_args__ = (UniqueConstraint("token", name="uq_lifecycle_action_token"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    token = Column(Str(), nullable=False)
+    # A deleted hook completes its actions first; they stay until their transition ends
+    lifecycle_hook_id = Column(Uuid, ForeignKey("lifecycle_hook.id", ondelete="SET NULL"), nullable=True)
+    lifecycle_hook_name = Column(Str(), nullable=False)
+    # the oVirt VM id, like Instance.instance_id
+    instance_id = Column(Uuid, nullable=False, index=True)
+    autoscaling_group_id = Column(Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), nullable=False)
+    transition = Column(Str(), nullable=False)
+    started_at = Column(UtcDateTime(), nullable=False)
+    # the heartbeat timeout runs out at expires_at; no heartbeat moves it past global_timeout_at
+    expires_at = Column(UtcDateTime(), nullable=False)
+    global_timeout_at = Column(UtcDateTime(), nullable=False)
+    # CONTINUE / ABANDON once completed; completed_by: api, timeout or the controller (cancelled)
+    result = Column(Str(), nullable=True)
+    completed_at = Column(UtcDateTime(), nullable=True)
+    completed_by = Column(Str(), nullable=True)
+    # the message reached the target (resent after a restart otherwise)
+    notified_at = Column(UtcDateTime(), nullable=True)
+
+    lifecycle_hook = relationship("LifecycleHook")
+
+
+class GroupNotification(Base):
+    """Like an AWS notification configuration: the events of a group a target gets"""
+    __tablename__ = "group_notification"
+
+    autoscaling_group_id = Column(
+        Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), primary_key=True, nullable=False
+    )
+    notification_target_id = Column(
+        Uuid, ForeignKey("notification_target.id", name="fk_group_notification_target"), primary_key=True,
+        nullable=False
+    )
+    events = Column(JSON, nullable=False, default=list)
+    created_at = created_at()
+    updated_at = updated_at()
+
+
+class ScalingActivity(Base):
+    """What the group did to its instances (launch, termination, ...), like AWS scaling activities"""
+    __tablename__ = "scaling_activity"
+    __table_args__ = (Index("ix_scaling_activity_group_started", "autoscaling_group_id", "started_at"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    autoscaling_group_id = Column(Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), nullable=False)
+    instance_id = Column(Uuid, nullable=True)
+    activity = Column(Str(), nullable=False)
+    description = Column(Text, nullable=False)
+    cause = Column(Text, nullable=True)
+    status = Column(Str(), nullable=False)
+    status_message = Column(Text, nullable=True)
+    started_at = Column(UtcDateTime(), nullable=False)
+    ended_at = Column(UtcDateTime(), nullable=True)
 
 
 class AutoScalingTimer(Base):

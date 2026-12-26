@@ -100,7 +100,7 @@ def test_init_kind_follows_the_os_type(os_type, kind):
     ("cloud_init", "", None),
     ("cloud_init", "packages: [nginx\n", "not valid YAML"),
     ("cloud_init", "#!/bin/sh\necho hi\n", "YAML mapping"),
-    ("cloud_init", "x: {{ instance_token }}\n", "unknown placeholder(s) instance_token"),
+    ("cloud_init", "x: {{ admin_password }}\n", "unknown placeholder(s) admin_password"),
     ("ignition", '{"ignition": {"version": "3.1.0"}, "passwd": {"users": [{"name": "{{ group }}"}]}}', None),
     ("ignition", '{"ignition": {"version": "3.1.0"}', "not valid JSON"),
     ("ignition", '{"storage": {"files": [{"path": "/etc/hostname", "contents": {"source": "data:,x"}}]}}',

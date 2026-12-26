@@ -9,8 +9,12 @@ background controller that keeps every group at the capacity it needs.
 - **Controller** (`ovirt_autoscaling/controller`): every `[CONTROLLER] interval` seconds it
   reconciles every group (only one controller per database is active, see *Leader lease*).
 
-Version 2.0 is being reworked: lifecycle hooks and notifications, instance refresh and load
-balancers of ovirt-provider-ovn are still to come.
+- **Lifecycle** ([docs/lifecycle.md](docs/lifecycle.md)): lifecycle hooks, notifications to
+  webhooks, SNS, SQS and AMQP, the termination notice before a VM is removed, scale-in
+  protection, detaching, the activity journal of a group.
+
+Version 2.0 is being reworked: instance refresh and load balancers of ovirt-provider-ovn are
+still to come.
 
 ## How a group is scaled
 
@@ -72,10 +76,13 @@ shrinks; an instance without data counts as fully loaded.
 
 ### Removing instances
 
-Removing an instance is a two-phase drain: the instance with the lowest load is taken out of
-service and marked `terminating`, and it is deleted in a later cycle once drained. A
-Kubernetes node is cordoned and its pods are evicted first (see below); other instances are
-deleted in the next cycle.
+Removing an instance takes several cycles. The candidate (never one protected from scale in;
+an instance of an older launch template version first, then the lowest load) gets the
+termination notice of the group (`termination_notice_seconds`, default 120): it no longer
+counts, but the VM works until `termination_time`, and the removal is cancelled if the group
+needs the capacity again meanwhile. Then the terminating lifecycle hooks run, a Kubernetes node
+is cordoned and its pods are evicted (see below), and the VM is deleted. See
+[docs/lifecycle.md](docs/lifecycle.md).
 
 ### New instances
 
@@ -93,7 +100,8 @@ version says otherwise. A template without initialization gets none, unless the 
 Before the first start the VM gets what needs it to exist: the vNIC profiles, the affinity
 groups and labels, the initialization again when `custom_script` uses `{{ vm_id }}`, and the boot
 disk grown to `disk_size_gb`. Then the VM is started; once the guest agent reports an IP
-address the instance is in service. Any failure marks it `failed`; the watchdog removes failed
+address the launching lifecycle hooks run, and the instance is in service once they are
+completed (at once without hooks). Any failure marks it `failed`; the watchdog removes failed
 instances and the group gets a replacement. After a restart, instances that were still starting
 are resumed with the version they were created with.
 
@@ -119,7 +127,8 @@ former `template_id`, `vm_cpu` and `vm_ram`.
 
 `custom_script` is what the OS of the template reads: cloud-config YAML for cloud-init, an
 ignition config (JSON) for CoreOS-like OS types, a sysprep answer file (XML) for Windows. It may
-use `{{ vm_name }}`, `{{ vm_id }}`, `{{ group }}` and `{{ tags.<key> }}`. A new version is
+use `{{ vm_name }}`, `{{ vm_id }}`, `{{ group }}`, `{{ tags.<key> }}`, `{{ instance_token }}`
+and `{{ api_url }}` (see [docs/lifecycle.md](docs/lifecycle.md#instance-token)). A new version is
 checked before it is stored: the engine objects it names exist, the script parses (with the
 placeholders filled in), an ignition config does not write `/etc/hostname` (the engine writes
 the VM name there), `disk_size_gb` is not below the template's boot disk. A static address in
@@ -229,6 +238,7 @@ url = http://prometheus.example.com:9090
 | `DATABASE` | `schema` | — | PostgreSQL only: schema of the tables (`ovirt_autoscaling` in the engine database) |
 | `API` | `host` / `port` | `127.0.0.1` / `8098` | API listen address (behind the engine's Apache) |
 | `API` | `root-path` | — | Path prefix of the proxy, for the links of `/docs`; `auto.conf` sets `/ovirt-autoscaling-api` |
+| `API` | `public-url` | `https://<host of [OVIRT] url>/ovirt-autoscaling-api` | The API as VMs and notification receivers reach it: `CompleteUrl` of lifecycle actions, `{{ api_url }}` |
 | `API` | `reload` | `false` | uvicorn auto-reload (development only) |
 | `LOGGING` | `level` | `INFO` | |
 | `AUTH` | `auth-plugin` | `role` | Who may use the API: `role`, `group` or `username` (see *Authentication*) |
@@ -266,6 +276,8 @@ url = http://prometheus.example.com:9090
 | `CONTROLLER` | `notification-throttle-seconds` | `3600` | Repeated warnings (limit reached, ...) go to oVirt events at most this often |
 | `CONTROLLER` | `leader-lease-ttl` | `0` | Seconds the leader lease lasts without renewal; `0`: 3 × `interval` |
 | `CONTROLLER` | `thread-pool-size` | `32` | Threads for other synchronous calls (DNS resolution, ...) |
+| `CONTROLLER` | `activity-retention-days` | `42` | Activities of the groups older than this are deleted |
+| `NOTIFICATIONS` | `timeout` / `retries` | `10` / `5` | Seconds per delivery attempt / further attempts after a failed one (see [docs/lifecycle.md](docs/lifecycle.md#delivery)) |
 
 ## Running
 
@@ -397,6 +409,15 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/launch-templates`, `/v2/launch-templates/{id}` | `GET`, `POST` (with version 1); `GET`, `PATCH` (`name`, `description`, `default_version`), `DELETE` (409 while a group uses it) |
 | `/v2/launch-templates/{id}/versions`, `.../versions/{version}` | `GET` (newest first), `POST` (`source_version` + the fields that change); `GET` (number, `$Default`, `$Latest`), `DELETE` (409 for the default and the latest version and for one a group or an instance uses) |
 | `/v2/instances?autoscaling_group_id=`, `/v2/instances/{vm_id}` | `GET`; `GET`, `DELETE`, see below |
+| `/v2/instances/{vm_id}/set-protection`, `.../detach` | `POST`: scale-in protection; take the instance out of its group, the VM keeps running |
+| `/v2/instances/{vm_id}/lifecycle-actions`, `.../complete-lifecycle-action` | `GET`; `POST` |
+| `/v2/groups/{id}/lifecycle-hooks`, `/v2/lifecycle-hooks/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
+| `/v2/lifecycle-actions/{token}/complete`, `.../heartbeat` | `POST`, with the token of the action instead of an SSO token |
+| `/v2/notification-targets`, `/v2/notification-targets/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while used); `POST` |
+| `/v2/groups/{id}/notifications`, `.../notifications/{target_id}` | `GET`; `PUT`, `DELETE` |
+| `/v2/groups/{id}/activities?limit=` | `GET`, newest first |
+
+Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycle.md).
 
 - Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
 - Policies: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
@@ -412,7 +433,7 @@ The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 
 ### Authentication
 
-Every `/v2` path but `/v2/tokens` needs an SSO token of the engine, as
+Every `/v2` path but `/v2/tokens` and `/v2/lifecycle-actions/{token}/...` needs an SSO token of the engine, as
 `Authorization: Bearer <token>` or `X-Auth-Token: <token>`; without one the answer is 401, for
 a user `[AUTH] auth-plugin` does not allow 403. `/healthz` and `/metrics` are open.
 
@@ -456,8 +477,11 @@ controller creates or drains instances to match within a cycle.
 
 | Query parameter | `true` | `false` (default) |
 |---|---|---|
-| `drain` | the instance is taken out of service and deleted once drained (a Kubernetes node: cordoned, pods evicted) | the VM is deleted right away |
+| `force` | the VM is deleted right away: no termination notice, no lifecycle hooks, no drain | the whole path: termination notice, terminating hooks, drain (a Kubernetes node: cordoned, pods evicted), then deletion |
 | `decrement_desired_capacity` | `desired_capacity` is lowered by one, the group shrinks (409 at `min_size`) | the group creates a replacement |
+
+The protection from scale in does not stop it. `POST /v2/instances/{vm_id}/detach` keeps the VM
+running instead (see [docs/lifecycle.md](docs/lifecycle.md#removing-and-detaching-an-instance)).
 
 To scale a group down by a VM of your choice (the VM `<naming_template>-abc123` is the
 instance whose `id` ends with `abc123`):
@@ -465,7 +489,7 @@ instance whose `id` ends with `abc123`):
 ```bash
 AUTH="Authorization: Bearer $TOKEN"
 VM_ID=$(curl -s -H "$AUTH" "$URL/v2/instances" | jq -r '.[] | select(.id | endswith("abc123")) | .instance_id')
-curl -X DELETE -H "$AUTH" "$URL/v2/instances/$VM_ID?drain=true&decrement_desired_capacity=true"
+curl -X DELETE -H "$AUTH" "$URL/v2/instances/$VM_ID?decrement_desired_capacity=true"
 ```
 
 The request is stored with the instance (`termination_requested`), so it does not matter
@@ -491,6 +515,16 @@ docker run -d --rm -p 53306:3306 -e MARIADB_ROOT_PASSWORD=test -e MARIADB_DATABA
 TEST_DATABASE_URL=mariadb://root:test@127.0.0.1:53306/test .venv/bin/pytest
 
 TEST_DATABASE_URL=sqlite:////tmp/ovirt-autoscaling-test.db .venv/bin/pytest
+```
+
+The channels of notifications are tested against LocalStack (SNS, SQS) and RabbitMQ when their
+URLs are given (CI starts both); a webhook receiver in the tests checks the signature:
+
+```bash
+docker run -d --rm -p 54566:4566 localstack/localstack:4
+docker run -d --rm -p 55672:5672 rabbitmq:4
+LOCALSTACK_URL=http://localhost:54566 RABBITMQ_URL=amqp://guest@localhost:55672/ \
+  .venv/bin/pytest tests/test_notifications.py
 ```
 
 After a change of the API, regenerate the contract (CI and a test check it is up to date):

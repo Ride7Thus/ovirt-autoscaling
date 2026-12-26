@@ -6,11 +6,12 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from ovirt_autoscaling import config
+from ovirt_autoscaling import config, lifecycle
 from ovirt_autoscaling.controller import policy
+from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import (
     acquire_lease,
     cancel_instance_drain,
@@ -32,9 +33,12 @@ from ovirt_autoscaling.db.crud import (
     list_autoscaling_groups,
     list_instances,
     mark_instance_draining,
+    mark_instance_in_service,
     release_lease,
+    request_instance_termination,
     resolve_launch_template_version,
     set_instance_status,
+    set_lifecycle_state,
     update_autoscaling_group,
     update_instance,
 )
@@ -43,6 +47,7 @@ from ovirt_autoscaling.k8s import KubernetesClient, is_ready, share_after_remova
 from ovirt_autoscaling.launch import LaunchSpec, build_initialization, instance_tags, uses_vm_id
 from ovirt_autoscaling.metrics.service import MetricsAnalyzer
 from ovirt_autoscaling.events import Notifier
+from ovirt_autoscaling.notifications import Dispatcher, Target, messages
 from ovirt_autoscaling.ovirt import OVirtClient, VmNotFound, new_instance_name, vm_status
 
 logger = logging.getLogger(__name__)
@@ -102,11 +107,15 @@ class GroupInfo:
     # The launch template version new VMs are created with (resumed ones: the one they were created with)
     launch: LaunchSpec | None = None
     tags: dict = field(default_factory=dict)
+    protect_new: bool = False
+    # Why instances are launched (scaling activity)
+    cause: str | None = None
 
     @classmethod
     def of(cls, group, launch: LaunchSpec | None = None) -> "GroupInfo":
         tags = instance_tags(launch.tags if launch else None, group.tags)
-        return cls(str(group.id), group.name, group.naming_template, bool(group.kubernetes_node), launch, tags)
+        return cls(str(group.id), group.name, group.naming_template, bool(group.kubernetes_node), launch, tags,
+                   bool(getattr(group, "new_instances_protected_from_scale_in", False)))
 
 
 class ScalingController:
@@ -124,6 +133,11 @@ class ScalingController:
         self.k8s = KubernetesClient()
         self.metrics = MetricsAnalyzer(kubernetes=self.k8s)
         self.notifier = Notifier(self.ovirt, origin="Scaling Controller")
+        # lifecycle hook messages and group notifications
+        self.dispatcher = Dispatcher()
+        # the clock of termination notices, lifecycle actions and activities (tests move it)
+        self.clock = lambda: datetime.now(timezone.utc)
+        self._terminate_errors: set[str] = set()                   # TERMINATE_ERROR sent once per VM
 
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
         self._deleting: set[str] = set()                           # oVirt ids being deleted
@@ -169,6 +183,8 @@ class ScalingController:
             await asyncio.wait(list(self._critical), timeout=30)
         await self._cancel_background_work()
         await self.notifier.drain()
+        await self.dispatcher.drain()
+        await self.dispatcher.close()
         await self.metrics.close()
         await self.k8s.close()
         await self._release_leadership()
@@ -276,10 +292,12 @@ class ScalingController:
                 if await self._ensure_leader():
                     if not recovered:
                         await self.recover_inflight_instances()
+                        await self.resend_lifecycle_messages()
                         recovered = True
 
                     await self._schedule_groups()
                     await self._schedule_requested_terminations()
+                    self._spawn_once("lifecycle", self.process_lifecycle_actions)
 
                     if loop.time() >= next_cleanup:
                         self._spawn_once("cleanup:orphans", self.cleanup_orphaned_instances)
@@ -287,6 +305,7 @@ class ScalingController:
 
                     if loop.time() >= next_watchdog:
                         self._spawn_once("cleanup:failed", self.cleanup_failed_instances)
+                        self._spawn_once("cleanup:activities", self.purge_activities)
                         next_watchdog = loop.time() + config.WATCHDOG_INTERVAL
                 else:
                     recovered = False
@@ -635,7 +654,11 @@ class ScalingController:
             return 0
         self.notifier.reset(f"{group.id}:launch")
 
-        info = GroupInfo.of(group, launch)
+        serving = state.serving_count
+        info = replace(GroupInfo.of(group, launch), cause=(
+            f"An instance was started in response to a difference between desired and actual capacity, "
+            f"increasing the capacity from {serving} to {serving + count} (desired {group.desired_capacity})"
+        ))
         self._creating[info.id] += count
         for task_num in range(1, count + 1):
             self._spawn(self._create_instance(info, task_num), name=f"create:{group.name}")
@@ -647,18 +670,20 @@ class ScalingController:
         # The DB id is chosen first, so the VM gets its final name right away (no rename)
         db_id = uuid.uuid4()
         name = new_instance_name(info.naming_template, db_id)
+        token = lc.new_token()
 
         # "VM created -> row written" is not interrupted by cancellation (shutdown, lost
         # leadership): a VM without a DB row would never be cleaned up
-        creation = asyncio.ensure_future(self._create_vm_with_row(info, db_id, name, task_num))
+        creation = asyncio.ensure_future(self._create_vm_with_row(info, db_id, name, task_num, token))
         self._critical.add(creation)
         creation.add_done_callback(self._critical.discard)
         ovirt_id = await asyncio.shield(creation)
 
         if ovirt_id is not None:
-            await self._bring_up(info, ovirt_id, name, resume=False)
+            await self._bring_up(info, ovirt_id, name, resume=False, token=token)
 
-    async def _create_vm_with_row(self, info: GroupInfo, db_id: uuid.UUID, name: str, task_num: int) -> str | None:
+    async def _create_vm_with_row(self, info: GroupInfo, db_id: uuid.UUID, name: str, task_num: int,
+                                  token: str | None = None) -> str | None:
         """Returns the oVirt id, or None when nothing was created"""
         ctx = f"[{info.name}:{name}]"
         ovirt_id = None
@@ -666,7 +691,8 @@ class ScalingController:
         try:
             specs = await self.ovirt.get_template_specs(launch.template_id)
             initialization = build_initialization(specs.get("init"), launch.initialization, vm_name=name,
-                                                  group=info.name, tags=info.tags)
+                                                  group=info.name, tags=info.tags, instance_token=token,
+                                                  api_url=config.public_api_url())
             logger.info(f"{ctx} Task #{task_num}: creating VM (launch template version {launch.version_number})")
             vm = await self.ovirt.create_vm(name, launch, initialization)
             ovirt_id = str(vm.id)
@@ -680,9 +706,14 @@ class ScalingController:
                         "provisioned": False,
                         "launch_template_id": launch.launch_template_id,
                         "launch_template_version": launch.version_number,
+                        "lifecycle_state": lifecycle.PENDING,
+                        "protected_from_scale_in": info.protect_new,
+                        "instance_token": token,
                     },
                     id=db_id
                 )
+                await lc.add_activity(db, info.id, lifecycle.ACTIVITY_LAUNCH, f"Launching a new VM: {name}",
+                                      self.clock(), instance_id=ovirt_id, cause=info.cause)
             self.actions[(info.name, "instance_created")] += 1
             return ovirt_id
         except Exception as e:
@@ -693,23 +724,27 @@ class ScalingController:
                     await self.ovirt.destroy_vm(ovirt_id, ctx)
                 except Exception as destroy_error:
                     logger.error(f"{ctx} Could not remove VM without DB row, remove it manually: {destroy_error}")
+            await self._record_activity(info.id, info.name, lifecycle.ACTIVITY_LAUNCH, f"Launching a new VM: {name}",
+                                        None, name, cause=info.cause, status=lifecycle.FAILED,
+                                        status_message=str(e), event=lifecycle.LAUNCH_ERROR)
             return None
         finally:
             self._creating[info.id] -= 1
 
-    async def _bring_up(self, info: GroupInfo, ovirt_id: str, name: str, resume: bool):
+    async def _bring_up(self, info: GroupInfo, ovirt_id: str, name: str, resume: bool, token: str | None = None):
         """
-        Start the VM and wait for its IP, then the instance is in service.
-        Every failure marks the instance 'failed', so the watchdog replaces it.
+        Start the VM and wait for its IP, then the launching lifecycle hooks run (Pending:Wait)
+        or the instance is in service. Every failure marks the instance 'failed', so the
+        watchdog replaces it.
         """
         ctx = f"[{info.name}:{name}]"
         try:
             if not await self.ovirt.wait_until_created(ovirt_id, ctx):
-                await self._mark_failed(ovirt_id, ctx, "VM did not become ready")
+                await self._mark_failed(ovirt_id, ctx, "VM did not become ready", info, name)
                 return
 
             if info.launch is not None:
-                await self._prepare(info, ovirt_id, name, ctx)
+                await self._prepare(info, ovirt_id, name, ctx, token)
 
             for attempt in range(self.start_retries):
                 if await self.ovirt.start_vm(ovirt_id, ctx):
@@ -721,7 +756,8 @@ class ScalingController:
                     )
                     await asyncio.sleep(self.start_delay)
             else:
-                await self._mark_failed(ovirt_id, ctx, f"VM did not start after {self.start_retries} attempts")
+                await self._mark_failed(ovirt_id, ctx, f"VM did not start after {self.start_retries} attempts",
+                                        info, name)
                 return
 
             async with get_db() as db:
@@ -730,14 +766,16 @@ class ScalingController:
             logger.info(f"{ctx} Waiting for IP address...")
             result = await self.ovirt.wait_for_vm_ip(ovirt_id, ctx, timeout=config.OVIRT_VM_IP_TIMEOUT, interval=5)
             if not result:
-                await self._mark_failed(ovirt_id, ctx, f"no IP within {config.OVIRT_VM_IP_TIMEOUT}s")
+                await self._mark_failed(ovirt_id, ctx, f"no IP within {config.OVIRT_VM_IP_TIMEOUT}s", info, name)
                 return
 
             vm_name, vm_ip = result
             if ovirt_id in self._deleting:
                 logger.info(f"{ctx} The instance is being deleted, it is not put in service")
                 return
-            if not await self._mark_in_service(ovirt_id, ctx):
+            if await self._start_launching_hooks(info, ovirt_id, vm_name, vm_ip, ctx):
+                return
+            if not await self._mark_in_service(ovirt_id, ctx, info, vm_name):
                 return
             logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
             if not resume:
@@ -747,11 +785,35 @@ class ScalingController:
             logger.error(f"{ctx} VM disappeared from oVirt, removing it from DB")
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
+                await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.FAILED, self.clock(),
+                                         "The VM disappeared from oVirt")
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.exception(f"{ctx} Bring-up failed: {e}")
-            await self._mark_failed(ovirt_id, ctx, str(e))
+            await self._mark_failed(ovirt_id, ctx, str(e), info, name)
+
+    async def _start_launching_hooks(self, info: GroupInfo, ovirt_id: str, vm_name: str, vm_ip: str | None,
+                                     ctx: str) -> bool:
+        """Pending -> Pending:Wait with an action for every launching hook; False without hooks"""
+        async with get_db() as db:
+            hooks = await lc.list_hooks(db, info.id, lifecycle.LAUNCHING)
+            if not hooks:
+                return False
+            inst = await get_instance(db, ovirt_id)
+            if inst is None:
+                return True
+            actions = await lc.start_actions(db, inst, hooks, lifecycle.LAUNCHING, self.clock(),
+                                             lifecycle.PENDING_WAIT, [lifecycle.PENDING])
+            token = inst.instance_token
+        if not actions:
+            logger.info(f"{ctx} The instance is no longer pending, launching hooks are not run")
+            return True
+        logger.info(f"{ctx} VM ready at {vm_ip}; waiting for lifecycle hook(s) "
+                    f"{', '.join(h.name for h in hooks)} (Pending:Wait)")
+        await self._send_action_messages(info.id, info.name, info.tags, ovirt_id, vm_name, [vm_ip] if vm_ip else [],
+                                         actions, token)
+        return True
 
     async def _vm_size(self, launch: LaunchSpec) -> tuple[int, float]:
         """vCPUs and GiB of RAM of a VM of the version: its own, the instance type's or the template's"""
@@ -761,7 +823,7 @@ class ScalingController:
             base = await self.ovirt.get_template_specs(launch.template_id)
         return policy.vm_size(base, launch.cpu, launch.memory_gb)
 
-    async def _prepare(self, info: GroupInfo, ovirt_id: str, name: str, ctx: str):
+    async def _prepare(self, info: GroupInfo, ovirt_id: str, name: str, ctx: str, token: str | None = None):
         """What the version needs once the VM exists, before its first start"""
         launch = info.launch
         specs = await self.ovirt.get_template_specs(launch.template_id)
@@ -769,21 +831,24 @@ class ScalingController:
         initialization = None
         if uses_vm_id(script):
             initialization = build_initialization(specs.get("init"), launch.initialization, vm_name=name,
-                                                  group=info.name, tags=info.tags, vm_id=ovirt_id)
+                                                  group=info.name, tags=info.tags, vm_id=ovirt_id,
+                                                  instance_token=token, api_url=config.public_api_url())
         await self.ovirt.prepare_vm(ovirt_id, launch, initialization, ctx)
 
-    async def _mark_in_service(self, ovirt_id: str, ctx: str, attempts: int = 6) -> bool:
+    async def _mark_in_service(self, ovirt_id: str, ctx: str, info: GroupInfo | None = None,
+                               vm_name: str | None = None, attempts: int = 6) -> bool:
         """
-        Retried: if this write is lost, the healthy VM looks stuck in provisioning
-        and the watchdog would replace it
+        Pending / Pending:Wait -> InService. Retried: if this write is lost, the healthy VM looks
+        stuck in provisioning and the watchdog would replace it
         """
         for attempt in range(1, attempts + 1):
             try:
                 async with get_db() as db:
-                    await update_instance(
-                        db, ovirt_id, {"provisioned": True, "provisioned_at": datetime.now(timezone.utc)}
-                    )
-                return True
+                    done = await mark_instance_in_service(db, ovirt_id, self.clock())
+                    if done:
+                        await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.SUCCESSFUL,
+                                                 self.clock())
+                break
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -792,15 +857,28 @@ class ScalingController:
                     return False
                 logger.warning(f"{ctx} Could not mark the instance as in service ({e}), retrying")
                 await asyncio.sleep(min(2 ** attempt, 30))
-        return False
+        if not done:
+            logger.info(f"{ctx} The instance is no longer pending, it is not put in service")
+            return False
+        if info is not None:
+            await self._notify_group(info.id, info.name, lifecycle.LAUNCH, ovirt_id, vm_name,
+                                     f"Launching a new VM: {vm_name}", info.cause, lifecycle.SUCCESSFUL)
+        return True
 
-    async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str):
+    async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str, info: GroupInfo | None = None,
+                           vm_name: str | None = None):
         logger.error(f"{ctx} Marking instance as failed: {reason}")
         try:
             async with get_db() as db:
                 await update_instance(db, ovirt_id, {"status": FAILED})
+                await lc.cancel_actions(db, ovirt_id, self.clock(), by="failed")
+                await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.FAILED, self.clock(),
+                                         reason)
         except Exception as e:
             logger.error(f"{ctx} Could not mark instance as failed: {e}")
+        if info is not None:
+            await self._notify_group(info.id, info.name, lifecycle.LAUNCH_ERROR, ovirt_id, vm_name,
+                                     f"Launching a new VM: {vm_name}", info.cause, lifecycle.FAILED, reason)
 
     async def recover_inflight_instances(self):
         """
@@ -825,8 +903,205 @@ class ScalingController:
             logger.info(f"[{group.name}:{name}] Resuming provisioning after restart")
             # the version the VM was created with: it is prepared with that one
             launch = launches.get((inst.launch_template_id, inst.launch_template_version))
-            self._spawn(self._bring_up(GroupInfo.of(group, launch), ovirt_id, name, resume=True),
+            self._spawn(self._bring_up(GroupInfo.of(group, launch), ovirt_id, name, resume=True,
+                                       token=inst.instance_token),
                         name=f"resume:{name}")
+
+    # ------------------------------------------------------------------
+    # Lifecycle hooks, notifications, activities
+    # ------------------------------------------------------------------
+
+    async def process_lifecycle_actions(self):
+        """
+        Every cycle: open actions whose timeout ran out get their hook's default result; an
+        instance whose actions are all completed leaves Pending:Wait / Terminating:Wait
+        """
+        now = self.clock()
+        async with get_db() as db:
+            for action in await lc.expire_actions(db, now):
+                logger.warning(f"[lifecycle] Action of hook {action.lifecycle_hook_name} for VM {action.instance_id} "
+                               f"timed out: {action.result}")
+            waiting = await lc.waiting_instances(db)
+            groups = {str(g.id): g for g in await list_autoscaling_groups(db)} if waiting else {}
+
+        for inst, actions in waiting:
+            results = [a.result for a in actions]
+            abandoned = lifecycle.ABANDON in results
+            if None in results and not abandoned:
+                continue
+            group = groups.get(str(inst.autoscaling_group_id))
+            if group is None:
+                continue
+            ovirt_id = str(inst.instance_id)
+            name = await self._vm_name(inst, group.naming_template)
+            ctx = f"[{group.name}:{name}]"
+            hooks = ", ".join(f"{a.lifecycle_hook_name}={a.result}" for a in actions)
+            if inst.lifecycle_state == lifecycle.PENDING_WAIT:
+                if abandoned:
+                    await self._abandon_launch(group, inst, name, f"Launching lifecycle hooks: {hooks}")
+                else:
+                    logger.info(f"{ctx} Launching lifecycle hooks completed ({hooks}), the instance is in service")
+                    await self._mark_in_service(ovirt_id, ctx, GroupInfo.of(group), name)
+            else:
+                async with get_db() as db:
+                    await lc.cancel_actions(db, ovirt_id, now, by="abandoned")
+                    moved = await set_lifecycle_state(db, ovirt_id, lifecycle.TERMINATING_PROCEED,
+                                                      [lifecycle.TERMINATING_WAIT])
+                if moved:
+                    logger.info(f"{ctx} Terminating lifecycle hooks completed ({hooks}), terminating")
+
+    def on_lifecycle_action_completed(self):
+        """An action was completed via the API: the active controller goes on right away"""
+        if self.is_leader:
+            self._spawn_once("lifecycle", self.process_lifecycle_actions)
+
+    async def _abandon_launch(self, group, inst, name: str, reason: str):
+        """ABANDON of a launching hook: the VM is deleted right away and the group launches another one"""
+        ovirt_id = str(inst.instance_id)
+        logger.warning(f"[{group.name}:{name}] {reason}: the launch is abandoned, deleting the VM")
+        async with get_db() as db:
+            await request_instance_termination(db, ovirt_id, "immediate", False, now=self.clock())
+            await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.FAILED, self.clock(), reason)
+        await self._notify_group(str(group.id), group.name, lifecycle.LAUNCH_ERROR, ovirt_id, name,
+                                 f"Launching a new VM: {name}", None, lifecycle.FAILED, reason)
+        self.terminate_instance(ovirt_id)
+
+    async def _start_terminating_hooks(self, group, inst, name: str) -> bool:
+        """Terminating -> Terminating:Wait with an action for every terminating hook; False without hooks"""
+        async with get_db() as db:
+            hooks = await lc.list_hooks(db, group.id, lifecycle.TERMINATING_TRANSITION)
+            if not hooks:
+                return False
+            actions = await lc.start_actions(db, inst, hooks, lifecycle.TERMINATING_TRANSITION, self.clock(),
+                                             lifecycle.TERMINATING_WAIT, [lifecycle.TERMINATING])
+        if not actions:
+            return True
+        logger.info(f"[{group.name}:{name}] Waiting for lifecycle hook(s) {', '.join(h.name for h in hooks)} "
+                    f"(Terminating:Wait)")
+        ips = []
+        try:
+            _, ip = await self.ovirt.get_vm_name_and_ip(str(inst.instance_id))
+            ips = [ip] if ip else []
+        except Exception as e:
+            logger.debug(f"[{group.name}:{name}] No address for the lifecycle message: {e}")
+        launch = self._launch.get(str(group.id))
+        tags = instance_tags(launch.tags if launch else None, group.tags)
+        await self._send_action_messages(str(group.id), group.name, tags, str(inst.instance_id), name, ips, actions)
+        return True
+
+    async def _send_action_messages(self, group_id: str, group_name: str, tags: dict, ovirt_id: str,
+                                    vm_name: str | None, ips: list[str], actions, instance_token: str | None = None):
+        """The message of every action to the target of its hook; a hook without target waits for the API"""
+        async with get_db() as db:
+            for action in actions:
+                hook = await lc.get_hook(db, action.lifecycle_hook_id) if action.lifecycle_hook_id else None
+                target = await lc.get_target(db, hook.notification_target_id) if hook and \
+                    hook.notification_target_id else None
+                if target is None:
+                    continue
+                message = messages.lifecycle_action(
+                    self.clock(), group_name=group_name, group_id=group_id, hook_name=hook.name,
+                    metadata=hook.notification_metadata, transition=action.transition, token=action.token,
+                    instance_id=ovirt_id, vm_name=vm_name, ips=ips, tags=tags, api_url=config.public_api_url(),
+                    heartbeat_timeout=hook.heartbeat_timeout, expires_at=action.expires_at,
+                    instance_token=instance_token,
+                )
+                self.dispatcher.send(Target.of(target), message, group=group_name,
+                                     on_delivered=self._notified(action.id))
+
+    def _notified(self, action_id):
+        async def record():
+            async with get_db() as db:
+                await lc.mark_notified(db, action_id, self.clock())
+        return record
+
+    async def resend_lifecycle_messages(self):
+        """After a restart / a new leader: messages of open actions that were not delivered"""
+        async with get_db() as db:
+            actions = await lc.unnotified_actions(db)
+            groups = {str(g.id): g for g in await list_autoscaling_groups(db)} if actions else {}
+            instances = {}
+            for action in actions:
+                instances[str(action.instance_id)] = await get_instance(db, action.instance_id)
+        for action in actions:
+            group, inst = groups.get(str(action.autoscaling_group_id)), instances.get(str(action.instance_id))
+            if group is None or inst is None:
+                continue
+            name = await self._vm_name(inst, group.naming_template)
+            logger.info(f"[{group.name}:{name}] Resending the message of lifecycle hook {action.lifecycle_hook_name}")
+            await self._send_action_messages(str(group.id), group.name, dict(group.tags or {}), str(inst.instance_id),
+                                             name, [], [action], inst.instance_token)
+
+    async def _notify_group(self, group_id: str, group_name: str, event: str, ovirt_id: str | None,
+                            vm_name: str | None, description: str, cause: str | None, status: str,
+                            status_message: str | None = None, started_at: datetime | None = None):
+        """An activity event to the targets the group sends it to"""
+        try:
+            async with get_db() as db:
+                targets = await lc.targets_for_event(db, group_id, event)
+        except Exception as e:
+            logger.error(f"[{group_name}] Could not read the notifications of the group: {e}")
+            return
+        if not targets:
+            return
+        now = self.clock()
+        message = messages.activity(
+            now, event, group_name=group_name, group_id=group_id, activity_id=None, instance_id=ovirt_id,
+            vm_name=vm_name, description=description, cause=cause, status=status, status_message=status_message,
+            started_at=started_at or now, ended_at=None if status == lifecycle.IN_PROGRESS else now,
+        )
+        for target in targets:
+            self.dispatcher.send(Target.of(target), message, group=group_name)
+
+    async def _send_warning(self, group_id: str, group_name: str, ovirt_id: str, vm_name: str | None,
+                            termination_time: datetime | None, cancelled: bool = False):
+        event = lifecycle.TERMINATION_WARNING_CANCELLED if cancelled else lifecycle.TERMINATION_WARNING
+        try:
+            async with get_db() as db:
+                targets = await lc.targets_for_event(db, group_id, event)
+        except Exception as e:
+            logger.error(f"[{group_name}] Could not read the notifications of the group: {e}")
+            return
+        message = messages.termination_warning(self.clock(), group_name=group_name, group_id=group_id,
+                                               instance_id=ovirt_id, vm_name=vm_name,
+                                               termination_time=termination_time, cancelled=cancelled)
+        for target in targets:
+            self.dispatcher.send(Target.of(target), message, group=group_name)
+
+    async def _record_activity(self, group_id: str, group_name: str, activity: str, description: str,
+                               ovirt_id: str | None, vm_name: str | None, *, cause: str | None = None,
+                               status: str = lifecycle.IN_PROGRESS, status_message: str | None = None,
+                               event: str | None = None):
+        """A scaling activity, and its event to the group's targets"""
+        try:
+            async with get_db() as db:
+                await lc.add_activity(db, group_id, activity, description, self.clock(), instance_id=ovirt_id,
+                                      cause=cause, status=status, status_message=status_message)
+        except Exception as e:
+            logger.error(f"[{group_name}] Could not record the activity '{description}': {e}")
+        if event:
+            await self._notify_group(group_id, group_name, event, ovirt_id, vm_name, description, cause, status,
+                                     status_message)
+
+    async def _start_termination(self, group, inst, name: str, cause: str):
+        """The terminate activity of an instance leaving the group, and its termination warning"""
+        ovirt_id = str(inst.instance_id)
+        async with get_db() as db:
+            fresh = await get_instance(db, ovirt_id)
+            if fresh is None or await lc.activity_in_progress(db, ovirt_id, lifecycle.ACTIVITY_TERMINATE):
+                return
+            await lc.add_activity(db, group.id, lifecycle.ACTIVITY_TERMINATE, f"Terminating VM: {name}", self.clock(),
+                                  instance_id=ovirt_id, cause=cause)
+        if fresh.lifecycle_state == lifecycle.TERMINATION_NOTICE:
+            logger.info(f"[{group.name}:{name}] Termination notice until {fresh.termination_time.isoformat()}")
+            await self._send_warning(str(group.id), group.name, ovirt_id, name, fresh.termination_time)
+
+    async def purge_activities(self):
+        before = self.clock() - timedelta(days=config.ACTIVITY_RETENTION_DAYS)
+        async with get_db() as db:
+            removed = await lc.purge_activities(db, before)
+        if removed:
+            logger.info(f"[cleanup] Removed {removed} scaling activities older than {config.ACTIVITY_RETENTION_DAYS} days")
 
     # ------------------------------------------------------------------
     # Scale in: drain -> wait until idle -> delete
@@ -835,12 +1110,24 @@ class ScalingController:
     async def _start_drain(self, db, group, state: GroupState, amount: int, metric_name: str,
                            share_limits: dict[str, float] | None = None) -> int:
         """
-        Phase 1: pick removable instances (lowest load, then oldest), take them out of
-        service and mark them 'terminating'. Returns the number of instances drained.
+        Phase 1: pick removable instances (an older launch template version first, then the
+        lowest load, then the oldest), take them out of service and mark them 'terminating':
+        the termination notice of the group, or the termination right away. Instances
+        protected from scale in are kept. Returns the number of instances drained.
         """
         candidates = [i for i in state.provisioned if str(i.instance_id) not in self._deleting]
+        protected = [i for i in candidates if i.protected_from_scale_in]
+        candidates = [i for i in candidates if not i.protected_from_scale_in]
         if not candidates:
-            logger.warning(f"[{group.name}] No provisioned instances available to drain")
+            if protected:
+                logger.warning(f"[{group.name}] Scale in postponed: {len(protected)} instance(s) are protected "
+                               f"from scale in")
+                self.notifier.send_warning(
+                    f"[{group.name}] Scale in postponed: the instances are protected from scale in",
+                    throttle_key=f"{group.id}:protected"
+                )
+            else:
+                logger.warning(f"[{group.name}] No provisioned instances available to drain")
             return 0
 
         names = await self._vm_names(candidates, group.naming_template)
@@ -871,8 +1158,12 @@ class ScalingController:
             policy.load_metric(group.kubernetes_node, metric_name)
         )
 
+        notice = getattr(group, "termination_notice_seconds", 0) or 0
+        cause = (f"An instance was taken out of service in response to a difference between desired and actual "
+                 f"capacity, shrinking the capacity from {state.serving_count} to "
+                 f"{state.serving_count - amount}")
         drained = []
-        for inst in policy.drain_order(idle, loads):
+        for inst in policy.drain_order(idle, loads, self._launch.get(str(group.id))):
             if len(drained) >= amount:
                 break
             iid = str(inst.instance_id)
@@ -887,16 +1178,20 @@ class ScalingController:
                 # the instance keeps serving: undo a partial change
                 await self._return_to_service(group, hostname)
                 continue
-            if iid in self._deleting or not await mark_instance_draining(db, iid):
+            termination_time = self.clock() + timedelta(seconds=notice) if notice else None
+            if iid in self._deleting or not await mark_instance_draining(db, iid, termination_time):
                 continue  # removed via API meanwhile (it stays out of service)
             drained.append(hostname)
             logger.info(
                 f"[{group.name}] Instance {hostname} marked as 'terminating' "
-                f"(load={loads.get(iid, 0.0):.1f}%), it is deleted once idle"
+                f"(load={loads.get(iid, 0.0):.1f}%), "
+                + (f"termination notice of {notice}s" if notice else "it is deleted once idle")
             )
+            await self._start_termination(group, inst, hostname, cause)
 
         if drained:
             self.notifier.reset(f"{group.id}:busy")
+            self.notifier.reset(f"{group.id}:protected")
             self.notifier.send_info(
                 f"[{group.name}] Started graceful drain of {', '.join(drained)}; "
                 f"instances are removed once drained"
@@ -965,15 +1260,17 @@ class ScalingController:
 
     async def _undrain(self, db, group, draining: list, needed: int) -> int:
         """
-        Capacity is needed again: return draining instances to service instead of creating VMs.
-        Removals requested via API are never cancelled.
+        Capacity is needed again: return instances in their termination notice to service
+        instead of creating VMs. Removals requested via API and terminations that have started
+        are never cancelled.
         """
         restored = []
         for inst in draining:
             if len(restored) >= needed:
                 break
             iid = str(inst.instance_id)
-            if iid in self._deleting or inst.termination_requested:
+            if (iid in self._deleting or inst.termination_requested
+                    or inst.lifecycle_state != lifecycle.TERMINATION_NOTICE):
                 continue
             hostname = await self._vm_name(inst, group.naming_template)
             if not await self._return_to_service(group, hostname):
@@ -985,26 +1282,63 @@ class ScalingController:
                 continue
             self._drain_started.pop(iid, None)
             restored.append(hostname)
-            logger.info(f"[{group.name}] Drain of {hostname} cancelled, instance is serving again")
+            logger.info(f"[{group.name}] Termination of {hostname} cancelled, instance is serving again")
+            async with get_db() as session:
+                await lc.finish_activity(session, iid, lifecycle.ACTIVITY_TERMINATE, lifecycle.CANCELLED, self.clock(),
+                                         "The group needs the capacity again")
+            await self._send_warning(str(group.id), group.name, iid, hostname, None, cancelled=True)
 
         if restored:
             self.notifier.send_info(f"[{group.name}] Drain cancelled for {', '.join(restored)}: capacity is needed")
         return len(restored)
 
+    async def _advance_termination(self, group, inst, name: str) -> bool:
+        """
+        InService:TerminationNotice (once its time has come) -> Terminating -> the terminating
+        hooks (Terminating:Wait) or Terminating:Proceed. True when the instance is in
+        Terminating:Proceed: it is drained and deleted now.
+        """
+        iid = str(inst.instance_id)
+        state = inst.lifecycle_state
+        if state == lifecycle.TERMINATION_NOTICE:
+            if inst.termination_time is not None and inst.termination_time > self.clock():
+                return False
+            async with get_db() as db:
+                if not await set_lifecycle_state(db, iid, lifecycle.TERMINATING, [lifecycle.TERMINATION_NOTICE]):
+                    return False
+            logger.info(f"[{group.name}:{name}] Termination notice over, terminating")
+            state = lifecycle.TERMINATING
+        if state == lifecycle.TERMINATING_WAIT:
+            return False
+        if state != lifecycle.TERMINATING_PROCEED:
+            if state != lifecycle.TERMINATING:
+                async with get_db() as db:
+                    await set_lifecycle_state(db, iid, lifecycle.TERMINATING, [state])
+            if await self._start_terminating_hooks(group, inst, name):
+                return False
+            async with get_db() as db:
+                if not await set_lifecycle_state(db, iid, lifecycle.TERMINATING_PROCEED, [lifecycle.TERMINATING]):
+                    return False
+        return True
+
     async def _reap_drained(self, group, draining: list):
         """
-        Phase 2 (every cycle): delete drained instances. Kubernetes nodes are deleted once
-        their pods are evicted, other instances right away.
+        Phase 2 (every cycle): advance the termination of draining instances (notice, hooks),
+        then delete those in Terminating:Proceed. Kubernetes nodes are deleted once their pods
+        are evicted, other instances right away.
         Immediate removals requested via API are deleted by _schedule_requested_terminations.
         """
-        candidates = [
+        pending = [
             i for i in draining
             if str(i.instance_id) not in self._deleting and i.termination_requested != IMMEDIATE
         ]
-        if not candidates:
+        if not pending:
             return
 
-        names = await self._vm_names(candidates, group.naming_template)
+        names = await self._vm_names(pending, group.naming_template)
+        candidates = [i for i in pending if await self._advance_termination(group, i, names[str(i.instance_id)])]
+        if not candidates:
+            return
         if group.kubernetes_node:
             remaining = await self._drain_nodes(group, candidates, names)
         else:
@@ -1024,11 +1358,11 @@ class ScalingController:
                 if inst.termination_requested:
                     self._spawn_delete(group.name, iid, hostname, reason="drained, requested via API",
                                        notify=f"[{group.name}] Removed instance {hostname} (requested via API)",
-                                       kubernetes_node=group.kubernetes_node)
+                                       kubernetes_node=group.kubernetes_node, group_id=str(group.id))
                 else:
                     self._spawn_delete(group.name, iid, hostname, reason="drained",
                                        notify=f"[{group.name}] Terminated drained instance {hostname}",
-                                       kubernetes_node=group.kubernetes_node)
+                                       kubernetes_node=group.kubernetes_node, group_id=str(group.id))
             else:
                 self._warn_slow_drain(group, iid, hostname, jobs)
 
@@ -1066,32 +1400,54 @@ class ScalingController:
         return True
 
     def _spawn_delete(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                      notify: str | None = None, warn: bool = False, kubernetes_node: bool = False) -> bool:
+                      notify: str | None = None, warn: bool = False, kubernetes_node: bool = False,
+                      group_id: str | None = None) -> bool:
         if not self._claim(ovirt_id):
             return False
         self._spawn(
-            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, kubernetes_node),
+            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, kubernetes_node,
+                                 group_id=group_id),
             name=f"delete:{hostname}"
         )
         return True
 
     async def _delete_claimed(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                              notify: str | None = None, warn: bool = False, kubernetes_node: bool = False) -> bool:
-        """Delete a claimed instance: VM in oVirt, then its DB row. Releases the claim."""
+                              notify: str | None = None, warn: bool = False, kubernetes_node: bool = False,
+                              group_id: str | None = None) -> bool:
+        """
+        Delete a claimed instance: VM in oVirt, then its DB row. Releases the claim. The terminate
+        activity ends (or is recorded), and the group's targets get TERMINATE / TERMINATE_ERROR.
+        """
         ctx = f"[{group_name}:{hostname}]"
         try:
             if not await self.ovirt.destroy_vm(ovirt_id, ctx):
                 logger.error(f"{ctx} VM deletion failed, will retry later")
+                if group_id and ovirt_id not in self._terminate_errors:
+                    self._terminate_errors.add(ovirt_id)
+                    await self._notify_group(group_id, group_name, lifecycle.TERMINATE_ERROR, ovirt_id, hostname,
+                                             f"Terminating VM: {hostname}", reason, lifecycle.FAILED,
+                                             "The VM could not be deleted, retrying")
                 return False
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
+                if group_id:
+                    now = self.clock()
+                    if not await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_TERMINATE, lifecycle.SUCCESSFUL,
+                                                    now):
+                        await lc.add_activity(db, group_id, lifecycle.ACTIVITY_TERMINATE,
+                                              f"Terminating VM: {hostname}", now, instance_id=ovirt_id,
+                                              cause=reason, status=lifecycle.SUCCESSFUL)
             self._drain_started.pop(ovirt_id, None)
+            self._terminate_errors.discard(ovirt_id)
             if kubernetes_node:
                 await self._remove_node(ctx, hostname)
             self.actions[(group_name, "instance_deleted")] += 1
             logger.info(f"{ctx} Removed ({reason})")
             if notify:
                 (self.notifier.send_warning if warn else self.notifier.send_info)(notify)
+            if group_id:
+                await self._notify_group(group_id, group_name, lifecycle.TERMINATE, ovirt_id, hostname,
+                                         f"Terminating VM: {hostname}", reason, lifecycle.SUCCESSFUL)
             return True
         finally:
             self._deleting.discard(ovirt_id)
@@ -1124,15 +1480,23 @@ class ScalingController:
 
     async def on_termination_requested(self, inst, group):
         """
-        Called by the API once the request is stored: the active controller starts an immediate
-        deletion right away; otherwise the instance is taken out of service now (a Kubernetes node
-        is cordoned; best effort: the active controller drains it as well).
+        Called by the API once the request is stored: the terminate activity starts (with the
+        termination warning of an instance in service); the active controller starts an
+        immediate deletion right away; otherwise the instance is taken out of service now (a
+        Kubernetes node is cordoned; best effort: the active controller drains it as well).
         """
+        hostname = None
+        if group is not None:
+            hostname = await self._vm_name(inst, group.naming_template)
+            force = " (force)" if inst.termination_requested == IMMEDIATE else ""
+            try:
+                await self._start_termination(group, inst, hostname, f"Removal requested via the API{force}")
+            except Exception as e:
+                logger.error(f"[api] Could not record the termination of {hostname}: {e}")
         if inst.termination_requested == IMMEDIATE and self.terminate_instance(str(inst.instance_id)):
             return
         if group is None:
             return
-        hostname = await self._vm_name(inst, group.naming_template)
         if not await self._take_out_of_service(group, hostname):
             logger.warning(f"[api] Could not take {hostname} out of service, the controller retries")
 
@@ -1162,7 +1526,8 @@ class ScalingController:
             raise
         await self._delete_claimed(group_name, ovirt_id, hostname, reason="deleted via API",
                                    notify=f"[{group_name}] Instance {hostname} deleted via API",
-                                   kubernetes_node=bool(group and group.kubernetes_node))
+                                   kubernetes_node=bool(group and group.kubernetes_node),
+                                   group_id=str(group.id) if group else None)
 
     # ------------------------------------------------------------------
     # Group deletion and garbage collection
@@ -1185,7 +1550,7 @@ class ScalingController:
             names = await self._vm_names(instances, group.naming_template)
             deletions = [
                 self._delete_claimed(group.name, iid, names[iid], reason="group deleted",
-                                     kubernetes_node=bool(group.kubernetes_node))
+                                     kubernetes_node=bool(group.kubernetes_node), group_id=str(group.id))
                 for iid in names if self._claim(iid)
             ]
             await asyncio.gather(*deletions, return_exceptions=True)
@@ -1239,7 +1604,8 @@ class ScalingController:
             self._spawn_delete(
                 group_name, iid, hostname, reason="failed provisioning",
                 notify=f"[{group_name}] Cleaned up failed instance {hostname}", warn=True,
-                kubernetes_node=bool(group and group.kubernetes_node)
+                kubernetes_node=bool(group and group.kubernetes_node),
+                group_id=str(group.id) if group else None
             )
 
     async def cleanup_orphaned_instances(self):
