@@ -89,13 +89,14 @@ LAUNCH_TEMPLATES = "5c8d3b7a1f24"
 LIFECYCLE = "8e4b1d6c2a07"
 LOAD_BALANCING = "3d7f2a9c6e15"
 INSTANCE_REFRESH = "6b2e9f4a8c31"
+INSTANCE_METADATA = "9c4e7a2d5b18"
 
 
 def test_the_migrations_form_one_line_from_the_squashed_initial_one():
     script = ScriptDirectory.from_config(migrate.alembic_config())
-    assert [r.revision for r in script.walk_revisions()] == [INSTANCE_REFRESH, LOAD_BALANCING, LIFECYCLE,
-                                                             LAUNCH_TEMPLATES, INITIAL]
-    assert _head() == INSTANCE_REFRESH
+    assert [r.revision for r in script.walk_revisions()] == [INSTANCE_METADATA, INSTANCE_REFRESH, LOAD_BALANCING,
+                                                             LIFECYCLE, LAUNCH_TEMPLATES, INITIAL]
+    assert _head() == INSTANCE_METADATA
 
 
 @requires_db

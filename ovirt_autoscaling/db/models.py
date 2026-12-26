@@ -99,6 +99,8 @@ class LaunchTemplateVersion(Base):
     # cloud_init / ignition / sysprep, from the OS type of the template when the version was made
     init_kind = Column(Str(), nullable=True)
     tags = Column(JSON, nullable=False, default=dict)
+    # The metadata of the instances installs the lifecycle helper in cloud-init guests
+    lifecycle_helper = Column(Boolean, nullable=False, default=True, server_default=sa_true())
     created_at = created_at()
 
     launch_template = relationship("LaunchTemplate", back_populates="versions")

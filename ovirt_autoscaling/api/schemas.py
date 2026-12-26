@@ -427,6 +427,77 @@ class Info(BaseModel):
     controller: ControllerInfo
 
 
+# ---- Metadata of an instance (metadata.py): the keys of the AWS instance metadata paths ----
+
+class _Tree(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class MetadataAutoscaling(_Tree):
+    group_name: str = Field(alias="group-name")
+    target_lifecycle_state: Literal["InService", "Standby", "Terminated", "Detached"] = Field(
+        alias="target-lifecycle-state", description="Like meta-data/autoscaling/target-lifecycle-state")
+
+
+class MetadataInstanceAction(_Tree):
+    action: Literal["terminate"]
+    time: str
+
+
+class MetadataSpot(_Tree):
+    """Like meta-data/spot/: while the instance is warned of its termination"""
+    instance_action: MetadataInstanceAction = Field(alias="instance-action")
+    termination_time: str = Field(alias="termination-time")
+
+
+class MetadataRebalance(_Tree):
+    notice_time: str = Field(alias="noticeTime")
+
+
+class MetadataRecommendations(_Tree):
+    rebalance: MetadataRebalance
+
+
+class MetadataEvents(_Tree):
+    """Like meta-data/events/recommendations/rebalance: the instance is scheduled to be replaced"""
+    recommendations: MetadataRecommendations
+
+
+class MetadataAction(_Tree):
+    """A lifecycle action the instance waits for"""
+    id: str
+    lifecycle_hook_name: str = Field(alias="lifecycle-hook-name")
+    lifecycle_transition: str = Field(alias="lifecycle-transition")
+    expires_at: str = Field(alias="expires-at")
+    for_instance: bool = Field(alias="for-instance",
+                               description="The hook has no notification target: the instance completes it")
+
+
+class MetadataLifecycle(_Tree):
+    api_url: Optional[str] = Field(default=None, alias="api-url")
+    vm_id: str = Field(alias="vm-id")
+    instance_token: Optional[str] = Field(default=None, alias="instance-token",
+                                          description="Reads this metadata and completes the actions of the instance")
+    complete_url: Optional[str] = Field(default=None, alias="complete-url")
+    actions: list[MetadataAction]
+
+
+class InstanceMetadata(_Tree):
+    """
+    What the instance knows about itself, in the paths of the AWS instance metadata; tags: like
+    meta-data/tags/instance/ (aws:autoscaling:groupName and the tags of the instance)
+    """
+    autoscaling: MetadataAutoscaling
+    spot: Optional[MetadataSpot] = None
+    events: Optional[MetadataEvents] = None
+    tags: dict[str, str]
+    lifecycle: MetadataLifecycle
+    cloud_init: Optional[str] = Field(
+        default=None, alias="cloud-init",
+        description="A cloud-init part that installs the lifecycle helper (cloud-init guests, lifecycle_helper "
+                    "of the launch template version); ovirt-ovn-metadata-agent applies it as vendor data")
+
+
 class ErrorDetail(BaseModel):
     """One problem of a request outside the schema"""
     loc: list[str | int]

@@ -29,6 +29,8 @@ def api(scenario, authorized=True):
 
     if authorized:
         main.app.dependency_overrides[main.authenticated] = lambda: None
+        main.app.dependency_overrides[main.instance_or_user] = lambda: None
+        main.app.dependency_overrides[main.instance_reader_or_user] = lambda: None
     try:
         run_with_db(wrapped)
     finally:

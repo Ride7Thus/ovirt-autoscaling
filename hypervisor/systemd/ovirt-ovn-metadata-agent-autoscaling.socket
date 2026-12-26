@@ -1,0 +1,18 @@
+[Unit]
+Description=Metadata of ovirt-autoscaling instances for ovirt-ovn-metadata-agent (sockets)
+Documentation=https://github.com/Ride7Thus/ovirt-autoscaling/blob/main/docs/metadata.md
+PartOf=ovirt-ovn-metadata-agent.service
+
+[Socket]
+# vendor-targets.d/autoscaling.conf: vendor_data2.json["autoscaling"]
+ListenStream=/run/ovirt-ovn-metadata-agent-autoscaling/vendordata.sock
+# ec2-meta.d/autoscaling.conf: meta-data/autoscaling, spot, events/recommendations, tags
+ListenStream=/run/ovirt-ovn-metadata-agent-autoscaling/ec2.sock
+# the agent runs as root
+SocketUser=root
+SocketGroup=root
+SocketMode=0660
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target

@@ -3,6 +3,9 @@
 #   ovirt-autoscaling-common  configuration, ovirt-autoscaling-setup, the prepare unit, the
 #                             Apache proxy /ovirt-autoscaling-api/ and the service user (noarch)
 #   ovirt-autoscaling         the service from a venv of python3.12
+#   ovirt-ovn-metadata-agent-autoscaling
+#                             for the hypervisors: the metadata of instances for
+#                             ovirt-ovn-metadata-agent (noarch, python3 of the host)
 #
 # ovirt-autoscaling-container.spec builds -podman and -docker, which run the service image
 # instead. The three conflict with each other and provide ovirt-autoscaling-service;
@@ -19,6 +22,8 @@
 %global service ovirt-autoscaling
 %global venv %{_libexecdir}/%{service}/venv
 %global api_port 8098
+%global hvpkg ovirt-ovn-metadata-agent-autoscaling
+%global agent_lib %{_prefix}/lib/ovirt-ovn-metadata-agent
 %global debug_package %{nil}
 # the venv carries its own dependencies: no automatic provides or requires from it
 %global __provides_exclude_from ^%{venv}/.*$
@@ -84,6 +89,25 @@ Apache configuration of /ovirt-autoscaling-api/ and the service user. The
 service itself comes from ovirt-autoscaling (venv), ovirt-autoscaling-podman or
 ovirt-autoscaling-docker.
 
+%package -n %{hvpkg}
+Summary:        Metadata of ovirt-autoscaling instances for ovirt-ovn-metadata-agent
+BuildArch:      noarch
+# vendor data targets in drop-in files (phase 4.1); EC2 meta-data providers (phase 4.2)
+# are used when the agent has them
+Requires:       ovirt-ovn-metadata-agent
+Requires:       python3
+%{?systemd_requires}
+
+%description -n %{hvpkg}
+%{common_description}
+
+This package goes on the hypervisors that run ovirt-ovn-metadata-agent. It gives
+the VMs of auto scaling groups their lifecycle state, the termination notice,
+the rebalance recommendation and their tags in vendor_data2.json["autoscaling"]
+and at the EC2 meta-data paths of AWS Auto Scaling, and installs the lifecycle
+helper in them with cloud-init. It asks the ovirt-autoscaling API with the
+engine account of the agent.
+
 %prep
 %setup -q
 mkdir wheels
@@ -113,6 +137,15 @@ install -D -m 0755 packaging/libexec/engine %{buildroot}%{_libexecdir}/%{service
 sed 's|@IMAGE@|%{as_image}|' packaging/ovirt-autoscaling-setup > ovirt-autoscaling-setup
 install -D -m 0755 ovirt-autoscaling-setup %{buildroot}%{_bindir}/ovirt-autoscaling-setup
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{service}
+
+# hypervisors
+install -D -m 0755 hypervisor/target.py %{buildroot}%{_libexecdir}/%{hvpkg}/target
+install -D -m 0644 hypervisor/systemd/%{hvpkg}.socket %{buildroot}%{_unitdir}/%{hvpkg}.socket
+install -D -m 0644 hypervisor/systemd/%{hvpkg}.service %{buildroot}%{_unitdir}/%{hvpkg}.service
+install -D -m 0644 hypervisor/vendor-targets.d/autoscaling.conf \
+    %{buildroot}%{agent_lib}/vendor-targets.d/autoscaling.conf
+install -D -m 0644 hypervisor/ec2-meta.d/autoscaling.conf %{buildroot}%{agent_lib}/ec2-meta.d/autoscaling.conf
+install -D -m 0640 hypervisor/target.conf %{buildroot}%{_sysconfdir}/%{hvpkg}/target.conf
 
 %pre common
 getent group %{service} >/dev/null || groupadd -r %{service}
@@ -179,6 +212,19 @@ else
     systemctl try-restart %{service}.service >/dev/null 2>&1 || :
 fi
 
+# The sockets listen from installation on; the service starts on the agent's first request.
+%post -n %{hvpkg}
+systemctl daemon-reload >/dev/null 2>&1 || :
+if [ $1 -eq 1 ]; then
+    systemctl enable --now %{hvpkg}.socket >/dev/null 2>&1 || :
+fi
+
+%preun -n %{hvpkg}
+%systemd_preun %{hvpkg}.service %{hvpkg}.socket
+
+%postun -n %{hvpkg}
+%systemd_postun_with_restart %{hvpkg}.service
+
 %files
 %license LICENSE
 %{venv}
@@ -199,7 +245,23 @@ fi
 %{_bindir}/ovirt-autoscaling-setup
 %dir %attr(0750,%{service},%{service}) %{_sharedstatedir}/%{service}
 
+%files -n %{hvpkg}
+%license LICENSE
+%dir %{_libexecdir}/%{hvpkg}
+%{_libexecdir}/%{hvpkg}/target
+%{_unitdir}/%{hvpkg}.socket
+%{_unitdir}/%{hvpkg}.service
+%{agent_lib}/vendor-targets.d/autoscaling.conf
+# agents before phase 4.2 have no ec2-meta.d
+%dir %{agent_lib}/ec2-meta.d
+%{agent_lib}/ec2-meta.d/autoscaling.conf
+%dir %attr(0750,root,root) %{_sysconfdir}/%{hvpkg}
+%config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
+
 %changelog
+* Sat Dec 26 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
+- ovirt-ovn-metadata-agent-autoscaling: the metadata of instances for
+  ovirt-ovn-metadata-agent on the hypervisors
 * Fri Dec 25 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
 - Packages: the service from a venv, -podman, -docker and -image; -common with
   the configuration, ovirt-autoscaling-setup, the prepare unit and Apache

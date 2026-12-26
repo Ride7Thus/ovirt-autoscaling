@@ -36,28 +36,43 @@ def make_plugin(name: str | None = None, engine: EngineClient | None = None) -> 
     return AuthorizationByUserName(engine, config.AUTH_ADMIN_USER_NAME)
 
 
+def make_reader_plugin(engine: EngineClient, role_id: str | None = None) -> Plugin | None:
+    """Readers of instance metadata: [AUTH] metadata-reader-role-id; None when it is empty"""
+    role_id = config.AUTH_METADATA_READER_ROLE_ID if role_id is None else role_id
+    if not role_id:
+        return None
+    return AuthorizationByRole(engine, role_id, config.AUTH_ADMIN_ROLE_SCOPE)
+
+
 class Authenticator:
     """
     Successful checks are remembered for cache_seconds, so a GUI or a scaler polling the API
     does not ask the SSO on every request; failed ones never are.
+
+    factory makes the plugin on first use (make_plugin by default); an authenticator that
+    shares the engine client of another one (owns_engine false) does not close it.
     """
 
-    def __init__(self, plugin: Plugin | None = None, cache_seconds: int | None = None):
+    def __init__(self, plugin: Plugin | None = None, cache_seconds: int | None = None,
+                 factory=None, owns_engine: bool = True, purpose: str = "manage autoscaling"):
         self._plugin = plugin
+        self._factory = factory or make_plugin
+        self.owns_engine = owns_engine
+        self.purpose = purpose
         self.cache_seconds = config.AUTH_TOKEN_CACHE_SECONDS if cache_seconds is None else cache_seconds
         self._valid_until: dict[str, float] = {}
 
     @property
     def plugin(self) -> Plugin:
         if self._plugin is None:
-            self._plugin = make_plugin()
+            self._plugin = self._factory()
         return self._plugin
 
     def clear(self):
         self._valid_until.clear()
 
     async def close(self):
-        if self._plugin is not None:
+        if self._plugin is not None and self.owns_engine:
             await self._plugin.engine.close()
 
     async def validate(self, token: str) -> None:
@@ -75,7 +90,7 @@ class Authenticator:
             logger.warning(f"[auth] Unexpected answer of the engine while checking a token: {e!r}")
             raise Forbidden("The engine did not confirm the user's rights") from None
         if not allowed:
-            raise Forbidden(f"The user is not allowed to manage autoscaling (auth-plugin {self.plugin.name})")
+            raise Forbidden(f"The user is not allowed to {self.purpose} (auth-plugin {self.plugin.name})")
         if self.cache_seconds > 0:
             for stale in [k for k, until in self._valid_until.items() if until <= now]:
                 del self._valid_until[stale]

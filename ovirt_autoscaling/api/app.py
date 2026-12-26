@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ovirt_autoscaling import __version__, config, lifecycle
+from ovirt_autoscaling import __version__, config, lifecycle, metadata
 from ovirt_autoscaling.api.schemas import (
     Activity,
     ClusterProfile,
@@ -40,6 +40,7 @@ from ovirt_autoscaling.api.schemas import (
     Instance,
     InstanceHealth,
     InstanceLifecycleActionResult,
+    InstanceMetadata,
     InstanceProtection,
     InstanceRefresh,
     InstanceRefreshCreate,
@@ -68,11 +69,11 @@ from ovirt_autoscaling.api.schemas import (
     Token,
     TokenRequest,
 )
-from ovirt_autoscaling.auth import AuthError, Unauthorized
-from ovirt_autoscaling.auth.authenticator import Authenticator
+from ovirt_autoscaling.auth import AuthError, Forbidden, Unauthorized
+from ovirt_autoscaling.auth.authenticator import Authenticator, make_reader_plugin
 from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud, lb_crud, refresh_crud
+from ovirt_autoscaling.db import crud, lb_crud, metadata_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
@@ -97,6 +98,9 @@ logger = logging.getLogger(__name__)
 
 controller = ScalingController()
 authenticator = Authenticator()
+# Readers of instance metadata ([AUTH] metadata-reader-role-id): the engine client of the users'
+metadata_readers = Authenticator(factory=lambda: make_reader_plugin(authenticator.plugin.engine),
+                                 owns_engine=False, purpose="read the metadata of instances")
 
 
 @asynccontextmanager
@@ -123,7 +127,9 @@ app = FastAPI(
 # ---- Authorization ----
 
 bearer = HTTPBearer(auto_error=False, description="SSO token of the engine (POST /v2/tokens, or the WebAdmin session)")
-x_auth_token = APIKeyHeader(name="X-Auth-Token", auto_error=False, description="SSO token of the engine")
+x_auth_token = APIKeyHeader(name="X-Auth-Token", auto_error=False,
+                            description="SSO token of the engine; on /v2/instances/{vm_id}/metadata and "
+                            "complete-lifecycle-action also the instance token of that VM")
 
 
 def http_error(error: AuthError) -> HTTPException:
@@ -142,6 +148,56 @@ async def authenticated(
         await authenticator.validate(token)
     except AuthError as e:
         raise http_error(e)
+
+
+async def authorize_for_instance(vm_id: uuid.UUID, token: str | None, db: AsyncSession, readers: bool) -> None:
+    """
+    The instance itself (its instance token), a user of the API, or with readers a reader of
+    metadata ([AUTH] metadata-reader-role-id). The token of another instance is refused (403)
+    without asking the SSO.
+    """
+    if not token:
+        raise http_error(Unauthorized("An SSO token of the engine or the instance token is required"))
+    owner = await metadata_crud.token_owner(db, token)
+    if owner is not None:
+        if owner == vm_id:
+            return
+        raise http_error(Forbidden("The token of another instance"))
+    # readers first: their check is remembered, a failed one of the users never is
+    if readers and config.AUTH_METADATA_READER_ROLE_ID:
+        try:
+            await metadata_readers.validate(token)
+            return
+        except Forbidden:
+            pass
+        except AuthError as e:
+            raise http_error(e)
+    try:
+        await authenticator.validate(token)
+    except AuthError as e:
+        raise http_error(e)
+
+
+async def instance_or_user(
+    vm_id: uuid.UUID,
+    db: AsyncSession = Depends(get_session),
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer),
+    header_token: Optional[str] = Security(x_auth_token),
+) -> None:
+    """The instance {vm_id} itself (its instance token) or a user of the API"""
+    await authorize_for_instance(vm_id, header_token or (credentials.credentials if credentials else None), db,
+                                 readers=False)
+
+
+async def instance_reader_or_user(
+    vm_id: uuid.UUID,
+    db: AsyncSession = Depends(get_session),
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer),
+    header_token: Optional[str] = Security(x_auth_token),
+) -> None:
+    """Also a reader of metadata ([AUTH] metadata-reader-role-id)"""
+    await authorize_for_instance(vm_id, header_token or (credentials.credentials if credentials else None), db,
+                                 readers=True)
 
 
 public = APIRouter(prefix="/v2", tags=["auth"])
@@ -994,11 +1050,51 @@ async def list_instance_lifecycle_actions(vm_id: uuid.UUID, db: AsyncSession = D
     return await lc.actions_of_instance(db, vm_id)
 
 
-@v2.post("/instances/{vm_id}/complete-lifecycle-action", response_model=LifecycleAction, tags=["lifecycle"],
-         responses={**NOT_FOUND, 409: error("Already completed, or several hooks wait: name one")})
+# ---- What the instance itself may do: an SSO token, or its instance token ----
+
+instance_public = APIRouter(prefix="/v2/instances")
+INSTANCE_ERRORS = {**ERRORS, 401: error("No token, or neither the engine nor the instance accepts it"),
+                   403: error("The user may not do this, or the token is the one of another instance")}
+
+
+def _api_ca_pem() -> str | None:
+    """The CA the helper in the guest trusts for the API: the engine's ([OVIRT] ca-file)"""
+    try:
+        with open(config.OVIRT_CA_FILE or "", encoding="ascii") as f:
+            pem = f.read()
+    except (OSError, ValueError):
+        return None
+    return pem if "BEGIN CERTIFICATE" in pem else None
+
+
+@instance_public.get("/{vm_id}/metadata", response_model=InstanceMetadata, response_model_exclude_none=True,
+                     tags=["metadata"], responses={**INSTANCE_ERRORS, **NOT_FOUND},
+                     dependencies=[Depends(instance_reader_or_user)])
+async def get_instance_metadata(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    The metadata of an instance of a group, in the paths of the AWS instance metadata (404: the
+    VM is in no group). For ovirt-ovn-metadata-agent-autoscaling on the hypervisors (an SSO token
+    with the role [AUTH] metadata-reader-role-id) and the instance itself (its instance token,
+    {{ instance_token }}); users of the API may read it too. Built from the database only.
+    """
+    rows = await metadata_crud.metadata_rows(db, vm_id)
+    if rows is None:
+        raise not_found("Instance")
+    inst, group, version, actions = rows
+    ca_pem = _api_ca_pem() if metadata.helper_wanted(version) else None
+    return metadata.build(inst, group, version, actions, config.public_api_url(), ca_pem)
+
+
+@instance_public.post("/{vm_id}/complete-lifecycle-action", response_model=LifecycleAction, tags=["lifecycle"],
+                      responses={**INSTANCE_ERRORS, **NOT_FOUND,
+                                 409: error("Already completed, or several hooks wait: name one")},
+                      dependencies=[Depends(instance_or_user)])
 async def complete_instance_lifecycle_action(vm_id: uuid.UUID, payload: InstanceLifecycleActionResult,
                                              db: AsyncSession = Depends(get_session)):
-    """Like AWS CompleteLifecycleAction with the instance id instead of the token"""
+    """
+    Like AWS CompleteLifecycleAction with the instance id instead of the token: by a user of the
+    API or by the instance itself (its instance token)
+    """
     try:
         action = await lc.complete_instance_action(db, vm_id, payload.lifecycle_hook_name, payload.result,
                                                    controller.clock())
@@ -1263,4 +1359,5 @@ async def list_activities(group_id: uuid.UUID, limit: int = Query(default=100, g
 
 app.include_router(public)
 app.include_router(lifecycle_public)
+app.include_router(instance_public)
 app.include_router(v2, responses=ERRORS)

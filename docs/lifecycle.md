@@ -273,7 +273,10 @@ write_files:
 ```
 
 The token gives the VM access to its own metadata (the termination notice, the lifecycle
-state) — the API for it comes with the metadata of VMs.
+state: `GET /v2/instances/{vm_id}/metadata`) and lets it complete its own lifecycle actions
+(`POST /v2/instances/{vm_id}/complete-lifecycle-action`), see [metadata.md](metadata.md). A
+hook without a notification target is meant for the instance: its lifecycle helper runs the
+scripts of `hooks.d/launching` or `hooks.d/terminating` and completes the action.
 
 ## Activities
 

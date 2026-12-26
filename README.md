@@ -19,8 +19,11 @@ background controller that keeps every group at the capacity it needs.
 - **Instance refresh** ([docs/instance-refresh.md](docs/instance-refresh.md)): the instances
   are replaced in batches by a new launch template version, with warmup, checkpoints, cancel
   and rollback; the maximum instance lifetime replaces old instances.
-
-Version 2.0 is being reworked: the metadata of the VMs is still to come.
+- **Metadata** ([docs/metadata.md](docs/metadata.md)): the VMs read their lifecycle state, the
+  termination warning, the rebalance recommendation and their tags as with the AWS instance
+  metadata service, through ovirt-ovn-metadata-agent on the hypervisors
+  (`ovirt-ovn-metadata-agent-autoscaling`) or the API; a lifecycle helper in the VM runs
+  scripts on these events and completes lifecycle hooks.
 
 ## How a group is scaled
 
@@ -132,6 +135,7 @@ former `template_id`, `vm_cpu` and `vm_ram`.
 | `placement` | `affinity` (`migratable`, `user_migratable`, `pinned`), `host_ids`, `affinity_group_ids`, `affinity_label_ids` |
 | `initialization` | laid over the template's: `custom_script`, `user_name`, `authorized_ssh_keys`, `dns_servers`, `dns_search`, `timezone`, `regenerate_ssh_keys`, `nic_configurations` |
 | `tags` | tags of the instances; a group tag with the same key wins |
+| `lifecycle_helper` | `true` (default): cloud-init guests get the lifecycle helper with their metadata ([docs/metadata.md](docs/metadata.md#the-lifecycle-helper)) |
 
 `custom_script` is what the OS of the template reads: cloud-config YAML for cloud-init, an
 ignition config (JSON) for CoreOS-like OS types, a sysprep answer file (XML) for Windows. It may
@@ -254,6 +258,7 @@ url = http://prometheus.example.com:9090
 | `AUTH` | `admin-role-id` / `admin-role-scope` | SuperUser (`00000000-0000-0000-0000-000000000001`) / `system` | `role`: the role, and where it has to be assigned (`system` or `any`) |
 | `AUTH` | `admin-group-attribute-name` / `admin-group-attribute-value` | `AAA_AUTHZ_GROUP_NAME;java.lang.String;0eebe54f-…` / — | `group`: the group attribute and its value (required) |
 | `AUTH` | `admin-user-name` | `admin@internal` | `username`: the one user allowed |
+| `AUTH` | `metadata-reader-role-id` | ReadOnlyAdmin (`def0000c-0000-0000-0000-def00000000c`) | Who may read the metadata of every instance: the engine account of ovirt-ovn-metadata-agent on the hypervisors (see [docs/metadata.md](docs/metadata.md#who-may-read-the-metadata)); empty: nobody but users and the instances |
 | `AUTH` | `token-cache-seconds` / `timeout` | `60` / `30` | How long a successful token check is remembered / seconds per SSO or engine API request |
 | `OVIRT` | `url`, `username`, `password`, `ca-file` | — | oVirt engine API (required); its host also serves the SSO the tokens are checked with |
 | `OVIRT` | `vm-ready-timeout` / `vm-ready-interval` | `1800` / `5` | Waiting for a new VM to leave `image_locked` (cloning disks takes time) |
@@ -307,6 +312,7 @@ where the engine's Apache passes it on to `127.0.0.1:8098`.
 | `ovirt-autoscaling-podman` | the service image run by a quadlet unit (podman >= 4.4) |
 | `ovirt-autoscaling-docker` | the service image run by a systemd unit with `docker run` |
 | `ovirt-autoscaling-image` | the image for hosts without registry access: loaded into podman or docker on installation |
+| `ovirt-ovn-metadata-agent-autoscaling` | for the hypervisors, next to ovirt-ovn-metadata-agent: the metadata of the instances for their VMs ([docs/metadata.md](docs/metadata.md#on-the-hypervisors-ovirt-ovn-metadata-agent-autoscaling)) |
 
 The unit is `ovirt-autoscaling` with all three of `ovirt-autoscaling`, `-podman` and `-docker`.
 They conflict with each other, and `dnf swap ovirt-autoscaling ovirt-autoscaling-podman` moves
@@ -426,7 +432,8 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/instances/{vm_id}/set-protection`, `.../detach` | `POST`: scale-in protection; take the instance out of its group, the VM keeps running |
 | `/v2/instances/{vm_id}/set-health`, `.../enter-standby`, `.../exit-standby` | `POST`: mark it unhealthy (it is replaced) or healthy again; standby and back |
 | `/v2/groups/{id}/load-balancers`, `/v2/load-balancer-attachments/{id}`, `.../members` | `GET`, `POST` (pool, port, subnet); `PATCH` (`deregistration_delay`), `DELETE` (202: the members drain, then go); `GET` |
-| `/v2/instances/{vm_id}/lifecycle-actions`, `.../complete-lifecycle-action` | `GET`; `POST` |
+| `/v2/instances/{vm_id}/lifecycle-actions`, `.../complete-lifecycle-action` | `GET`; `POST` (also with the instance token of the VM) |
+| `/v2/instances/{vm_id}/metadata` | `GET` the metadata of the instance, for the instance (its instance token), the hypervisors (`[AUTH] metadata-reader-role-id`) and users ([docs/metadata.md](docs/metadata.md)) |
 | `/v2/groups/{id}/lifecycle-hooks`, `/v2/lifecycle-hooks/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
 | `/v2/lifecycle-actions/{token}/complete`, `.../heartbeat` | `POST`, with the token of the action instead of an SSO token |
 | `/v2/notification-targets`, `/v2/notification-targets/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while used); `POST` |
@@ -437,6 +444,7 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycle.md). Load
 balancers, health, replacement and standby: [docs/load-balancing.md](docs/load-balancing.md).
 Instance refresh and maximum instance lifetime: [docs/instance-refresh.md](docs/instance-refresh.md).
+Metadata of the instances: [docs/metadata.md](docs/metadata.md).
 
 - Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
 - Policies: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
@@ -463,6 +471,8 @@ The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 Every `/v2` path but `/v2/tokens` and `/v2/lifecycle-actions/{token}/...` needs an SSO token of the engine, as
 `Authorization: Bearer <token>` or `X-Auth-Token: <token>`; without one the answer is 401, for
 a user `[AUTH] auth-plugin` does not allow 403. `/healthz` and `/metrics` are open.
+`/v2/instances/{vm_id}/metadata` and `.../complete-lifecycle-action` also take the instance
+token of that VM, and the metadata the role `[AUTH] metadata-reader-role-id`.
 
 - The WebAdmin plugin passes the session token of WebAdmin on. Scripts get one from
   `POST /v2/tokens` with `{"username": "admin@internal", "password": "..."}`.

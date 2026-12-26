@@ -293,6 +293,13 @@ class LaunchTemplateData(BaseModel):
     tags: Tags = Field(
         default_factory=dict, description="Tags of the instances; a group tag with the same key wins"
     )
+    lifecycle_helper: bool = Field(
+        default=True,
+        description="Guests with cloud-init get the lifecycle helper (ovirt-asg-helper) through their metadata "
+                    "(vendor_data2.json of ovirt-ovn-metadata-agent): it runs the scripts of "
+                    "/etc/ovirt-autoscaling/hooks.d on the termination warning, a rebalance recommendation "
+                    "and lifecycle actions",
+    )
 
     @model_validator(mode="after")
     def _check(self):

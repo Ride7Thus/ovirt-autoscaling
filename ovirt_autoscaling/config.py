@@ -72,6 +72,11 @@ def _options() -> dict[str, Option]:
             "AAA_AUTHZ_GROUP_NAME;java.lang.String;0eebe54f-b429-44f3-aa80-4704cbb16835",
         ),
         "AUTH_ADMIN_GROUP_ATTRIBUTE_VALUE": o("AUTH", "admin-group-attribute-value", None),
+        # Users with this role (scope admin-role-scope) may read the metadata of instances
+        # (GET /v2/instances/{id}/metadata) and nothing else: the account of
+        # ovirt-ovn-metadata-agent-autoscaling on the hosts. ReadOnlyAdmin, the role the
+        # metadata agent's account has; empty: only the users of the API and the instances
+        "AUTH_METADATA_READER_ROLE_ID": o("AUTH", "metadata-reader-role-id", "def0000c-0000-0000-0000-def00000000c"),
         # Seconds a successful token check is remembered (failures never are)
         "AUTH_TOKEN_CACHE_SECONDS": o("AUTH", "token-cache-seconds", 60, int),
         "AUTH_TIMEOUT": o("AUTH", "timeout", 30, int),
