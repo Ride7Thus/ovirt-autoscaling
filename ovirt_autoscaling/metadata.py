@@ -20,7 +20,6 @@ agent applies "cloud-init" as vendor data 2) and as the EC2 branches above.
 The tree is built from the database only: reading it costs no call to oVirt.
 """
 import base64
-import json
 from datetime import datetime, timezone
 from importlib import resources
 
@@ -168,19 +167,40 @@ def helper_config(api_url: str | None, vm_id: str, token: str | None, ca: bool) 
     return "\n".join(lines)
 
 
-def helper_cloud_init(api_url: str | None, vm_id: str, token: str | None, ca_pem: str | None = None) -> str:
-    """A #cloud-config part that installs the helper and starts its timer (once per instance)"""
+def helper_files(api_url: str | None, vm_id: str, token: str | None, ca_pem: str | None = None
+                 ) -> list[tuple[str, str, str]]:
+    """(path, mode, content) of what the helper needs in the guest"""
     files = [
-        {"path": HELPER_PATH, "permissions": "0755", "encoding": "b64", "content": _b64(helper_source())},
-        {"path": f"/etc/systemd/system/{HELPER}.service", "permissions": "0644",
-         "content": SERVICE_UNIT.format(path=HELPER_PATH)},
-        {"path": f"/etc/systemd/system/{HELPER}.timer", "permissions": "0644", "content": TIMER_UNIT},
-        {"path": HELPER_CONF, "permissions": "0600", "content": helper_config(api_url, vm_id, token, bool(ca_pem))},
+        (HELPER_PATH, "0755", helper_source()),
+        (f"/etc/systemd/system/{HELPER}.service", "0644", SERVICE_UNIT.format(path=HELPER_PATH)),
+        (f"/etc/systemd/system/{HELPER}.timer", "0644", TIMER_UNIT),
+        (HELPER_CONF, "0600", helper_config(api_url, vm_id, token, bool(ca_pem))),
     ]
     if ca_pem:
-        files.append({"path": HELPER_CA, "permissions": "0644", "content": ca_pem})
-    commands = [["mkdir", "-p", *[f"/etc/ovirt-autoscaling/hooks.d/{d}" for d in HOOK_DIRS]],
-                ["systemctl", "daemon-reload"],
-                ["systemctl", "enable", "--now", f"{HELPER}.timer"]]
-    # JSON is YAML: no YAML library needed, and nothing is left to quoting
-    return "#cloud-config\n" + json.dumps({"write_files": files, "runcmd": commands}, indent=1) + "\n"
+        files.append((HELPER_CA, "0644", ca_pem))
+    return files
+
+
+def helper_cloud_init(api_url: str | None, vm_id: str, token: str | None, ca_pem: str | None = None) -> str:
+    """
+    A shell script part of the vendor data that installs the helper and starts its timer
+    (cloud-init runs vendor scripts once per instance, module scripts_vendor).
+
+    Not a #cloud-config part: the user data of the version would replace its write_files and
+    runcmd (cloud-init lets user data override vendor data, lists included).
+    """
+    lines = [
+        "#!/bin/sh",
+        "# ovirt-autoscaling: installs the lifecycle helper of the instance (vendor data)",
+        "set -e",
+        "mkdir -p " + " ".join(f"'/etc/ovirt-autoscaling/hooks.d/{d}'" for d in HOOK_DIRS),
+    ]
+    for path, mode, content in helper_files(api_url, vm_id, token, ca_pem):
+        # the content goes through base64: nothing is left to the quoting of the shell
+        lines += [
+            f"mkdir -p '{path.rsplit('/', 1)[0]}'",
+            f"rm -f '{path}'; (umask 077; echo '{_b64(content)}' | base64 -d > '{path}')",
+            f"chmod {mode} '{path}'",
+        ]
+    lines += ["systemctl daemon-reload", f"systemctl enable --now {HELPER}.timer", ""]
+    return "\n".join(lines)

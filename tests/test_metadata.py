@@ -1,12 +1,11 @@
 """Stage 11: the metadata of instances (GET /v2/instances/{id}/metadata) and who may read it"""
-import base64
+import subprocess
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
-import yaml
 from aioresponses import aioresponses
 from sqlalchemy import update
 
@@ -93,7 +92,7 @@ def test_the_tree_follows_the_instance_through_its_life(monkeypatch):
                                      "complete-url": f"{API_URL}/v2/instances/{vm}/complete-lifecycle-action",
                                      "actions": []}
         assert "spot" not in tree and "events" not in tree
-        assert tree["cloud-init"].startswith("#cloud-config\n")
+        assert tree["cloud-init"].startswith("#!/bin/sh\n")
 
         # scheduled to be replaced (an instance refresh, the maximum lifetime)
         async with get_db() as db:
@@ -235,18 +234,32 @@ def test_the_helper_comes_with_cloud_init_guests_only():
     inst, group, _ = fake()
     assert "cloud-init" not in metadata.build(inst, group, None, [], API_URL)
 
+def test_the_helper_part_is_a_vendor_script_that_installs_it(tmp_path):
+    """A shell script, not #cloud-config: user data would replace its write_files and runcmd"""
     inst, group, version = fake(init_kind="cloud_init")
     part = metadata.build(inst, group, version, [], API_URL, ca_pem="-----BEGIN CERTIFICATE-----\n")["cloud-init"]
-    assert part.startswith("#cloud-config\n")
-    config_ = yaml.safe_load(part)
-    files = {f["path"]: f for f in config_["write_files"]}
-    helper = files[metadata.HELPER_PATH]
-    assert helper["permissions"] == "0755"
-    assert base64.b64decode(helper["content"]).decode() == metadata.helper_source()
-    conf = files[metadata.HELPER_CONF]
-    assert conf["permissions"] == "0600"
-    assert f"api-url = {API_URL}\n" in conf["content"] and "instance-token = tok\n" in conf["content"]
-    assert f"ca-file = {metadata.HELPER_CA}\n" in conf["content"]
-    assert files[metadata.HELPER_CA]["content"].startswith("-----BEGIN CERTIFICATE-----")
-    assert "ExecStart=/bin/sh -c 'exec \"$$(command -v python3" in files["/etc/systemd/system/ovirt-asg-helper.service"]["content"]
-    assert ["systemctl", "enable", "--now", "ovirt-asg-helper.timer"] in config_["runcmd"]
+    assert part.startswith("#!/bin/sh\n")
+
+    # run it with the paths under tmp_path and a systemctl that records its calls
+    root, bin_ = tmp_path / "root", tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "systemctl").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/systemctl.log\n")
+    (bin_ / "systemctl").chmod(0o755)
+    script = part.replace("'/", f"'{root}/")
+    subprocess.run(["sh", "-c", script], check=True, env={"PATH": f"{bin_}:/usr/bin:/bin"})
+
+    def file(path):
+        p = root / path.lstrip("/")
+        return p.read_text(), oct(p.stat().st_mode & 0o777)
+
+    assert file(metadata.HELPER_PATH) == (metadata.helper_source(), "0o755")
+    conf, mode = file(metadata.HELPER_CONF)
+    assert mode == "0o600"
+    assert f"api-url = {API_URL}\n" in conf and "instance-token = tok\n" in conf
+    assert f"ca-file = {metadata.HELPER_CA}\n" in conf
+    assert file(metadata.HELPER_CA)[0].startswith("-----BEGIN CERTIFICATE-----")
+    assert "ExecStart=/bin/sh -c 'exec \"$$(command -v python3" in file("/etc/systemd/system/ovirt-asg-helper.service")[0]
+    assert sorted(p.name for p in (root / "etc/ovirt-autoscaling/hooks.d").iterdir()) == sorted(metadata.HOOK_DIRS)
+    assert (tmp_path / "systemctl.log").read_text() == "daemon-reload\nenable --now ovirt-asg-helper.timer\n"
+    # the instance token is in the script only base64-encoded, like every file
+    assert "tok\n" not in part

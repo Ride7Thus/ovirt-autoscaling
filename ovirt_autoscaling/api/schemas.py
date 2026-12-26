@@ -494,8 +494,9 @@ class InstanceMetadata(_Tree):
     lifecycle: MetadataLifecycle
     cloud_init: Optional[str] = Field(
         default=None, alias="cloud-init",
-        description="A cloud-init part that installs the lifecycle helper (cloud-init guests, lifecycle_helper "
-                    "of the launch template version); ovirt-ovn-metadata-agent applies it as vendor data")
+        description="A cloud-init part, a shell script, that installs the lifecycle helper (cloud-init guests, "
+                    "lifecycle_helper of the launch template version); ovirt-ovn-metadata-agent applies it as "
+                    "vendor data")
 
 
 class ErrorDetail(BaseModel):

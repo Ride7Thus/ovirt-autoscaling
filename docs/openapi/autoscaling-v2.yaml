@@ -5269,8 +5269,9 @@ components:
           - type: string
           - type: 'null'
           title: Cloud-Init
-          description: A cloud-init part that installs the lifecycle helper (cloud-init guests, lifecycle_helper
-            of the launch template version); ovirt-ovn-metadata-agent applies it as vendor data
+          description: A cloud-init part, a shell script, that installs the lifecycle helper (cloud-init
+            guests, lifecycle_helper of the launch template version); ovirt-ovn-metadata-agent applies
+            it as vendor data
       type: object
       required:
       - autoscaling

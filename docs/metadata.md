@@ -32,14 +32,14 @@ The lifecycle helper (below) reads the first one and falls back to the third.
     "actions": [{"id": "…", "lifecycle-hook-name": "drain", "lifecycle-transition": "autoscaling:EC2_INSTANCE_TERMINATING",
                  "expires-at": "2026-12-25T11:02:00Z", "for-instance": true}]
   },
-  "cloud-init": "#cloud-config\n…"
+  "cloud-init": "#!/bin/sh\n# ovirt-autoscaling: installs the lifecycle helper …"
 }
 ```
 
 | Key | AWS path | When |
 |---|---|---|
 | `autoscaling.target-lifecycle-state` | `meta-data/autoscaling/target-lifecycle-state` | always, see below |
-| `tags` | `meta-data/tags/instance/` | always: the tags of the launch template version, then of the group (the group wins), and `aws:autoscaling:groupName` |
+| `tags` | `meta-data/tags/instance/` | always: the tags of the launch template version, then of the group (the group wins), and `aws:autoscaling:groupName`. The EC2 path needs `[METADATA] ec2-instance-tags=true` in the configuration of the agent (off by default) |
 | `spot.instance-action`, `spot.termination-time` | `meta-data/spot/instance-action`, `spot/termination-time` | from the termination warning on (`InService:TerminationNotice`), with the time the VM goes; absent before, and when a warning is cancelled |
 | `events.recommendations.rebalance.noticeTime` | `meta-data/events/recommendations/rebalance` | while the instance is scheduled to be replaced: instance refresh, maximum instance lifetime ([instance-refresh.md](instance-refresh.md)) |
 | `lifecycle` | — | the API, the instance token and the open lifecycle actions of the instance |
@@ -72,8 +72,13 @@ curl -X POST -H "X-Auth-Token: $INSTANCE_TOKEN" -H 'Content-Type: application/js
 ## The lifecycle helper
 
 A launch template version with `lifecycle_helper: true` (the default) and cloud-init (or no
-initialization) gives its instances the `cloud-init` part of the tree. The agent hands it to
-cloud-init as vendor data 2, which on the first boot installs:
+initialization) gives its instances the `cloud-init` part of the tree: a shell script. The agent
+hands it to cloud-init as vendor data 2, and the module `scripts_vendor` of cloud-init (in the
+default `cloud.cfg` of the distributions) runs it once per instance. It is a script and not a
+`#cloud-config` part because cloud-init lets user data override vendor data: the `write_files`
+or `runcmd` of a `custom_script` would replace those of the helper. A guest whose
+configuration turns vendor data off (`vendor_data: {enabled: false}`) does not get the helper.
+On the first boot the script installs:
 
 | File | |
 |---|---|
@@ -207,3 +212,4 @@ API, 15 seconds are enough.
 | hypervisor `target.conf` | `[TARGET] timeout`, `cache-ttl`, `negative-cache-ttl`, `stale-ttl` | `3`, `5`, `60`, `600` | seconds |
 | hypervisor `target.conf` | `[ENGINE] url`, `user`, `password-file`, `ca-file` | those of the agent | the account the API is asked with |
 | VM `helper.conf` | `source`, `imds-url`, `api-url`, `vm-id`, `instance-token`, `ca-file`, `complete` | `imds`, …, `true` | written by the `cloud-init` part |
+| agent | `[METADATA] ec2-instance-tags` | `false` | `true`: the tags of the tree at `meta-data/tags/instance/` |
