@@ -94,7 +94,9 @@ def _mysql_now(element, compiler, **kw):
 
 @compiles(db_now, "sqlite")
 def _sqlite_now(element, compiler, **kw):
-    return "(CURRENT_TIMESTAMP)"
+    # UTC with milliseconds (CURRENT_TIMESTAMP has whole seconds: rows written in the same
+    # second would list in no order); compares as text with the values written from Python
+    return "(strftime('%Y-%m-%d %H:%M:%f', 'now'))"
 
 
 class db_now_plus(FunctionElement):  # noqa: N801

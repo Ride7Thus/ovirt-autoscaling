@@ -17,6 +17,7 @@ from ovirt_autoscaling.db.schemas import (
     ClusterConfigurationProfileUpdate,
     ComparisonOperator,
     Description,
+    InstanceRefreshResponse,
     InstanceResponse,
     LaunchName,
     LaunchTemplateData,
@@ -25,6 +26,7 @@ from ovirt_autoscaling.db.schemas import (
     MetricName,
     SetDesiredCapacity,
 )
+from ovirt_autoscaling.db.schemas import InstanceRefreshCreate as InstanceRefreshCreateBase
 
 
 class Group(AutoScalingGroupResponse):
@@ -146,6 +148,19 @@ class EnterStandby(BaseModel):
         default=False, description="Lower desired_capacity by one (409 at min_size); otherwise the group "
                                    "launches a replacement"
     )
+
+
+# ---- Instance refresh ----
+
+class InstanceRefreshCreate(InstanceRefreshCreateBase):
+    pass
+
+
+class InstanceRefresh(InstanceRefreshResponse):
+    """
+    Like an AWS instance refresh. Active: Pending, InProgress, Cancelling, RollbackInProgress;
+    ended: Successful, Failed, Cancelled, RollbackSuccessful, RollbackFailed.
+    """
 
 
 # ---- Load balancers ----

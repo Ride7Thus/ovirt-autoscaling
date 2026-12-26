@@ -145,6 +145,8 @@ class AutoScalingGroup(Base):
     # and in service, and how many may run, while instances are replaced (% of desired_capacity)
     min_healthy_percentage = Column(Integer, nullable=True)
     max_healthy_percentage = Column(Integer, nullable=True)
+    # Seconds an instance may serve before it is replaced (null: no limit)
+    max_instance_lifetime = Column(Integer, nullable=True)
     created_at = created_at()
     updated_at = updated_at()
 
@@ -220,9 +222,83 @@ class Instance(Base):
     # terminated); cleared once this one is in service. Such an instance does not count
     # towards the desired capacity until then.
     replacement_of = Column(Uuid, nullable=True)
+    # Since when the instance is scheduled to be replaced (an instance refresh, its maximum
+    # lifetime): the rebalance recommendation of its metadata
+    rebalance_recommended_at = Column(UtcDateTime(), nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")
+
+
+class InstanceRefresh(Base):
+    """
+    Like an AWS instance refresh: the instances of a group are replaced, in batches bounded by
+    the minimum and maximum healthy percentage, by instances of the launch template version the
+    group launches (the desired configuration, when given, is set on the group at the start).
+    """
+    __tablename__ = "instance_refresh"
+    __table_args__ = (Index("ix_instance_refresh_group", "autoscaling_group_id"),)
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    autoscaling_group_id = Column(Uuid, ForeignKey("autoscaling_group.id", ondelete="CASCADE"), nullable=False)
+    status = Column(Str(), nullable=False)
+    status_reason = Column(Text, nullable=True)
+    # The desired configuration as requested (null: the configuration of the group)
+    desired_launch_template_id = Column(Uuid, nullable=True)
+    desired_launch_template_version = Column(Str(), nullable=True)
+    # The configuration of the group before it, restored by a rollback
+    previous_launch_template_id = Column(Uuid, nullable=True)
+    previous_launch_template_version = Column(Str(), nullable=True)
+    # The version the instances are replaced with, resolved when the refresh (or its rollback) starts
+    target_launch_template_id = Column(Uuid, nullable=True)
+    target_launch_template_version = Column(Integer, nullable=True)
+    # Preferences
+    min_healthy_percentage = Column(Integer, nullable=False)
+    max_healthy_percentage = Column(Integer, nullable=False)
+    instance_warmup = Column(Integer, nullable=False)
+    skip_matching = Column(Boolean, nullable=False, default=False)
+    checkpoint_percentages = Column(JSON, nullable=True)
+    checkpoint_delay = Column(Integer, nullable=False, default=3600)
+    auto_rollback = Column(Boolean, nullable=False, default=False)
+    scale_in_protected_instances = Column(Str(), nullable=False, default="Ignore")
+    # The VMs to replace, chosen when the refresh (or its rollback) starts (null: not chosen yet)
+    instance_ids = Column(JSON, nullable=True)
+    instances_to_update = Column(Integer, nullable=False, default=0)
+    percentage_complete = Column(Integer, nullable=False, default=0)
+    last_checkpoint = Column(Integer, nullable=False, default=0)
+    checkpoint_until = Column(UtcDateTime(), nullable=True)
+    start_time = Column(UtcDateTime(), nullable=True)
+    end_time = Column(UtcDateTime(), nullable=True)
+    created_at = created_at()
+    updated_at = updated_at()
+
+    @property
+    def desired_configuration(self) -> dict | None:
+        if self.desired_launch_template_id is None:
+            return None
+        return {"launch_template_id": self.desired_launch_template_id,
+                "launch_template_version": self.desired_launch_template_version}
+
+    @property
+    def rollback_configuration(self) -> dict | None:
+        """What a rollback restores: the configuration of the group before the refresh"""
+        if self.previous_launch_template_id is None:
+            return None
+        return {"launch_template_id": self.previous_launch_template_id,
+                "launch_template_version": self.previous_launch_template_version}
+
+    @property
+    def preferences(self) -> dict:
+        return {
+            "min_healthy_percentage": self.min_healthy_percentage,
+            "max_healthy_percentage": self.max_healthy_percentage,
+            "instance_warmup": self.instance_warmup,
+            "skip_matching": self.skip_matching,
+            "checkpoint_percentages": self.checkpoint_percentages,
+            "checkpoint_delay": self.checkpoint_delay,
+            "auto_rollback": self.auto_rollback,
+            "scale_in_protected_instances": self.scale_in_protected_instances,
+        }
 
 
 class LbAttachment(Base):

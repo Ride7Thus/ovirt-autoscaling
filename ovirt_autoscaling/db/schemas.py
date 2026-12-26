@@ -81,6 +81,140 @@ class InstanceMaintenancePolicy(BaseModel):
         return self
 
 
+# Like AWS: an instance may serve between one day and one year before it is replaced
+MIN_INSTANCE_LIFETIME = 86400
+MAX_INSTANCE_LIFETIME = 31536000
+InstanceLifetime = Annotated[int, Field(
+    ge=0, le=MAX_INSTANCE_LIFETIME,
+    description=f"Seconds an instance may serve before it is replaced: 0 or null (no limit) or "
+                f"{MIN_INSTANCE_LIFETIME}..{MAX_INSTANCE_LIFETIME}",
+)]
+
+
+def check_instance_lifetime(seconds: Optional[int]) -> None:
+    if seconds and seconds < MIN_INSTANCE_LIFETIME:
+        raise ValueError(f"max_instance_lifetime must be 0 (no limit) or within "
+                         f"[{MIN_INSTANCE_LIFETIME}, {MAX_INSTANCE_LIFETIME}]")
+
+
+# ----------------------------
+# Instance refresh
+# ----------------------------
+
+RefreshStatus = Literal["Pending", "InProgress", "Successful", "Failed", "Cancelling", "Cancelled",
+                        "RollbackInProgress", "RollbackSuccessful", "RollbackFailed"]
+# What happens to the instances protected from scale in: replaced too, left as they are, or
+# the refresh waits until their protection is removed
+ProtectedInstances = Literal["Refresh", "Ignore", "Wait"]
+MAX_WARMUP = 7200
+MAX_CHECKPOINT_DELAY = 172800
+
+
+class DesiredConfiguration(BaseModel):
+    """The launch template version the group launches from the start of the refresh"""
+    launch_template_id: uuid.UUID
+    launch_template_version: VersionRef = DEFAULT_VERSION
+
+
+class RefreshPreferences(BaseModel):
+    """Like the preferences of an AWS instance refresh"""
+    min_healthy_percentage: Optional[int] = Field(
+        default=None, ge=0, le=100,
+        description="% of desired_capacity that stays in service; default: the instance maintenance policy "
+                    "of the group, or 90",
+    )
+    max_healthy_percentage: Optional[int] = Field(
+        default=None, ge=100, le=200,
+        description="% of desired_capacity that may run at a time (above 100: new instances are launched "
+                    "before the old ones are terminated); default: the instance maintenance policy, or 100",
+    )
+    instance_warmup: Optional[int] = Field(
+        default=None, ge=0, le=MAX_WARMUP,
+        description="Seconds a new instance is in service before it counts as healthy; "
+                    "default: health_check_grace_period of the group",
+    )
+    skip_matching: bool = Field(
+        default=False, description="Instances already of the desired launch template version are not replaced"
+    )
+    checkpoint_percentages: Optional[list[int]] = Field(
+        default=None, description="Ascending percentages of replaced instances to wait at; the last one is 100"
+    )
+    checkpoint_delay: int = Field(default=3600, ge=0, le=MAX_CHECKPOINT_DELAY,
+                                  description="Seconds to wait at a checkpoint")
+    auto_rollback: bool = Field(
+        default=False, description="If the refresh fails, the previous configuration is restored and the "
+                                   "replaced instances are replaced back (needs desired_configuration)"
+    )
+    scale_in_protected_instances: ProtectedInstances = Field(
+        default="Ignore", description="Refresh: replaced too; Ignore: left as they are; Wait: the refresh waits "
+                                      "until their protection is removed. Standby instances are always left."
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        # with only one of them given, the pair is checked with the default of the group (API)
+        if self.min_healthy_percentage is not None and self.max_healthy_percentage is not None:
+            InstanceMaintenancePolicy(min_healthy_percentage=self.min_healthy_percentage,
+                                      max_healthy_percentage=self.max_healthy_percentage)
+        checkpoints = self.checkpoint_percentages
+        if checkpoints is not None:
+            if not checkpoints:
+                raise ValueError("checkpoint_percentages must not be empty")
+            if any(not 1 <= c <= 100 for c in checkpoints) or any(a >= b for a, b in zip(checkpoints, checkpoints[1:])):
+                raise ValueError("checkpoint_percentages must be ascending, within [1, 100]")
+            if checkpoints[-1] != 100:
+                raise ValueError("The last of checkpoint_percentages must be 100")
+        return self
+
+
+class InstanceRefreshCreate(BaseModel):
+    """Like AWS StartInstanceRefresh"""
+    desired_configuration: Optional[DesiredConfiguration] = Field(
+        default=None, description="Set on the group at the start; null: the instances are replaced by the "
+                                  "current configuration of the group"
+    )
+    preferences: RefreshPreferences = Field(default_factory=RefreshPreferences)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.preferences.auto_rollback and self.desired_configuration is None:
+            raise ValueError("auto_rollback needs desired_configuration: there is nothing to roll back to")
+        return self
+
+
+class RefreshPreferencesResponse(BaseModel):
+    """The preferences of a refresh with the defaults resolved"""
+    min_healthy_percentage: int
+    max_healthy_percentage: int
+    instance_warmup: int
+    skip_matching: bool
+    checkpoint_percentages: Optional[list[int]] = None
+    checkpoint_delay: int
+    auto_rollback: bool
+    scale_in_protected_instances: ProtectedInstances
+
+
+class InstanceRefreshResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    autoscaling_group_id: uuid.UUID
+    status: RefreshStatus
+    status_reason: Optional[str] = None
+    start_time: Optional[datetime] = Field(default=None, description="When the instances to replace were chosen")
+    end_time: Optional[datetime] = None
+    percentage_complete: int = Field(description="% of the instances to replace that were replaced")
+    instances_to_update: int = Field(description="Instances still to replace")
+    checkpoint_until: Optional[datetime] = Field(default=None, description="Waiting at a checkpoint until then")
+    desired_configuration: Optional[DesiredConfiguration] = None
+    rollback_configuration: Optional[DesiredConfiguration] = Field(
+        default=None, description="The configuration of the group before the refresh: what a rollback restores"
+    )
+    preferences: RefreshPreferencesResponse
+    created_at: datetime
+    updated_at: datetime
+
+
 # ----------------------------
 # Launch templates
 # ----------------------------
@@ -261,6 +395,7 @@ class AutoScalingGroupBase(BaseModel):
     instance_maintenance_policy: Optional[InstanceMaintenancePolicy] = Field(
         default=None, description="null: an unhealthy instance is terminated first, all at once"
     )
+    max_instance_lifetime: Optional[InstanceLifetime] = None
 
 
 class AutoScalingGroupCreate(AutoScalingGroupBase):
@@ -275,6 +410,8 @@ class AutoScalingGroupCreate(AutoScalingGroupBase):
     def _check_sizes(self):
         check_min_max(self.min_size, self.max_size)
         check_termination_notice(self.termination_notice_seconds)
+        check_instance_lifetime(self.max_instance_lifetime)
+        self.max_instance_lifetime = self.max_instance_lifetime or None
         return self
 
 
@@ -298,11 +435,13 @@ class AutoScalingGroupUpdate(BaseModel):
     instance_maintenance_policy: Optional[InstanceMaintenancePolicy] = Field(
         default=None, description="null removes the policy"
     )
+    max_instance_lifetime: Optional[InstanceLifetime] = Field(default=None, description="0 or null: no limit")
 
     @model_validator(mode="after")
     def _check_sizes(self):
         check_min_max(self.min_size, self.max_size)
         check_termination_notice(self.termination_notice_seconds)
+        check_instance_lifetime(self.max_instance_lifetime)
         return self
 
 
@@ -366,6 +505,10 @@ class InstanceResponse(InstanceBase):
     health_status_reason: Optional[str] = Field(default=None, description="Why the instance is unhealthy")
     replacement_of: Optional[uuid.UUID] = Field(
         default=None, description="The VM this instance replaces, until it is in service"
+    )
+    rebalance_recommended_at: Optional[datetime] = Field(
+        default=None, description="Since when the instance is scheduled to be replaced (instance refresh, "
+                                  "maximum instance lifetime)"
     )
     created_at: datetime
     updated_at: datetime

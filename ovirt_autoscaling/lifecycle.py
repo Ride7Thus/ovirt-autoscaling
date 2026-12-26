@@ -17,6 +17,9 @@ Terminating:Proceed: a Kubernetes node is drained, then the VM is deleted, then 
 EnteringStandby and Detaching last the deregistration delay as well; without load balancers the
 instance is in Standby (or detached) right away.
 
+An instance refresh replaces the instances of a group like the replacement of unhealthy ones
+(a replacement first, or the instance terminated first); its statuses are below.
+
 Instance.status keeps 'failed' (the watchdog deletes the instance), 'terminating' (from the
 termination notice on), 'standby' and 'detaching': such instances do not count towards the
 desired capacity.
@@ -90,6 +93,32 @@ IN_PROGRESS = "InProgress"
 SUCCESSFUL = "Successful"
 FAILED = "Failed"
 CANCELLED = "Cancelled"
+
+# Statuses of an instance refresh (AWS names)
+REFRESH_PENDING = "Pending"
+REFRESH_IN_PROGRESS = "InProgress"
+REFRESH_SUCCESSFUL = "Successful"
+REFRESH_FAILED = "Failed"
+REFRESH_CANCELLING = "Cancelling"
+REFRESH_CANCELLED = "Cancelled"
+REFRESH_ROLLBACK_IN_PROGRESS = "RollbackInProgress"
+REFRESH_ROLLBACK_SUCCESSFUL = "RollbackSuccessful"
+REFRESH_ROLLBACK_FAILED = "RollbackFailed"
+REFRESH_STATUSES = (REFRESH_PENDING, REFRESH_IN_PROGRESS, REFRESH_SUCCESSFUL, REFRESH_FAILED, REFRESH_CANCELLING,
+                    REFRESH_CANCELLED, REFRESH_ROLLBACK_IN_PROGRESS, REFRESH_ROLLBACK_SUCCESSFUL,
+                    REFRESH_ROLLBACK_FAILED)
+# A group has at most one refresh in one of these
+REFRESH_ACTIVE = (REFRESH_PENDING, REFRESH_IN_PROGRESS, REFRESH_CANCELLING, REFRESH_ROLLBACK_IN_PROGRESS)
+# scale_in_protected_instances: replace them too, leave them as they are, or wait until their
+# protection is removed
+PROTECTED_REFRESH = "Refresh"
+PROTECTED_IGNORE = "Ignore"
+PROTECTED_WAIT = "Wait"
+PROTECTED_MODES = (PROTECTED_REFRESH, PROTECTED_IGNORE, PROTECTED_WAIT)
+# Without an instance maintenance policy: the defaults of AWS for an instance refresh (and here
+# for the replacement of instances at their maximum lifetime)
+DEFAULT_MIN_HEALTHY = 90
+DEFAULT_MAX_HEALTHY = 100
 
 
 def initial_state(status: str | None, provisioned: bool) -> str:

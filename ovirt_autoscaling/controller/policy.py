@@ -12,6 +12,8 @@ UP_OPERATORS = (">", ">=")
 DOWN_OPERATORS = ("<", "<=")
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# Sorts instances that are not in service yet after those that are
+FAR_FUTURE = datetime(9999, 1, 1, tzinfo=timezone.utc)
 
 REQUEST_METRICS = {"cpu_requests": "cpu", "ram_requests": "memory"}
 
@@ -302,6 +304,43 @@ def plan_replacement(unhealthy: list, *, desired: int, in_service: int, pending:
     if allowed == 0 and pending == 0 and replacing == 0 and terminating_unhealthy == 0:
         allowed = 1
     return ReplacementPlan(terminate=list(unhealthy[:allowed]), no_room=no_room)
+
+
+def refresh_percentage(total: int, remaining: int) -> int:
+    """Percentage of the instances of an instance refresh that were replaced"""
+    if total <= 0:
+        return 100
+    return (total - remaining) * 100 // total
+
+
+def next_checkpoint(checkpoints: list[int] | None, last: int, percentage: int) -> int | None:
+    """
+    The checkpoint an instance refresh has reached and not waited at yet: the highest one above
+    `last` and at most `percentage`. 100 is the end of the refresh, not a pause.
+    """
+    reached = [c for c in checkpoints or () if last < c <= percentage and c < 100]
+    return max(reached) if reached else None
+
+
+def refresh_candidates(instances: list, ids: list[str], protected_mode: str) -> list:
+    """
+    The instances of an instance refresh to replace now, oldest first: still serving, healthy
+    (an unhealthy one is replaced by its health check), not protected from scale in unless the
+    refresh replaces those too
+    """
+    wanted = set(ids)
+    chosen = [i for i in instances if str(i.instance_id) in wanted and i.health_status != "Unhealthy"
+              and (protected_mode == "Refresh" or not i.protected_from_scale_in)]
+    return sorted(chosen, key=lambda i: (ensure_aware(i.provisioned_at) or FAR_FUTURE, str(i.instance_id)))
+
+
+def expired_instances(instances: list, lifetime: int | None, now: datetime) -> list:
+    """Instances in service longer than the maximum instance lifetime of the group, oldest first"""
+    if not lifetime:
+        return []
+    limit = timedelta(seconds=lifetime)
+    old = [i for i in instances if i.provisioned_at is not None and ensure_aware(i.provisioned_at) + limit <= now]
+    return sorted(old, key=lambda i: ensure_aware(i.provisioned_at))
 
 
 def drain_order(idle_instances: list, loads: dict[str, float], launch=None) -> list:

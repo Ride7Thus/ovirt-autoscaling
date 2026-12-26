@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import socket
 import time
@@ -12,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from ovirt_autoscaling import config, lifecycle
 from ovirt_autoscaling.controller import policy
 from ovirt_autoscaling.controller.balancing import Balancer, RegistrationPending
-from ovirt_autoscaling.db import lb_crud
+from ovirt_autoscaling.db import lb_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import (
     acquire_lease,
@@ -415,8 +416,10 @@ class ScalingController:
           3. delete drained instances that have become idle
           4. the members of the load balancer pools, standby and detaching instances
           5. health checks; unhealthy instances are replaced (instance maintenance policy)
-          6. create / drain instances so that serving instances == desired_capacity
-          7. evaluate scaling rules (they change desired_capacity), in the 'metrics' mode only
+          6. the active instance refresh, or the instances past their maximum lifetime, are replaced
+          7. create / drain instances so that serving instances == desired_capacity
+          8. evaluate scaling rules (they change desired_capacity), in the 'metrics' mode only;
+             no scale in while an instance refresh is active
         """
         logger.info(f"[{group.name}] Starting evaluate_and_scale")
 
@@ -454,6 +457,10 @@ class ScalingController:
         if await self._check_health(group, state):
             state = await self._state(db, group)
         if await self._replace_unhealthy(db, group, state, profile_limit):
+            state = await self._state(db, group)
+        if await self._refresh(db, group, state, profile_limit):
+            state = await self._state(db, group)
+        if await self._replace_expired(db, group, state, profile_limit):
             state = await self._state(db, group)
 
         self._record_stats(group, state)
@@ -622,6 +629,12 @@ class ScalingController:
             logger.info(f"[{group.name}] {label} blocked: at min_size={group.min_size}")
             return
 
+        refreshing = await refresh_crud.active_refresh(db, group.id) is not None
+        await self._end_read(db)
+        if refreshing:
+            logger.info(f"[{group.name}] {label} paused: an instance refresh is in progress")
+            return
+
         if state.pending_count > 0:
             logger.info(f"[{group.name}] {label} blocked: {state.pending_count} instances still provisioning")
             return
@@ -762,8 +775,7 @@ class ScalingController:
         if not unhealthy:
             return False
         gid = str(group.id)
-        replaced = {str(i.replacement_of) for i in state.replacements}
-        replaced |= {old for old, g in self._replacing.items() if g == gid}
+        replaced = self._replacing_ids(gid, state)
         todo = [i for i in unhealthy if str(i.instance_id) not in replaced and str(i.instance_id) not in self._deleting]
         if not todo:
             return False
@@ -776,16 +788,40 @@ class ScalingController:
             min_pct=group.min_healthy_percentage, max_pct=group.max_healthy_percentage,
             room=None if profile_limit is None else profile_limit - state.occupying_count,
         )
+        self._warn_no_room(group, plan, "unhealthy instances")
+        return await self._replace_instances(
+            db, group, by_id, plan,
+            lambda inst, name: (f"An instance was started to replace the unhealthy instance {name} "
+                                f"({inst.health_status_reason or 'unhealthy'})"),
+            lambda inst, name: (f"An unhealthy instance was taken out of service "
+                                f"({inst.health_status_reason or 'unhealthy'})"),
+        )
+
+    def _replacing_ids(self, gid: str, state: GroupState) -> set[str]:
+        """The instances of the group whose replacement is being launched"""
+        ids = {str(i.replacement_of) for i in state.replacements}
+        return ids | {old for old, g in self._replacing.items() if g == gid}
+
+    def _warn_no_room(self, group, plan: policy.ReplacementPlan, what: str):
+        gid = str(group.id)
         if plan.no_room:
-            logger.warning(f"[{group.name}] No room in the cluster profile for a replacement: unhealthy instances "
+            logger.warning(f"[{group.name}] No room in the cluster profile for a replacement: {what} "
                            f"are terminated first")
             self.notifier.send_warning(
-                f"[{group.name}] The cluster profile has no room to launch a replacement first: unhealthy "
-                f"instances are terminated first", throttle_key=f"{gid}:replace-room"
+                f"[{group.name}] The cluster profile has no room to launch a replacement first: {what} "
+                f"are terminated first", throttle_key=f"{gid}:replace-room"
             )
         else:
             self.notifier.reset(f"{gid}:replace-room")
 
+    async def _replace_instances(self, db, group, by_id: dict, plan: policy.ReplacementPlan, launch_cause,
+                                 terminate_cause) -> bool:
+        """
+        A replacement plan: replacements launched first (the instance leaves once its
+        replacement is in service), or instances terminated first (the reconciliation fills the
+        gap). The causes are functions of the instance and its name. True when something started.
+        """
+        gid = str(group.id)
         launch = self._launch.get(gid)
         for iid in plan.launch:
             if launch is None:
@@ -793,10 +829,7 @@ class ScalingController:
                                          f"{group.launch_template_version} not found", throttle_key=f"{gid}:launch")
                 break
             name = await self._vm_name(by_id[iid], group.naming_template)
-            info = replace(GroupInfo.of(group, launch), cause=(
-                f"An instance was started to replace the unhealthy instance {name} "
-                f"({by_id[iid].health_status_reason or 'unhealthy'})"
-            ))
+            info = replace(GroupInfo.of(group, launch), cause=launch_cause(by_id[iid], name))
             self._replacing[iid] = gid
             logger.info(f"[{group.name}:{name}] Launching a replacement first")
             self._spawn(self._create_instance(info, 1, replacement_of=iid), name=f"replace:{name}")
@@ -810,10 +843,237 @@ class ScalingController:
             termination_time = self.clock() + timedelta(seconds=notice) if notice else None
             if iid in self._deleting or not await mark_instance_draining(db, iid, termination_time):
                 continue
-            logger.info(f"[{group.name}:{name}] Unhealthy, terminating it first")
-            await self._start_termination(group, inst, name, f"An unhealthy instance was taken out of service "
-                                                             f"({inst.health_status_reason or 'unhealthy'})")
+            logger.info(f"[{group.name}:{name}] Terminating it first, the replacement is launched after")
+            await self._start_termination(group, inst, name, terminate_cause(inst, name))
         return bool(plan.launch or plan.terminate)
+
+    # ------------------------------------------------------------------
+    # Instance refresh, maximum instance lifetime
+    # ------------------------------------------------------------------
+
+    async def _warmed_up(self, group, inst, now: datetime, warmup: int) -> bool:
+        """
+        A new instance counts as healthy: in service for the warmup, its load balancer members
+        in service and not reported in error or offline, its Kubernetes node Ready
+        """
+        if inst.provisioned_at is None or policy.ensure_aware(inst.provisioned_at) + timedelta(seconds=warmup) > now:
+            return False
+        async with get_db() as db:
+            members = await lb_crud.members_of_instance(db, inst.instance_id)
+        if any(m.state != lb_crud.MEMBER_IN_SERVICE or m.operating_status in ("ERROR", "OFFLINE") for m in members):
+            return False
+        if group.kubernetes_node:
+            name = await self._vm_name(inst, group.naming_template)
+            try:
+                node = await self.k8s.get_node(name)
+            except Exception as e:
+                logger.warning(f"[{group.name}:{name}] Could not read the Kubernetes node: {e}")
+                return False
+            if node is None or not is_ready(node):
+                return False
+        return True
+
+    async def _refresh(self, db, group, state: GroupState, profile_limit: int | None) -> bool:
+        """
+        The active instance refresh of the group, like AWS: when it starts the instances to
+        replace are chosen; then batch after batch, bounded by its minimum and maximum healthy
+        percentage, is replaced by instances of the configuration of the group. A batch starts
+        when nothing is launching or warming up, and not while waiting at a checkpoint. A new
+        instance that fails to launch or is unhealthy fails the refresh (and rolls it back with
+        auto_rollback). True when replacements were started.
+        """
+        refresh = await refresh_crud.active_refresh(db, group.id)
+        await self._end_read(db)
+        if refresh is None:
+            return False
+        now = self.clock()
+        rid = refresh.id
+        if refresh.instance_ids is None:
+            refresh = await self._choose_refresh_instances(group, state, refresh, now)
+            if refresh is None:
+                return False
+
+        ids = list(refresh.instance_ids)
+        chosen = set(ids)
+        serving = {str(i.instance_id) for i in state.serving}
+        remaining = [iid for iid in ids if iid in serving]
+        percentage = policy.refresh_percentage(len(ids), len(remaining))
+        rolling_back = refresh.status == lifecycle.REFRESH_ROLLBACK_IN_PROGRESS
+        start = policy.ensure_aware(refresh.start_time)
+
+        # new instances: of the version replaced with, in service since the refresh started, not
+        # among those it replaces (an unhealthy one may be terminating already)
+        target = (refresh.target_launch_template_id, refresh.target_launch_template_version)
+        new = [i for i in state.instances if str(i.instance_id) not in chosen and i.provisioned_at is not None
+               and (i.launch_template_id, i.launch_template_version) == target
+               and policy.ensure_aware(i.provisioned_at) >= start]
+        sick = next((i for i in new if i.health_status == lifecycle.UNHEALTHY), None)
+        provisioned = {str(i.instance_id) for i in state.provisioned}
+        new = [i for i in new if str(i.instance_id) in provisioned]
+        if sick is not None and refresh.status != lifecycle.REFRESH_CANCELLING:
+            name = await self._vm_name(sick, group.naming_template)
+            await self._fail_refresh(group, rid, f"The new instance {name} is unhealthy: "
+                                                 f"{sick.health_status_reason or 'unhealthy'}")
+            return False
+        warming = [i for i in new if not await self._warmed_up(group, i, now, refresh.instance_warmup)]
+        launching = len(state.replacements) + state.replacing + state.pending_count
+        busy = launching + len(warming)
+
+        async def progress(reason: str | None):
+            async with get_db() as session:
+                await refresh_crud.record_progress(session, rid, len(remaining), percentage, reason)
+
+        if refresh.status == lifecycle.REFRESH_CANCELLING:
+            if busy:
+                await progress(f"Cancelling: waiting for {busy} instance(s) being launched or warming up")
+                return False
+            async with get_db() as session:
+                await refresh_crud.finish_refresh(session, rid, lifecycle.REFRESH_CANCELLED,
+                                                  "Cancelled via the API", now)
+            logger.info(f"[{group.name}] Instance refresh {rid} cancelled")
+            return False
+        if not remaining and not busy:
+            status = lifecycle.REFRESH_ROLLBACK_SUCCESSFUL if rolling_back else lifecycle.REFRESH_SUCCESSFUL
+            async with get_db() as session:
+                await refresh_crud.finish_refresh(session, rid, status, None, now)
+            logger.info(f"[{group.name}] Instance refresh {rid}: {status}")
+            self.notifier.send_info(f"[{group.name}] Instance refresh {rid}: {status}")
+            return False
+        until = policy.ensure_aware(refresh.checkpoint_until)
+        if until is not None and now < until:
+            return False
+        if busy:
+            await progress(f"Waiting for {busy} instance(s) being launched or warming up")
+            return False
+        last = refresh.last_checkpoint
+        checkpoint = policy.next_checkpoint(refresh.checkpoint_percentages, last, percentage)
+        if checkpoint is not None:
+            last = checkpoint
+            wait = timedelta(seconds=refresh.checkpoint_delay)
+            async with get_db() as session:
+                await refresh_crud.wait_at_checkpoint(
+                    session, rid, checkpoint, now + wait,
+                    f"Waiting at checkpoint {checkpoint}% until {(now + wait).isoformat()}")
+            logger.info(f"[{group.name}] Instance refresh {rid} reached checkpoint {checkpoint}%")
+            if wait:
+                return False
+
+        replacing = self._replacing_ids(str(group.id), state)
+        todo = policy.refresh_candidates(
+            [i for i in state.provisioned if str(i.instance_id) not in replacing
+             and str(i.instance_id) not in self._deleting],
+            remaining, refresh.scale_in_protected_instances)
+        if not todo:
+            waiting = [i for i in state.serving if str(i.instance_id) in set(remaining)]
+            protected = sum(1 for i in waiting if i.protected_from_scale_in)
+            await progress(f"Waiting for scale-in protection to be removed from {protected} instance(s)"
+                           if protected and refresh.scale_in_protected_instances == lifecycle.PROTECTED_WAIT
+                           else f"Waiting for {len(waiting)} instance(s) to be in service and healthy")
+            return False
+        # a batch does not go past the next checkpoint
+        ahead = [c for c in refresh.checkpoint_percentages or () if last < c < 100]
+        if ahead:
+            todo = todo[:max(1, math.ceil(len(ids) * min(ahead) / 100) - (len(ids) - len(remaining)))]
+        by_id = {str(i.instance_id): i for i in todo}
+        plan = policy.plan_replacement(
+            list(by_id), desired=group.desired_capacity, in_service=len(state.provisioned), pending=0,
+            total=state.serving_count + len(state.replacements) + state.replacing, replacing=0,
+            terminating_unhealthy=0, min_pct=refresh.min_healthy_percentage,
+            max_pct=refresh.max_healthy_percentage,
+            room=None if profile_limit is None else profile_limit - state.occupying_count,
+        )
+        self._warn_no_room(group, plan, "the instances of the instance refresh")
+        what = "the rollback of instance refresh" if rolling_back else "instance refresh"
+        started = await self._replace_instances(
+            db, group, by_id, plan,
+            lambda inst, name: f"An instance was started to replace instance {name} as part of {what} {rid}",
+            lambda inst, name: f"An instance was taken out of service in response to {what} {rid}",
+        )
+        count = len(plan.launch) + len(plan.terminate)
+        leaving = set(plan.terminate)
+        remaining = [iid for iid in remaining if iid not in leaving]
+        percentage = policy.refresh_percentage(len(ids), len(remaining))
+        await progress(f"Replacing {count} instance(s)" if count else None)
+        return started
+
+    async def _choose_refresh_instances(self, group, state: GroupState, refresh, now: datetime):
+        """
+        The refresh (or its rollback) starts: the instances serving, but those already of the
+        version to replace with when skipping matching ones (a rollback always does) and those
+        protected from scale in under 'Ignore'
+        """
+        async with get_db() as db:
+            target = await refresh_crud.resolve_target(db, group)
+        if target is None:
+            await self._fail_refresh(group, refresh.id, f"Launch template version {group.launch_template_version} "
+                                                        f"of {group.launch_template_id} not found")
+            return None
+        skip = refresh.skip_matching or refresh.status == lifecycle.REFRESH_ROLLBACK_IN_PROGRESS
+        ignore_protected = refresh.scale_in_protected_instances == lifecycle.PROTECTED_IGNORE
+        ids = [str(i.instance_id) for i in state.serving
+               if not (skip and (i.launch_template_id, i.launch_template_version) == target)
+               and not (ignore_protected and i.protected_from_scale_in)]
+        async with get_db() as db:
+            row = await refresh_crud.choose_instances(db, refresh.id, target, ids, now)
+        if row is not None:
+            logger.info(f"[{group.name}] Instance refresh {refresh.id} ({row.status}): {len(ids)} instance(s) to "
+                        f"replace with launch template version {target[1]}")
+        return row
+
+    async def _fail_refresh(self, group, refresh_id, reason: str):
+        async with get_db() as db:
+            row = await refresh_crud.fail_refresh(db, refresh_id, reason, self.clock())
+        if row is not None:
+            self._refresh_failed(group.name, row)
+
+    def _refresh_failed(self, group_name: str, row):
+        logger.error(f"[{group_name}] Instance refresh {row.id}: {row.status} ({row.status_reason})")
+        self.notifier.send_error(f"[{group_name}] Instance refresh {row.id}: {row.status} ({row.status_reason})")
+
+    async def _replace_expired(self, db, group, state: GroupState, profile_limit: int | None) -> bool:
+        """
+        Instances in service longer than the maximum instance lifetime of the group are
+        replaced by its instance maintenance policy (90 / 100 without one), a batch when
+        nothing is launching or warming up; not while an instance refresh is active. Unhealthy
+        instances are replaced by their health check, protected ones are not replaced.
+        """
+        lifetime = group.max_instance_lifetime
+        if not lifetime:
+            return False
+        refreshing = await refresh_crud.active_refresh(db, group.id) is not None
+        await self._end_read(db)
+        if refreshing:
+            return False
+        now = self.clock()
+        replacing = self._replacing_ids(str(group.id), state)
+        expired = [i for i in policy.expired_instances(state.provisioned, lifetime, now)
+                   if i.health_status != lifecycle.UNHEALTHY and not i.protected_from_scale_in
+                   and str(i.instance_id) not in replacing and str(i.instance_id) not in self._deleting]
+        if not expired:
+            return False
+        async with get_db() as session:
+            await refresh_crud.recommend_rebalance(session, [i.instance_id for i in expired], now)
+        grace = timedelta(seconds=group.health_check_grace_period or 0)
+        warming = sum(1 for i in state.provisioned if policy.ensure_aware(i.provisioned_at) + grace > now)
+        if len(state.replacements) + state.replacing + state.pending_count + warming:
+            return False
+        by_id = {str(i.instance_id): i for i in expired}
+        plan = policy.plan_replacement(
+            list(by_id), desired=group.desired_capacity, in_service=len(state.provisioned), pending=0,
+            total=state.serving_count + len(state.replacements) + state.replacing, replacing=0,
+            terminating_unhealthy=0,
+            min_pct=group.min_healthy_percentage if group.instance_maintenance_policy else lifecycle.DEFAULT_MIN_HEALTHY,
+            max_pct=group.max_healthy_percentage if group.instance_maintenance_policy else lifecycle.DEFAULT_MAX_HEALTHY,
+            room=None if profile_limit is None else profile_limit - state.occupying_count,
+        )
+        self._warn_no_room(group, plan, "instances past their maximum lifetime")
+        return await self._replace_instances(
+            db, group, by_id, plan,
+            lambda inst, name: f"An instance was started to replace instance {name}, which reached its maximum "
+                               f"instance lifetime",
+            lambda inst, name: "An instance was taken out of service because it reached its maximum instance "
+                               "lifetime",
+        )
 
     # ------------------------------------------------------------------
     # Instance names
@@ -1123,12 +1383,23 @@ class ScalingController:
     async def _replaced(self, info: GroupInfo, old, new_name: str):
         """The replacement is in service: the instance it replaces leaves like a scale in (notice, drain, hooks)"""
         hostname = await self._vm_name(old, info.naming_template)
-        reason = old.health_status_reason or "unhealthy"
         logger.info(f"[{info.name}:{hostname}] Replaced by {new_name}, terminating")
         if not await self._take_out_of_service(info, hostname):
             logger.warning(f"[{info.name}] Could not {self._out_of_service_action(info)} {hostname}")
-        await self._start_termination(info, old, hostname,
-                                      f"An unhealthy instance was replaced by {new_name} ({reason})")
+        if old.health_status == lifecycle.UNHEALTHY:
+            cause = f"An unhealthy instance was replaced by {new_name} ({old.health_status_reason or 'unhealthy'})"
+        else:
+            async with get_db() as db:
+                refresh = await refresh_crud.active_refresh(db, info.id)
+            if refresh is not None and str(old.instance_id) in (refresh.instance_ids or ()):
+                what = ("the rollback of instance refresh" if refresh.status == lifecycle.REFRESH_ROLLBACK_IN_PROGRESS
+                        else "instance refresh")
+                cause = f"An instance was replaced by {new_name} as part of {what} {refresh.id}"
+            elif old.rebalance_recommended_at is not None:
+                cause = f"An instance was replaced by {new_name}: it reached its maximum instance lifetime"
+            else:
+                cause = f"An instance was replaced by {new_name}"
+        await self._start_termination(info, old, hostname, cause)
 
     async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str, info: GroupInfo | None = None,
                            vm_name: str | None = None):
@@ -1143,6 +1414,14 @@ class ScalingController:
                                          self.clock(), reason)
         except Exception as e:
             logger.error(f"{ctx} Could not mark instance as failed: {e}")
+        try:
+            async with get_db() as db:
+                # a new instance of an instance refresh failed: so does the refresh
+                refresh = await refresh_crud.launch_failed(db, ovirt_id, reason, self.clock())
+            if refresh is not None:
+                self._refresh_failed(info.name if info is not None else ctx, refresh)
+        except Exception as e:
+            logger.error(f"{ctx} Could not check the instance refresh of the failed instance: {e}")
         if info is not None:
             await self._notify_group(info.id, info.name, lifecycle.LAUNCH_ERROR, ovirt_id, vm_name,
                                      f"Launching a new VM: {vm_name}", info.cause, lifecycle.FAILED, reason)
@@ -1538,7 +1817,7 @@ class ScalingController:
         """
         Capacity is needed again: return instances in their termination notice to service
         instead of creating VMs. Removals requested via API, terminations that have started
-        and replacements of unhealthy instances are never cancelled.
+        and replacements (unhealthy, instance refresh, maximum lifetime) are never cancelled.
         """
         restored = []
         for inst in draining:
@@ -1546,6 +1825,7 @@ class ScalingController:
                 break
             iid = str(inst.instance_id)
             if (iid in self._deleting or inst.termination_requested or inst.health_status == lifecycle.UNHEALTHY
+                    or inst.rebalance_recommended_at is not None
                     or inst.lifecycle_state != lifecycle.TERMINATION_NOTICE):
                 continue
             hostname = await self._vm_name(inst, group.naming_template)

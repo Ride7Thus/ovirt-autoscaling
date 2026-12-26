@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ovirt_autoscaling import __version__, config
+from ovirt_autoscaling import __version__, config, lifecycle
 from ovirt_autoscaling.api.schemas import (
     Activity,
     ClusterProfile,
@@ -41,6 +41,8 @@ from ovirt_autoscaling.api.schemas import (
     InstanceHealth,
     InstanceLifecycleActionResult,
     InstanceProtection,
+    InstanceRefresh,
+    InstanceRefreshCreate,
     LaunchTemplate,
     LaunchTemplateCreate,
     LaunchTemplateUpdate,
@@ -70,12 +72,19 @@ from ovirt_autoscaling.auth import AuthError, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator
 from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud, lb_crud
+from ovirt_autoscaling.db import crud, lb_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
 from ovirt_autoscaling.db.models import ClusterConfigurationProfile, Instance as InstanceRow
-from ovirt_autoscaling.db.schemas import DEFAULT_VERSION, LATEST_VERSION, LaunchTemplateData, check_min_max
+from ovirt_autoscaling.db.schemas import (
+    DEFAULT_VERSION,
+    LATEST_VERSION,
+    InstanceMaintenancePolicy,
+    LaunchTemplateData,
+    RefreshPreferences,
+    check_min_max,
+)
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
@@ -252,6 +261,13 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
     if "instance_maintenance_policy" in payload.model_fields_set:
         # null removes the policy
         data["instance_maintenance_policy"] = data.get("instance_maintenance_policy")
+    if "max_instance_lifetime" in payload.model_fields_set:
+        data["max_instance_lifetime"] = data.get("max_instance_lifetime") or None  # 0 or null: no limit
+    if (data.keys() & {"launch_template_id", "launch_template_version"}
+            and await refresh_crud.active_refresh(db, group_id) is not None):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="The group has an instance refresh that has not ended: its launch template "
+                                   "cannot change until it ends (cancel or roll it back)")
     try:
         check_min_max(data.get("min_size", current.min_size), data.get("max_size", current.max_size))
     except ValueError as e:
@@ -271,10 +287,18 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
 @v2.delete("/groups/{group_id}", response_model=Group, status_code=status.HTTP_202_ACCEPTED, tags=["groups"],
            responses=NOT_FOUND)
 async def delete_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
-    """The group is marked for deletion; the controller deletes its VMs, then the group"""
+    """
+    The group is marked for deletion; the controller deletes its VMs, then the group. An
+    instance refresh that has not ended is cancelled.
+    """
     group = await crud.mark_autoscaling_group_for_deletion(db, group_id)
     if not group:
         raise not_found("Group")
+    refresh = await refresh_crud.active_refresh(db, group_id)
+    if refresh is not None:
+        await refresh_crud.finish_refresh(db, refresh.id, lifecycle.REFRESH_CANCELLED, "The group is being deleted",
+                                          controller.clock())
+        await db.refresh(group)
     return group
 
 
@@ -719,6 +743,111 @@ async def exit_standby(vm_id: uuid.UUID, db: AsyncSession = Depends(get_session)
     if controller.is_leader:
         controller._spawn_enter_service(group, str(vm_id), name)
     return instance
+
+
+# ---- Instance refresh ----
+
+def refresh_preferences(group, preferences: RefreshPreferences) -> dict:
+    """The preferences with the defaults of the group resolved: 422 when the percentages do not go together"""
+    policy = group.instance_maintenance_policy or {}
+    values = preferences.model_dump()
+    for key, default in (("min_healthy_percentage", lifecycle.DEFAULT_MIN_HEALTHY),
+                         ("max_healthy_percentage", lifecycle.DEFAULT_MAX_HEALTHY)):
+        if values[key] is None:
+            values[key] = policy.get(key, default)
+    try:
+        InstanceMaintenancePolicy(min_healthy_percentage=values["min_healthy_percentage"],
+                                  max_healthy_percentage=values["max_healthy_percentage"])
+    except ValidationError as e:
+        raise unprocessable("; ".join(err["msg"] for err in e.errors()))
+    if values["instance_warmup"] is None:
+        values["instance_warmup"] = group.health_check_grace_period
+    return values
+
+
+async def existing_refresh(db: AsyncSession, refresh_id: uuid.UUID):
+    row = await refresh_crud.get_refresh(db, refresh_id)
+    if row is None:
+        raise not_found("Instance refresh")
+    return row
+
+
+@v2.post("/groups/{group_id}/instance-refreshes", response_model=InstanceRefresh,
+         status_code=status.HTTP_201_CREATED, tags=["instance refresh"],
+         responses={**NOT_FOUND, 409: error("The group is being deleted or has an instance refresh that has not ended")})
+async def start_instance_refresh(group_id: uuid.UUID, payload: InstanceRefreshCreate,
+                                 db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS StartInstanceRefresh: the instances of the group are replaced in batches, bounded
+    by the minimum and maximum healthy percentage, by instances of the launch template version
+    the group launches. The desired configuration, when given, is set on the group right away
+    (scale out launches it too); a rollback restores the previous one.
+
+    The minimum and maximum healthy percentage default to the instance maintenance policy of
+    the group (90 / 100 without one), the warmup to its health check grace period. 422: the
+    desired launch template version does not exist or cannot name the VMs of the group.
+    """
+    group = await existing_group(db, group_id)
+    desired = payload.desired_configuration
+    if desired is not None:
+        await check_launch(db, desired.launch_template_id, desired.launch_template_version, group.naming_template)
+    preferences = refresh_preferences(group, payload.preferences)
+    try:
+        row = await refresh_crud.start_refresh(db, group_id, desired.model_dump() if desired else None, preferences)
+    except LookupError:
+        raise not_found("Group")
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    logger.info(f"[{group.name}] Instance refresh {row.id} started via the API")
+    return row
+
+
+@v2.get("/groups/{group_id}/instance-refreshes", response_model=list[InstanceRefresh], tags=["instance refresh"],
+        responses=NOT_FOUND)
+async def list_instance_refreshes(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """Like AWS DescribeInstanceRefreshes: the refreshes of the group, the newest first (at most 50)"""
+    await existing_group(db, group_id)
+    return await refresh_crud.list_refreshes(db, group_id)
+
+
+@v2.get("/instance-refreshes/{refresh_id}", response_model=InstanceRefresh, tags=["instance refresh"],
+        responses=NOT_FOUND)
+async def get_instance_refresh(refresh_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    return await existing_refresh(db, refresh_id)
+
+
+@v2.post("/instance-refreshes/{refresh_id}/cancel", response_model=InstanceRefresh, tags=["instance refresh"],
+         responses={**NOT_FOUND, 409: error("The refresh is not Pending or InProgress")})
+async def cancel_instance_refresh(refresh_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS CancelInstanceRefresh: no more instances are replaced; the replacements already
+    started finish (Cancelling, then Cancelled). The configuration of the group stays as it is.
+    """
+    try:
+        row = await refresh_crud.cancel_refresh(db, refresh_id, controller.clock())
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if row is None:
+        raise not_found("Instance refresh")
+    logger.info(f"[api] Instance refresh {refresh_id} cancelled")
+    return row
+
+
+@v2.post("/instance-refreshes/{refresh_id}/rollback", response_model=InstanceRefresh, tags=["instance refresh"],
+         responses={**NOT_FOUND, 409: error("The refresh is not Pending or InProgress, or has no desired configuration")})
+async def rollback_instance_refresh(refresh_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS RollbackInstanceRefresh: the configuration of the group before the refresh is
+    restored, and the instances the refresh replaced are replaced back (RollbackInProgress).
+    """
+    try:
+        row = await refresh_crud.rollback_refresh(db, refresh_id)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if row is None:
+        raise not_found("Instance refresh")
+    logger.info(f"[api] Instance refresh {refresh_id} rolled back")
+    return row
 
 
 # ---- Load balancers (ovirt-provider-ovn) ----

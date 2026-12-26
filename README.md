@@ -16,8 +16,11 @@ background controller that keeps every group at the capacity it needs.
   members of load balancer pools of ovirt-provider-ovn (Octavia API) and leave them with a
   deregistration delay; health checks, replacement of unhealthy instances by an instance
   maintenance policy, standby.
+- **Instance refresh** ([docs/instance-refresh.md](docs/instance-refresh.md)): the instances
+  are replaced in batches by a new launch template version, with warmup, checkpoints, cancel
+  and rollback; the maximum instance lifetime replaces old instances.
 
-Version 2.0 is being reworked: instance refresh is still to come.
+Version 2.0 is being reworked: the metadata of the VMs is still to come.
 
 ## How a group is scaled
 
@@ -429,9 +432,11 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/notification-targets`, `/v2/notification-targets/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while used); `POST` |
 | `/v2/groups/{id}/notifications`, `.../notifications/{target_id}` | `GET`; `PUT`, `DELETE` |
 | `/v2/groups/{id}/activities?limit=` | `GET`, newest first |
+| `/v2/groups/{id}/instance-refreshes`, `/v2/instance-refreshes/{id}`, `.../cancel`, `.../rollback` | `GET` (newest first), `POST` (201; 409 while one is active); `GET`; `POST`; `POST` |
 
 Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycle.md). Load
 balancers, health, replacement and standby: [docs/load-balancing.md](docs/load-balancing.md).
+Instance refresh and maximum instance lifetime: [docs/instance-refresh.md](docs/instance-refresh.md).
 
 - Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
 - Policies: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
@@ -442,10 +447,14 @@ balancers, health, replacement and standby: [docs/load-balancing.md](docs/load-b
   given) or `$Latest`, and has to exist. `health_check_type` is `ovirt` or `lb`,
   `health_check_grace_period` 0..7200 s; `instance_maintenance_policy` is `null` or
   `{min_healthy_percentage: 0..100, max_healthy_percentage: 100..200}` (not both 100, at most 100
-  apart). `PATCH` changes the fields given; `instance_maintenance_policy: null` removes it.
+  apart). `max_instance_lifetime` is `null` / `0` (no limit) or 86400..31536000 s. `PATCH`
+  changes the fields given; `instance_maintenance_policy: null` removes it. While an instance
+  refresh is active, `launch_template_id` and `launch_template_version` cannot change (409).
 - Instances: `launch_template_id` and `launch_template_version` are the version the VM was
   created with. `health_status` is `Healthy` or `Unhealthy` (with `health_status_reason`);
-  `replacement_of` is the VM a replacement replaces, until it is in service.
+  `replacement_of` is the VM a replacement replaces, until it is in service;
+  `rebalance_recommended_at` is set while the instance is scheduled to be replaced (instance
+  refresh, maximum instance lifetime).
 
 The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 
