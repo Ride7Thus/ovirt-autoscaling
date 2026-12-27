@@ -70,5 +70,29 @@ def test_the_kubernetes_section_of_before_2_1_gets_one_warning(tmp_path, caplog)
 def test_missing_required_names_the_options(monkeypatch):
     monkeypatch.setattr(config, "OVIRT_URL", "https://engine/ovirt-engine/api")
     monkeypatch.setattr(config, "OVIRT_PASSWORD", None)
+    monkeypatch.setattr(config, "OVIRT_PASSWORD_FILE", None)
     assert "[OVIRT] url" not in config.missing_required()
-    assert "[OVIRT] password" in config.missing_required()
+    assert "[OVIRT] password (or password-file)" in config.missing_required()
+
+
+def test_the_password_may_come_from_a_file(tmp_path, monkeypatch):
+    """The first line of [OVIRT] password-file; with password too, or unreadable, it is an error"""
+    secret = write(tmp_path / "engine.secret", "s3cret\nignored\n")
+    monkeypatch.setattr(config, "OVIRT_PASSWORD", None)
+    monkeypatch.setattr(config, "OVIRT_PASSWORD_FILE", str(secret))
+    monkeypatch.setattr(config, "OVIRT_USERNAME", "ovirt-autoscaling@internal")
+    monkeypatch.setattr(config, "LB_USERNAME", None)
+    assert config.ovirt_password() == "s3cret"
+    assert config.lb_settings()["password"] == "s3cret"
+    assert not any("password" in m for m in config.missing_required())
+
+    monkeypatch.setattr(config, "OVIRT_PASSWORD", "other")
+    assert config.ovirt_password() is None
+    assert "[OVIRT] password and password-file are both set: keep one" in config.missing_required()
+
+    monkeypatch.setattr(config, "OVIRT_PASSWORD", None)
+    monkeypatch.setattr(config, "OVIRT_PASSWORD_FILE", str(tmp_path / "missing"))
+    assert [m for m in config.missing_required() if "password-file cannot be read" in m]
+    write(tmp_path / "empty", "\n")
+    monkeypatch.setattr(config, "OVIRT_PASSWORD_FILE", str(tmp_path / "empty"))
+    assert [m for m in config.missing_required() if "password-file is empty" in m]

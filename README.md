@@ -216,6 +216,7 @@ url = http://prometheus.example.com:9090
 | `AUTH` | `metadata-reader-role-id` | ReadOnlyAdmin (`def0000c-0000-0000-0000-def00000000c`) | Who may read the metadata of every instance: the engine account of ovirt-ovn-metadata-agent on the hypervisors (see [docs/metadata.md](docs/metadata.md#who-may-read-the-metadata)); empty: nobody but users and the instances |
 | `AUTH` | `token-cache-seconds` / `timeout` | `60` / `30` | How long a successful token check is remembered / seconds per SSO or engine API request |
 | `OVIRT` | `url`, `username`, `password`, `ca-file` | — | oVirt engine API (required); its host also serves the SSO the tokens are checked with |
+| `OVIRT` | `password-file` | — | The password as the first line of a file instead of `password` (not both); `ovirt-autoscaling-setup engine-user` writes it, see *The engine user of the service* |
 | `OVIRT` | `vm-ready-timeout` / `vm-ready-interval` | `1800` / `5` | Waiting for a new VM to leave `image_locked` (cloning disks takes time) |
 | `OVIRT` | `vm-ip-timeout` | `600` | Waiting for the VM IP (guest agent) |
 | `OVIRT` | `shutdown-retries` / `shutdown-timeout` | `3` / `60` | Graceful shutdown attempts / seconds each, then force stop |
@@ -275,7 +276,7 @@ dnf install ovirt-autoscaling                 # or ovirt-autoscaling-podman ovir
 ovirt-autoscaling-setup db setup --engine     # or --url ...: see Database
 ovirt-autoscaling-setup sso                   # see Authentication
 ovirt-autoscaling-setup metrics --dwh         # or --prometheus URL: see Metrics
-# [OVIRT] username and password in /etc/ovirt-autoscaling/conf.d/40-ovirt.conf (mode 0640, group ovirt-autoscaling)
+ovirt-autoscaling-setup engine-user           # its own engine user: see The engine user of the service
 systemctl restart ovirt-autoscaling
 curl --cacert /etc/pki/ovirt-engine/ca.pem https://$(hostname -f)/ovirt-autoscaling-api/healthz
 ```
@@ -395,6 +396,68 @@ the clear. The API never returns them.
 - Rotation: put a new key on the first line, keep the old one below it, run
   `ovirt-autoscaling-setup secrets encrypt --rotate` (every secret is encrypted again with the
   new key), copy the file to the other hosts, then remove the old line.
+
+### The engine user of the service
+
+The service works in the engine as `[OVIRT] username`. Like ovirt-ovn-metadata-agent, it gets a
+user of its own instead of `admin@internal`. On the engine host:
+
+```bash
+ovirt-autoscaling-setup engine-user           # asks for the password of admin@internal
+systemctl restart ovirt-autoscaling
+```
+
+The command can be run again at any time and changes only what is missing.
+
+1. **The user.** `ovirt-aaa-jdbc-tool user add ovirt-autoscaling` (profile `internal`). Its
+   password is random and valid for 10 years.
+2. **The password file.** The password goes to `/etc/ovirt-autoscaling/engine.secret` (mode 0640,
+   group `ovirt-autoscaling`) and is never printed. A user that exists keeps its password;
+   `--rotate` gives it a new one. Then restart the service.
+3. **The engine side, as the administrator** (`--admin-user`, `--admin-password-file`):
+   - the user is added to the engine;
+   - the role `AutoscalingService` gets exactly the permits below (missing ones are added, others
+     removed);
+   - the user gets the role on the whole system. An administrative role on the system lets the
+     user read every object, like `ReadOnlyAdmin`, whose only permit is `login`.
+4. **The configuration.** `conf.d/40-ovirt.conf` gets `[OVIRT] username =
+   ovirt-autoscaling@internal` and `password-file`. A former file is kept as `40-ovirt.conf.bak`.
+   An `[OVIRT] password` left in another file is reported: with `password-file` it is a
+   configuration error.
+
+The account used before stays the one for ovirt-provider-ovn, as `[LOAD_BALANCING] username` /
+`password` in the same file. engine-setup lets only `admin@internal` change OVN
+(`auth-plugin=auth.plugins.ovirt:AuthorizationByUserName`), and that includes the members of
+load balancers. To drop the admin password from the service, switch the provider to
+`AuthorizationByRole` with a role that `ovirt-autoscaling` has too, then remove those lines.
+
+Permits of the role AutoscalingService:
+
+| Permit | Why |
+|---|---|
+| `login` | Log in |
+| `create_vm` | Launch a VM from the template of a launch template version |
+| `delete_vm` | Terminate a VM |
+| `edit_vm_properties` | CPU, memory and the initialization (cloud-init, ignition, sysprep) of a new VM |
+| `edit_admin_vm_properties` | Placement of a new VM: pinned hosts |
+| `change_vm_custom_properties` | Custom properties of a launch template version |
+| `run_vm` | Start a new VM |
+| `stop_vm` | Power a VM off before it is removed |
+| `shut_down_vm` | Shut a VM down before it is removed |
+| `configure_vm_network` | The vNIC profiles of a version on the NICs of a new VM |
+| `configure_vm_storage` | The disks of a new VM |
+| `create_disk` | The disks cloned from the template |
+| `attach_disk` | The disks cloned from the template |
+| `edit_disk_properties` | Grow a disk to `disk_size_gb` |
+| `delete_disk` | The disks of a removed VM |
+| `assign_cpu_profile` | The CPU profile of a version |
+| `manipulate_affinity_groups` | Affinity groups of a version |
+| `tag_management` | Affinity labels of a version |
+| `inject_external_events` | Events of the service in the engine |
+| `consume_quota` | Data centers that enforce quota |
+| `create_network_vnic_profile` | The vNIC profile of a group (its network and security groups) |
+| `configure_network_vnic_profile` | The vNIC profile of a group (its network and security groups) |
+| `delete_network_vnic_profile` | The vNIC profile of a group (its network and security groups) |
 
 ### Leader lease
 
