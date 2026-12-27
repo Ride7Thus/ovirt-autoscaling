@@ -16,15 +16,19 @@ def launch_templates_for(groups: list[dict], taken: set[str] | None = None):
 
     Returns (launch_template rows, launch_template_version rows, {group id: launch template id}).
     A launch template is named after its group; a name that is taken gets the start of the
-    group id appended.
+    group id appended. Names are compared like MySQL does by default (case and trailing spaces
+    ignored), so the unique name of launch templates holds on every database.
     """
-    taken = set(taken or ())
+    def key(name: str) -> str:
+        return name.rstrip(" ").casefold()
+
+    taken = {key(name) for name in taken or ()}
     templates, versions, by_group = [], [], {}
     for group in groups:
         name = group["name"]
-        if name in taken:
-            name = f"{name}-{str(group['id'])[:8]}"
-        taken.add(name)
+        if key(name) in taken:
+            name = f"{name[:246]}-{str(group['id'])[:8]}"
+        taken.add(key(name))
         template_id = uuid.uuid4()
         templates.append({
             "id": template_id,

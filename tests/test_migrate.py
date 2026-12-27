@@ -90,14 +90,14 @@ LIFECYCLE = "8e4b1d6c2a07"
 LOAD_BALANCING = "3d7f2a9c6e15"
 INSTANCE_REFRESH = "6b2e9f4a8c31"
 INSTANCE_METADATA = "9c4e7a2d5b18"
-KUBERNETES_CLUSTERS = "2f8a6c4d1e93"
+NO_KUBERNETES = "4a7c9e2b6d58"
 
 
 def test_the_migrations_form_one_line_from_the_squashed_initial_one():
     script = ScriptDirectory.from_config(migrate.alembic_config())
-    assert [r.revision for r in script.walk_revisions()] == [KUBERNETES_CLUSTERS, INSTANCE_METADATA, INSTANCE_REFRESH,
+    assert [r.revision for r in script.walk_revisions()] == [NO_KUBERNETES, INSTANCE_METADATA, INSTANCE_REFRESH,
                                                              LOAD_BALANCING, LIFECYCLE, LAUNCH_TEMPLATES, INITIAL]
-    assert _head() == KUBERNETES_CLUSTERS
+    assert _head() == NO_KUBERNETES
 
 
 @requires_db
@@ -318,13 +318,15 @@ def test_import_copies_a_1x_database(new_database, monkeypatch, latest, target):
     assert result["rows"] == {"launch_template": 1, "launch_template_version": 1,
                               "cluster_configuration_profile": 1, "autoscaling_group": 1, "scaling_rule": 1,
                               "instance": 1, "autoscaling_timer": 1}
-    assert result["dropped"] == {"autoscaling_group": ["ansible_role"]}
+    assert result["dropped"] == {"autoscaling_group": ["ansible_role", "kubernetes_node"] if latest
+                                 else ["ansible_role"]}
+    assert (result["skipped_rules"], result["renamed_groups"]) == ([], [])
     group, rule, instance, timer, version = asyncio.run(_read_target())
     assert (group.id, group.name, group.desired_capacity, group.tags) == (GROUP, "runners", 2, {})
     # what the group launched is version 1 of its own launch template
     assert (group.launch_template_id, group.launch_template_version) == (version.launch_template_id, "$Default")
     assert (version.version_number, version.template_id) == (1, TEMPLATE)
-    assert (group.kubernetes_node, version.cpu) == ((True, 8) if latest else (False, None))
+    assert version.cpu == (8 if latest else None)
     assert (rule.id, rule.threshold) == (RULE, 72.5)
     assert (instance.id, instance.instance_id, instance.provisioned) == (INSTANCE, VM, True)
     assert (instance.launch_template_id, instance.launch_template_version) == (version.launch_template_id, 1)
@@ -335,6 +337,119 @@ def test_import_copies_a_1x_database(new_database, monkeypatch, latest, target):
     # a second import would duplicate the groups
     with pytest.raises(ImportFailed, match="not empty"):
         asyncio.run(import_database(source))
+
+
+@requires_postgres
+@pytest.mark.parametrize("target", ["postgresql", "sqlite"])
+def test_import_renames_namesakes_and_skips_rules_on_kubernetes_requests(new_database, monkeypatch, target):
+    source = new_database("postgresql")
+    older, newer = uuid.uuid4(), uuid.uuid4()
+    asyncio.run(_execute(source, *v1_schema(), *(
+        "INSERT INTO autoscaling_group (id, name, template_id, marked_for_deletion, cluster_configuration_profile_id, "
+        "min_size, max_size, desired_capacity, naming_template, ansible_role, soft_scale_down_enabled, "
+        f"kubernetes_node, created_at) VALUES ('{group_id}', 'runners', '{TEMPLATE}', false, '{PROFILE}', 1, 5, 2, "
+        f"'runner', '', true, true, '{created}')"
+        # after GROUP of v1_schema(), made now
+        for group_id, created in ((newer, "2099-01-02 10:00:00"), (older, "2099-01-01 10:00:00"))
+    ), "INSERT INTO scaling_rule (id, metric_name, comparison_operator, adjustment_type, adjustment_value, "
+       "evaluation_period, threshold, scaling_rule_type, autoscaling_group_id) "
+       f"VALUES ('{uuid.uuid4()}', 'cpu_requests', '>', 'absolute', 1, 3, 80, 'step', '{older}')"))
+    monkeypatch.setattr(config, "DATABASE_URL", new_database(target))
+    migrate.migrate()
+
+    result = asyncio.run(import_database(source))
+
+    # GROUP is the oldest: it keeps the name
+    assert result["renamed_groups"] == [
+        {"id": str(older), "from": "runners", "to": f"runners-{str(older)[:8]}"},
+        {"id": str(newer), "from": "runners", "to": f"runners-{str(newer)[:8]}"},
+    ]
+    assert [rule["metric"] for rule in result["skipped_rules"]] == ["cpu_requests"]
+    assert result["rows"]["scaling_rule"] == 1
+
+    async def names():
+        engine = make_engine(poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                return {row.id: row.name for row in await conn.execute(select(AutoScalingGroup.__table__))}
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(names()) == {GROUP: "runners", older: f"runners-{str(older)[:8]}",
+                                    newer: f"runners-{str(newer)[:8]}"}
+
+
+def _insert_1x_group(group_id, name: str, created: str) -> str:
+    """A group as the squashed initial revision has it"""
+    return ("INSERT INTO autoscaling_group (id, name, template_id, marked_for_deletion, scaling_mode, tags, "
+            "soft_scale_down_enabled, kubernetes_node, cluster_configuration_profile_id, min_size, max_size, "
+            f"desired_capacity, naming_template, created_at) VALUES ('{_db_uuid(group_id)}', '{name}', "
+            f"'{_db_uuid(uuid.uuid4())}', false, 'metrics', '{{}}', true, true, '{_db_uuid(PROFILE)}', 1, 3, 1, "
+            f"'vm', '{created}')")
+
+
+@requires_db
+def test_unique_names_migration_renames_namesakes_and_drops_kubernetes(database, caplog):
+    """The oldest of the groups named alike keeps the name; the rules on Kubernetes requests go"""
+    cfg = migrate.alembic_config()
+    command.upgrade(cfg, INITIAL)
+    a, b, c, d, e, f = sorted((uuid.uuid4() for _ in range(6)), key=str)
+    rules = {"cpu": uuid.uuid4(), "cpu_requests": uuid.uuid4(), "ram_requests": uuid.uuid4()}
+    case_only = _backend() in ("mysql", "mariadb")  # MySQL compares names without case: Web is web
+    statements = [
+        f"INSERT INTO cluster_configuration_profile (id, cpu_max, ram_max) VALUES ('{_db_uuid(PROFILE)}', 64, 256)",
+        _insert_1x_group(c, "web", "2026-12-01 10:00:00"),
+        _insert_1x_group(a, "web", "2026-12-02 10:00:00"),
+        _insert_1x_group(b, "web", "2026-12-02 10:00:00"),   # same time as a: by id
+        # takes the name a would get: a gets its whole id
+        _insert_1x_group(d, f"web-{str(a)[:8]}", "2026-12-03 10:00:00"),
+        _insert_1x_group(e, "Web", "2026-12-04 10:00:00"),
+        _insert_1x_group(f, "batch", "2026-12-05 10:00:00"),
+    ] + [
+        "INSERT INTO scaling_rule (id, metric_name, comparison_operator, adjustment_type, adjustment_value, "
+        "evaluation_period, threshold, scaling_rule_type, autoscaling_group_id) "
+        f"VALUES ('{_db_uuid(rule_id)}', '{metric}', '>', 'absolute', 1, 3, 80, 'step', '{_db_uuid(f)}')"
+        for metric, rule_id in rules.items()
+    ]
+    asyncio.run(_execute(database, *statements))
+
+    with caplog.at_level("WARNING"):
+        command.upgrade(cfg, "head")
+    command.check(cfg)
+
+    async def read():
+        engine = make_engine(database, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                groups = {row.id: row.name for row in await conn.execute(select(AutoScalingGroup.__table__))}
+                rule_ids = {row.id for row in await conn.execute(select(ScalingRule.__table__))}
+                return groups, rule_ids
+        finally:
+            await engine.dispose()
+
+    groups, rule_ids = asyncio.run(read())
+    assert groups == {
+        c: "web", a: f"web-{a}", b: f"web-{str(b)[:8]}", d: f"web-{str(a)[:8]}",
+        e: f"Web-{str(e)[:8]}" if case_only else "Web", f: "batch",
+    }
+    assert rule_ids == {rules["cpu"]}
+    log = caplog.text
+    assert f"from web to web-{a}" in log and "cpu_requests" in log and "ram_requests" in log
+
+    command.downgrade(cfg, INSTANCE_METADATA)
+
+    async def read_back():
+        engine = make_engine(database, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                rows = await conn.execute(text("SELECT kubernetes_node FROM autoscaling_group"))
+                return {bool(row[0]) for row in rows}
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(read_back()) == {False}
+    # without the constraint names may repeat again
+    asyncio.run(_execute(database, f"UPDATE autoscaling_group SET name = 'web' WHERE id = '{_db_uuid(b)}'"))
 
 
 @requires_postgres

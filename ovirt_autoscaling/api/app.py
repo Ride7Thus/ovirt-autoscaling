@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ovirt_autoscaling import __version__, config, lifecycle, metadata, secret_box
+from ovirt_autoscaling import __version__, config, lifecycle, metadata
 from ovirt_autoscaling.api.schemas import (
     Activity,
     ClusterProfile,
@@ -39,15 +39,12 @@ from ovirt_autoscaling.api.schemas import (
     Info,
     Instance,
     InstanceHealth,
+    InstanceLifecycleActionHeartbeat,
     InstanceLifecycleActionResult,
     InstanceMetadata,
     InstanceProtection,
     InstanceRefresh,
     InstanceRefreshCreate,
-    KubernetesCluster,
-    KubernetesClusterCreate,
-    KubernetesClusterTestResult,
-    KubernetesClusterUpdate,
     LaunchTemplate,
     LaunchTemplateCreate,
     LaunchTemplateUpdate,
@@ -75,9 +72,8 @@ from ovirt_autoscaling.api.schemas import (
 )
 from ovirt_autoscaling.auth import AuthError, Forbidden, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator, make_reader_plugin
-from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud, k8s_crud, lb_crud, metadata_crud, refresh_crud
+from ovirt_autoscaling.db import crud, lb_crud, metadata_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
@@ -90,7 +86,6 @@ from ovirt_autoscaling.db.schemas import (
     RefreshPreferences,
     check_min_max,
 )
-from ovirt_autoscaling.k8s import KubernetesError
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
@@ -137,7 +132,8 @@ app = FastAPI(
 bearer = HTTPBearer(auto_error=False, description="SSO token of the engine (POST /v2/tokens, or the WebAdmin session)")
 x_auth_token = APIKeyHeader(name="X-Auth-Token", auto_error=False,
                             description="SSO token of the engine; on /v2/instances/{vm_id}/metadata and "
-                            "complete-lifecycle-action also the instance token of that VM")
+                            "complete-lifecycle-action / record-lifecycle-action-heartbeat also the instance "
+                            "token of that VM")
 
 
 def http_error(error: AuthError) -> HTTPException:
@@ -306,53 +302,16 @@ async def list_groups(db: AsyncSession = Depends(get_session)):
     return await crud.list_autoscaling_groups(db)
 
 
-@v2.post("/groups", response_model=Group, status_code=status.HTTP_201_CREATED, tags=["groups"])
+@v2.post("/groups", response_model=Group, status_code=status.HTTP_201_CREATED, tags=["groups"],
+         responses={409: error("An autoscaling group has the name (also one being deleted)")})
 async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_session)):
+    """The name is unique: a repeated request gets 409 instead of making a second group"""
     await check_profile(db, payload.cluster_configuration_profile_id)
     await check_launch(db, payload.launch_template_id, payload.launch_template_version, payload.naming_template)
-    await check_kubernetes_cluster(db, payload.kubernetes_node, payload.kubernetes_cluster_id)
-    return await crud.create_autoscaling_group(db, payload.model_dump())
-
-
-async def check_kubernetes_cluster(db: AsyncSession, kubernetes_node: bool, cluster_id) -> None:
-    """422: a cluster for a group that is not of nodes, or one that does not exist"""
-    if cluster_id is None:
-        return
-    if not kubernetes_node:
-        raise unprocessable("kubernetes_cluster_id needs kubernetes_node: true")
-    if await k8s_crud.get_cluster(db, cluster_id) is None:
-        raise unprocessable(f"Kubernetes cluster {cluster_id} does not exist")
-
-
-async def check_cluster_change(db: AsyncSession, group, cluster_id) -> None:
-    """
-    Moving a group to another cluster: allowed while it has no instance; with instances, only
-    when nothing is launched or terminated, no instance refresh runs and every node of its
-    instances is found in the new cluster (409 otherwise)
-    """
-    instances = await crud.get_instances_by_group(db, group.id)
-    if not instances:
-        return
-    if await refresh_crud.active_refresh(db, group.id) is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail="The group has an instance refresh that has not ended: its Kubernetes cluster "
-                                   "cannot change until it ends")
-    busy = [str(inst.instance_id) for inst in instances
-            if inst.lifecycle_state not in (lifecycle.IN_SERVICE, lifecycle.STANDBY)
-            or inst.status in (lifecycle.FAILED_STATUS, lifecycle.TERMINATING_STATUS, lifecycle.DETACHING_STATUS)]
-    if busy:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail="Instances of the group are being launched or terminated "
-                                   f"({', '.join(busy)}): its Kubernetes cluster cannot change now")
-    await db.commit()
     try:
-        missing = await controller.nodes_missing_in(cluster_id, instances, group.naming_template)
-    except KubernetesError as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail=f"The nodes of the group cannot be looked up in the new cluster: {e}")
-    if missing:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail="Nodes of the group are not in the new cluster: " + ", ".join(missing))
+        return await crud.create_autoscaling_group(db, payload.model_dump())
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 
 
 @v2.get("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
@@ -361,25 +320,14 @@ async def get_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)
 
 
 @v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"],
-           responses={**NOT_FOUND, 409: error("The launch template or the Kubernetes cluster cannot change while an "
-                                              "instance refresh has not ended; the Kubernetes cluster cannot change "
-                                              "while instances are launched or terminated, or when nodes of the group "
-                                              "are not in the new cluster")})
+           responses={**NOT_FOUND, 409: error("Another autoscaling group has the name (nothing changes), or the "
+                                              "launch template cannot change while an instance refresh has not ended")})
 async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSession = Depends(get_session)):
     current = await existing_group(db, group_id)
     data = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
     if "instance_maintenance_policy" in payload.model_fields_set:
         # null removes the policy
         data["instance_maintenance_policy"] = data.get("instance_maintenance_policy")
-    if "kubernetes_cluster_id" in payload.model_fields_set:
-        # null: back to the cluster of [KUBERNETES]
-        data["kubernetes_cluster_id"] = data.get("kubernetes_cluster_id")
-    cluster_id = data.get("kubernetes_cluster_id", current.kubernetes_cluster_id)
-    await check_kubernetes_cluster(db, data.get("kubernetes_node", current.kubernetes_node), cluster_id)
-    if (cluster_id != current.kubernetes_cluster_id and current.kubernetes_node
-            and data.get("kubernetes_node", True)):
-        await check_cluster_change(db, current, cluster_id)
-        current = await existing_group(db, group_id)
     if "max_instance_lifetime" in payload.model_fields_set:
         data["max_instance_lifetime"] = data.get("max_instance_lifetime") or None  # 0 or null: no limit
     if (data.keys() & {"launch_template_id", "launch_template_version"}
@@ -400,7 +348,10 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
             data.get("launch_template_version", current.launch_template_version),
             data.get("naming_template", current.naming_template),
         )
-    return await crud.update_autoscaling_group(db, group_id, data)
+    try:
+        return await crud.update_autoscaling_group(db, group_id, data)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 
 
 @v2.delete("/groups/{group_id}", response_model=Group, status_code=status.HTTP_202_ACCEPTED, tags=["groups"],
@@ -455,7 +406,7 @@ async def list_group_instances(group_id: uuid.UUID, db: AsyncSession = Depends(g
 def check_policy_window(metric_name: str, evaluation_period: int) -> None:
     """The metrics source needs a window of a few samples (DWH samples about once a minute)"""
     minimum = controller.metrics.source.min_evaluation_period
-    if not is_request_metric(metric_name) and evaluation_period < minimum:
+    if evaluation_period < minimum:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"evaluation_period must be at least {minimum} minutes with the "
@@ -735,8 +686,9 @@ async def delete_instance(
     scaled down by exactly this VM.
 
     - gracefully (force=false): an instance in service gets the termination notice of its group,
-      then the terminating lifecycle hooks run, a Kubernetes node is drained and the VM deleted
-    - force=true: the VM is deleted right away, without notice, hooks and drain
+      then its load balancer members drain, the terminating lifecycle hooks run and the VM is deleted
+    - force=true: the VM is deleted right away, without notice, drain and hooks; like every
+      removal, it ends with autoscaling:EC2_INSTANCE_TERMINATE to the targets of the group
     - decrement_desired_capacity=true: desired_capacity is lowered by one (409 at min_size);
       otherwise the group launches a replacement
 
@@ -754,7 +706,7 @@ async def delete_instance(
         raise not_found("Instance")
 
     group = await crud.get_autoscaling_group(db, instance.autoscaling_group_id) if instance.autoscaling_group_id else None
-    await db.commit()  # do not hold the connection during the Kubernetes calls
+    await db.commit()  # do not hold the connection while the termination starts
     await controller.on_termination_requested(instance, group)
     return instance
 
@@ -773,8 +725,8 @@ async def set_instance_protection(vm_id: uuid.UUID, payload: InstanceProtection,
          responses={**NOT_FOUND, 409: error("Not in service, or decrement_desired_capacity at min_size")})
 async def detach_instance(vm_id: uuid.UUID, payload: DetachInstance, db: AsyncSession = Depends(get_session)):
     """
-    Like AWS DetachInstances: the VM keeps running in oVirt but leaves the group (a
-    Kubernetes node is not touched, no lifecycle hooks run). Only an instance in service.
+    Like AWS DetachInstances: the VM keeps running in oVirt but leaves the group (no
+    lifecycle hooks run). Only an instance in service.
     Answers the instance as it was; an instance in load balancer pools is Detaching until its
     members have drained for the deregistration delay and are deleted.
     """
@@ -1167,6 +1119,26 @@ async def complete_instance_lifecycle_action(vm_id: uuid.UUID, payload: Instance
     return action
 
 
+@instance_public.post("/{vm_id}/record-lifecycle-action-heartbeat", response_model=LifecycleAction,
+                      tags=["lifecycle"],
+                      responses={**INSTANCE_ERRORS, **NOT_FOUND,
+                                 409: error("Already completed, or several hooks wait: name one")},
+                      dependencies=[Depends(instance_or_user)])
+async def record_instance_lifecycle_action_heartbeat(vm_id: uuid.UUID, payload: InstanceLifecycleActionHeartbeat,
+                                                     db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS RecordLifecycleActionHeartbeat with the instance id instead of the token: the
+    heartbeat timeout of the open action starts again (never past its global timeout). For a
+    client that did not get the message of the hook, e.g. to extend a long drain
+    """
+    try:
+        return await lc.heartbeat_instance_action(db, vm_id, payload.lifecycle_hook_name, controller.clock())
+    except LookupError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+
+
 # ---- Lifecycle actions by their token (no SSO token: the action token is the permission) ----
 
 lifecycle_public = APIRouter(prefix="/v2/lifecycle-actions", tags=["lifecycle"])
@@ -1385,117 +1357,6 @@ async def test_notification_target(target_id: uuid.UUID, db: AsyncSession = Depe
     except DeliveryError as e:
         return NotificationTestResult(delivered=False, error=str(e))
     return NotificationTestResult(delivered=True)
-
-
-# ---- Kubernetes clusters ----
-
-async def cluster_out(db: AsyncSession, row) -> KubernetesCluster:
-    fields = {name: getattr(row, name) for name in KubernetesCluster.model_fields if hasattr(row, name)}
-    fields.pop("token", None)
-    try:
-        expires_at = k8s_crud.token_expires_at(secret_box.reveal(row.token))
-    except SecretKeyError:
-        expires_at = None
-    return KubernetesCluster(**fields, token_set=bool(row.token), token_expires_at=expires_at,
-                             used_by=await k8s_crud.cluster_users(db, row.id))
-
-
-async def existing_cluster(db: AsyncSession, cluster_id: uuid.UUID):
-    cluster = await k8s_crud.get_cluster(db, cluster_id)
-    if cluster is None:
-        raise not_found("Kubernetes cluster")
-    return cluster
-
-
-def check_connection(values: dict) -> dict:
-    """422 for an api_url that is not https://host[:port] or ca_data that is not base64 PEM"""
-    try:
-        if "api_url" in values:
-            values["api_url"] = k8s_crud.check_api_url(values["api_url"])
-        if "ca_data" in values:
-            values["ca_data"] = k8s_crud.check_ca_data(values["ca_data"])
-    except ValueError as e:
-        raise unprocessable(str(e))
-    return values
-
-
-@v2.get("/kubernetes-clusters", response_model=list[KubernetesCluster], tags=["kubernetes"])
-async def list_kubernetes_clusters(db: AsyncSession = Depends(get_session)):
-    return [await cluster_out(db, row) for row in await k8s_crud.list_clusters(db)]
-
-
-@v2.post("/kubernetes-clusters", response_model=KubernetesCluster, status_code=status.HTTP_201_CREATED,
-         tags=["kubernetes"], responses={409: error("The name is taken"), **NO_SECRET_KEY})
-async def create_kubernetes_cluster(payload: KubernetesClusterCreate, db: AsyncSession = Depends(get_session)):
-    """
-    A connection to a Kubernetes API for groups of its nodes. The cluster does not have to be
-    reachable; without a token the connection is Pending and no request goes to the cluster.
-    """
-    values = check_connection(payload.model_dump())
-    try:
-        return await cluster_out(db, await k8s_crud.create_cluster(db, values))
-    except Conflict as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    except SecretKeyError as e:
-        raise no_secret_key(e)
-
-
-@v2.get("/kubernetes-clusters/{cluster_id}", response_model=KubernetesCluster, tags=["kubernetes"],
-        responses=NOT_FOUND)
-async def get_kubernetes_cluster(cluster_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
-    return await cluster_out(db, await existing_cluster(db, cluster_id))
-
-
-@v2.patch("/kubernetes-clusters/{cluster_id}", response_model=KubernetesCluster, tags=["kubernetes"],
-          responses={**NOT_FOUND, 409: error("The name is taken"), **NO_SECRET_KEY})
-async def update_kubernetes_cluster(cluster_id: uuid.UUID, payload: KubernetesClusterUpdate,
-                                    db: AsyncSession = Depends(get_session)):
-    """
-    A new api_url, ca_data or token is used from the next request; requests under way end with
-    the previous one. The UID of the cluster stays: another cluster needs a new connection.
-    """
-    await existing_cluster(db, cluster_id)
-    changes = payload.model_dump(exclude_unset=True)
-    for key in ("name", "api_url"):
-        if changes.get(key, "") is None:
-            raise unprocessable(f"{key} cannot be null")
-    if "token" in changes and changes["token"] is None:
-        del changes["token"]
-    try:
-        cluster = await k8s_crud.update_cluster(db, cluster_id, check_connection(changes))
-    except Conflict as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    except SecretKeyError as e:
-        raise no_secret_key(e)
-    if cluster is None:
-        raise not_found("Kubernetes cluster")
-    return await cluster_out(db, cluster)
-
-
-@v2.delete("/kubernetes-clusters/{cluster_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["kubernetes"],
-           responses={**NOT_FOUND, 409: error("A group (one being deleted too) uses it")})
-async def delete_kubernetes_cluster(cluster_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
-    try:
-        deleted = await k8s_crud.delete_cluster(db, cluster_id)
-    except Conflict as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    if not deleted:
-        raise not_found("Kubernetes cluster")
-
-
-@v2.post("/kubernetes-clusters/{cluster_id}/test", response_model=KubernetesClusterTestResult,
-         tags=["kubernetes"], responses=NOT_FOUND)
-async def test_kubernetes_cluster(cluster_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
-    """
-    Check the connection now and store the result: /version, the UID of kube-system and the
-    rights of the token (SelfSubjectAccessReview)
-    """
-    await existing_cluster(db, cluster_id)
-    await db.commit()
-    result = await controller.check_kubernetes_cluster(str(cluster_id))
-    if result is None:
-        raise not_found("Kubernetes cluster")
-    return KubernetesClusterTestResult(**result)
 
 
 # ---- Notifications of groups ----

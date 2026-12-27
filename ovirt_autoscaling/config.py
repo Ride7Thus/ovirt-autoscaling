@@ -24,6 +24,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 ENV_PREFIX = "OVIRT_AUTOSCALING__"
+# Sections of former releases: one warning names each instead of one per option
+RETIRED_SECTIONS = {
+    "KUBERNETES": "since 2.1 the service does not call Kubernetes (a client drains its nodes in lifecycle hooks)",
+}
 CONF_DIR = Path(os.getenv("OVIRT_AUTOSCALING_CONF_DIR", "/etc/ovirt-autoscaling"))
 RUN_DIR = Path(os.getenv("OVIRT_AUTOSCALING_RUN_DIR", "/run/ovirt-autoscaling"))
 
@@ -106,16 +110,6 @@ def _options() -> dict[str, Option]:
         # PostgreSQL URL of the DWH database (ovirt_engine_history); written by `setup metrics --dwh`
         "DWH_URL": o("DWH", "url", None),
         "DWH_TIMEOUT": o("DWH", "timeout", 10, int),
-
-        # --- Kubernetes (groups of Kubernetes nodes) ---
-        "K8S_API_URL": o("KUBERNETES", "api-url", None),
-        "K8S_TOKEN": o("KUBERNETES", "token", None),
-        "K8S_CA_DATA": o("KUBERNETES", "ca-data", None),
-        "K8S_TIMEOUT": o("KUBERNETES", "timeout", 10, int),
-        "K8S_DRAIN_WARN_MINUTES": o("KUBERNETES", "drain-warn-minutes", 30, int),
-        "K8S_NODE_DELETE_TIMEOUT": o("KUBERNETES", "node-delete-timeout", 300, int),
-        "K8S_NODE_DELETE_INTERVAL": o("KUBERNETES", "node-delete-interval", 10, int),
-        "K8S_CHECK_INTERVAL": o("KUBERNETES", "check-interval", 60, int),
 
         # --- Controller ---
         "SCALING_CONTROLLER_INTERVAL": o("CONTROLLER", "interval", 30, int),
@@ -213,8 +207,12 @@ def load(files: list[Path] | None = None, environ=None) -> dict[str, object]:
     found = _read(config_files() if files is None else files)
 
     known = {(o.section, o.key) for o in OPTIONS.values()}
-    for section, key in sorted(set(found) - known):
-        logger.warning(f"[config] Unknown option [{section}] {key} is ignored")
+    unknown = sorted(set(found) - known)
+    for section in sorted({section for section, _ in unknown if section in RETIRED_SECTIONS}):
+        logger.warning(f"[config] [{section}] is ignored: {RETIRED_SECTIONS[section]}")
+    for section, key in unknown:
+        if section not in RETIRED_SECTIONS:
+            logger.warning(f"[config] Unknown option [{section}] {key} is ignored")
 
     values = {}
     for name, option in OPTIONS.items():

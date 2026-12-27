@@ -1,6 +1,7 @@
 """API v2 of stage 8: lifecycle hooks and actions, notification targets, group notifications,
 activities, detach and scale-in protection"""
 import uuid
+from datetime import datetime, timedelta
 
 import httpx
 
@@ -160,6 +161,37 @@ def test_complete_lifecycle_action_by_instance(monkeypatch):
         actions = (await client.get(f"/instances/{inst.instance_id}/lifecycle-actions")).json()
         assert [(a["lifecycle_hook_name"], a["result"]) for a in actions] == [("a", "CONTINUE"), ("b", "CONTINUE")]
         assert (await client.get(f"/instances/{uuid.uuid4()}/lifecycle-actions")).status_code == 404
+
+    api(scenario, monkeypatch)
+
+
+def test_lifecycle_action_heartbeat_by_instance(monkeypatch):
+    """A client without the token of the message extends the wait of a long drain"""
+    async def scenario(client, controller):
+        group, [inst, _] = await group_with()
+        async with get_db() as db:
+            hooks = [await lc.create_hook(db, group.id, {"name": name, "transition": lifecycle.TERMINATING_TRANSITION,
+                                                         "heartbeat_timeout": 60})
+                     for name in ("drain", "backup")]
+            await lc.start_actions(db, inst, hooks, lifecycle.TERMINATING_TRANSITION, controller.clock(),
+                                   lifecycle.TERMINATING_WAIT, [lifecycle.IN_SERVICE])
+        path = f"/instances/{inst.instance_id}/record-lifecycle-action-heartbeat"
+        started = controller.clock()
+
+        controller.clock.advance(50)
+        resp = await client.post(path, json={})
+        assert resp.status_code == 409 and "name the hook" in resp.json()["detail"]
+        resp = await client.post(path, json={"lifecycle_hook_name": "drain"})
+        assert resp.status_code == 200 and resp.json()["result"] is None
+        expires = datetime.fromisoformat(resp.json()["expires_at"])
+        assert expires == started + timedelta(seconds=110)
+
+        async with get_db() as db:
+            await lc.complete_instance_action(db, inst.instance_id, "backup", "CONTINUE", controller.clock())
+        assert (await client.post(path, json={})).json()["lifecycle_hook_name"] == "drain"
+        assert (await client.post(path, json={"lifecycle_hook_name": "backup"})).status_code == 404
+        assert (await client.post(f"/instances/{uuid.uuid4()}/record-lifecycle-action-heartbeat",
+                                  json={})).status_code == 404
 
     api(scenario, monkeypatch)
 

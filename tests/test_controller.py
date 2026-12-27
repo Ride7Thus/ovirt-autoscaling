@@ -1,4 +1,4 @@
-"""Controller scenarios against a real database; oVirt, Prometheus and Kubernetes are faked."""
+"""Controller scenarios against a real database; oVirt and Prometheus are faked."""
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone

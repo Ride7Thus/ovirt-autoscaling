@@ -25,7 +25,7 @@ Pending ──► [Pending:Wait] ──► InService
 | `InService:TerminationNotice` | warned of its termination at `termination_time`; the VM still works but no longer counts |
 | `Terminating` | leaving: its load balancer members drain, then terminating hooks are started |
 | `Terminating:Wait` | terminating hooks have actions that are not completed |
-| `Terminating:Proceed` | a Kubernetes node is drained (cordon, eviction), then the VM is deleted |
+| `Terminating:Proceed` | the VM is deleted, then its load balancer members |
 | `EnteringStandby`, `Standby` | taken out of service via the API, see [load-balancing.md](load-balancing.md#standby) |
 | `Detaching` | leaving the group via the API while its load balancer members drain |
 
@@ -176,16 +176,36 @@ one of a deleted group is terminated anyway.
 
 | Query parameter | `true` | `false` (default) |
 |---|---|---|
-| `force` | the VM is deleted at once: no notice, no hooks, no drain; open actions are abandoned | the whole path: notice (a serving instance), terminating hooks, drain |
+| `force` | the VM is deleted at once: no notice, no drain, no hooks; open actions are abandoned | the whole path: notice (a serving instance), drain of the load balancer members, terminating hooks |
 | `decrement_desired_capacity` | the group shrinks by one (409 at `min_size`) | the group launches a replacement |
 
 `POST /v2/instances/{vm_id}/detach` `{"decrement_desired_capacity": false}` takes an instance out
 of its group, as AWS DetachInstances: the VM keeps running in oVirt, the group forgets it (no
-hooks, a Kubernetes node is left alone). Only an `InService` instance can be detached (409
+hooks, no `EC2_INSTANCE_TERMINATE`). Only an `InService` instance can be detached (409
 otherwise); with `decrement_desired_capacity` the group shrinks (409 at `min_size`), without it
 the group launches a replacement. An instance that is a member of load balancer pools is
 `Detaching` first: its members take no new connections for the deregistration delay and are
 deleted, then the instance leaves and the detach activity ends.
+
+### Removals without terminating hooks
+
+The service does nothing to what runs in a VM: a client that has to prepare an instance before
+it goes (drain a Kubernetes node, hand over its data) does that in a terminating hook. These
+removals do not wait for one; the `autoscaling:EC2_INSTANCE_TERMINATE` notification of the
+group (`Cause` tells why) still comes once the VM is deleted, so the client can clean up after
+it:
+
+| Removal | Terminating hooks | Notice and drain of the members |
+|---|---|---|
+| scale in, `set-desired-capacity`, `DELETE` without `force`, instance refresh, maximum instance lifetime, an `Unhealthy` instance (the `ovirt` or `lb` health check, `set-health`) | yes | yes |
+| `DELETE /v2/instances/{vm_id}?force=true` | no (open actions are abandoned) | no |
+| the deletion of the group | no | no |
+| a `failed` instance (its launch failed, or it was stuck) | no | no |
+| a VM gone from oVirt (deleted outside the service): the instance is removed from the database | no | no |
+
+A VM that is down is first `Unhealthy`: it is replaced the whole way, hooks included; the hook
+of such a VM can be completed at once. `TERMINATE_ERROR` comes when a deletion fails (it is
+retried).
 
 ## Notifications of a group
 

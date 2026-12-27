@@ -108,6 +108,7 @@ class LaunchTemplateVersion(Base):
 
 class AutoScalingGroup(Base):
     __tablename__ = "autoscaling_group"
+    __table_args__ = (UniqueConstraint("name", name="uq_autoscaling_group_name"),)
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
     name = Column(Str(), nullable=False)
@@ -124,13 +125,6 @@ class AutoScalingGroup(Base):
     # Free-form key/value labels of the group (passed on to hooks and VM metadata)
     tags = Column(JSON, nullable=False, default=dict)
     soft_scale_down_enabled = Column(Boolean, nullable=False, default=True)
-    kubernetes_node = Column(Boolean, nullable=False, default=False)
-    # The cluster of the nodes (kubernetes_node only); null: the one of [KUBERNETES]
-    kubernetes_cluster_id = Column(
-        Uuid,
-        ForeignKey("kubernetes_cluster.id", name="fk_autoscaling_group_kubernetes_cluster"),
-        nullable=True
-    )
 
     cluster_configuration_profile_id = Column(
         Uuid,
@@ -376,37 +370,6 @@ class NotificationTarget(Base):
     # HMAC key of a webhook, AWS secret access key or AMQP password: written, never read back
     secret = Column(Text, nullable=True)
     created_at = created_at()
-    updated_at = updated_at()
-
-
-class KubernetesCluster(Base):
-    """
-    A connection to the Kubernetes API of a cluster whose nodes are groups of VMs (the cluster of
-    [KUBERNETES] has no row). The token of a ServiceAccount is stored encrypted (secret_box.py).
-    """
-    __tablename__ = "kubernetes_cluster"
-    __table_args__ = (UniqueConstraint("name", name="uq_kubernetes_cluster_name"),)
-
-    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    name = Column(Str(), nullable=False)
-    description = Column(Text, nullable=True)
-    # https://host[:port], no path
-    api_url = Column(Text, nullable=False)
-    # base64 PEM of the CA (certificate-authority-data); null: the CAs of the system
-    ca_data = Column(Text, nullable=True)
-    # ServiceAccount token, encrypted; null: Pending
-    token = Column(Text, nullable=True)
-    # +1 on every change of api_url, ca_data or token: clients of an older one are replaced
-    revision = Column(Integer, nullable=False, default=1, server_default="1")
-    # UID of the namespace kube-system, remembered at the first successful connection
-    cluster_uid = Column(Str(), nullable=True)
-    # Pending, Ready, Unreachable, Unauthorized, Forbidden, Mismatch
-    status = Column(Str(), nullable=False, default="Pending", server_default="Pending")
-    status_reason = Column(Text, nullable=True)
-    kubernetes_version = Column(Str(), nullable=True)
-    checked_at = Column(UtcDateTime(), nullable=True)
-    created_at = created_at()
-    # changed by the API only: recording a check keeps it
     updated_at = updated_at()
 
 

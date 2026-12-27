@@ -9,8 +9,8 @@ Both use the same replacement as an unhealthy instance (see
 [load-balancing.md](load-balancing.md#instance-maintenance-policy)). Above 100 % maximum healthy, a new instance
 is launched and in service before the old one leaves. Otherwise the old one leaves first and
 the group fills the gap. An instance that leaves goes the whole way: the termination notice,
-the drain of its load balancer members, the terminating hooks and the drain of its Kubernetes
-node.
+the drain of its load balancer members and the terminating hooks (where a client drains what
+runs in the VM, e.g. a Kubernetes node).
 
 ## Starting a refresh
 
@@ -76,9 +76,9 @@ The controller works on the refresh after the health checks and replacements of 
      rebalance recommendation (stage 11).
 2. **Batches.** A batch starts only when nothing is launching or warming up.
    - **Warming up** means a new instance since the start of the refresh that is not yet:
-     - in service for `instance_warmup`;
-     - in service in its load balancer pools and not reported `ERROR` or `OFFLINE`;
-     - for Kubernetes groups, a node in `Ready`.
+     - in service (its launching hooks completed: a client waits there for what it needs, e.g.
+       a Kubernetes node `Ready`) for `instance_warmup`;
+     - in service in its load balancer pools and not reported `ERROR` or `OFFLINE`.
    - **Batch size** follows the same rules as the instance maintenance policy:
      - above 100 % maximum, as many new instances are launched as keep the group within
        `max_healthy_percentage` of `desired_capacity` (at least one above it);

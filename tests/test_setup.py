@@ -1,5 +1,6 @@
 """ovirt-autoscaling-setup db: engine database configuration, SQL, pg_hba.conf, config file, CLI"""
 import asyncio
+import logging
 import os
 import stat
 import subprocess
@@ -126,6 +127,27 @@ def test_local_engine_database_without_postgres_user_is_left_to_its_administrato
     assert "CREATE ROLE ovirt_autoscaling" in out and "db upgrade" in err
     written = config.load([tmp_path / "etc" / "conf.d" / "10-database.conf"], environ={})
     assert make_url(written["DATABASE_URL"]).password in out
+
+
+def test_db_upgrade_shows_what_the_migrations_log(monkeypatch, capsys):
+    """alembic's NullHandler kept the warnings of the migrations (groups renamed) from the admin"""
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    migration = logging.getLogger("alembic.runtime.migration")
+    level = migration.level
+
+    def upgrade():
+        migration.info("Running upgrade 9c4e7a2d5b18 -> 4a7c9e2b6d58")
+        migration.warning("Renaming the autoscaling group 9bc2 from web to web-9bc2")
+
+    monkeypatch.setattr(migrate, "migrate", upgrade)
+    monkeypatch.setattr(setup_tool, "_encrypt_secrets", lambda: None)
+    try:
+        assert setup_tool.main(["db", "upgrade"]) == 0
+    finally:
+        migration.setLevel(level)
+    err = capsys.readouterr().err
+    assert "INFO: Running upgrade 9c4e7a2d5b18 -> 4a7c9e2b6d58" in err
+    assert "WARNING: Renaming the autoscaling group 9bc2 from web to web-9bc2" in err
 
 
 def test_metrics_setup_writes_the_source(tmp_path, monkeypatch, capsys):

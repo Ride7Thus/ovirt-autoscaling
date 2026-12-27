@@ -260,11 +260,15 @@ fi
 
 %changelog
 * Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.1.0-1
-- 2.1.0: groups of nodes of several Kubernetes clusters
-  (/v2/kubernetes-clusters, kubernetes_cluster_id of a group); drains and
-  scale-in wait while no node of a group is found in its cluster
-- Secrets in the database (notification targets, cluster tokens) are
-  encrypted with the key in /etc/ovirt-autoscaling/secret.key
+- 2.1.0: the service no longer calls Kubernetes: kubernetes_node, the
+  cpu_requests / ram_requests policies and [KUBERNETES] are gone (the
+  migration deletes such policies); a client drains its nodes in lifecycle
+  hooks and sets the capacity itself
+- POST /v2/instances/{vm_id}/record-lifecycle-action-heartbeat;
+  EC2_INSTANCE_TERMINATE also for a VM gone from oVirt
+- Group names are unique (409); the migration renames groups that share one
+- Secrets of notification targets in the database are encrypted with the key
+  in /etc/ovirt-autoscaling/secret.key
 
 * Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
 - 2.0.0: API v2 with the SSO of the engine; SQLite, MariaDB and PostgreSQL

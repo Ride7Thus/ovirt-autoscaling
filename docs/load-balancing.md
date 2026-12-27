@@ -83,10 +83,9 @@ The termination of an instance (scale in, `DELETE` without `force`, a replacemen
 2. its members get `admin_state_up=false`: the provider takes them out of the load balancer
    VIPs, new connections go to the other members, open ones go on (conntrack);
 3. the deregistration delay of each pool;
-4. the terminating lifecycle hooks;
-5. a Kubernetes node is drained;
-6. the VM is deleted;
-7. its members are deleted.
+4. the terminating lifecycle hooks (a client drains what runs in the VM there);
+5. the VM is deleted;
+6. its members are deleted.
 
 The termination can be cancelled only before step 2. The state of the drain is in the database
 (`drain_until` of the member), so a restart of the controller or a new leader goes on where it

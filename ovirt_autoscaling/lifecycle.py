@@ -13,7 +13,8 @@ two minutes of a Spot interruption notice: the VM still works, and the terminati
 cancelled while the group needs the capacity again (not when it was requested via the API).
 In Terminating the members of the load balancer pools stop taking new connections
 (admin_state_up false) and the deregistration delay runs; then the terminating hooks.
-Terminating:Proceed: a Kubernetes node is drained, then the VM is deleted, then its pool members.
+Terminating:Proceed: the VM is deleted, then its pool members. What a client does before an
+instance goes (a Kubernetes node is drained, ...) it does in a terminating hook.
 EnteringStandby and Detaching last the deregistration delay as well; without load balancers the
 instance is in Standby (or detached) right away.
 

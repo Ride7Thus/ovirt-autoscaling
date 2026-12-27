@@ -307,6 +307,67 @@ def test_set_desired_capacity():
     api(scenario)
 
 
+def test_group_names_are_unique():
+    async def scenario(client):
+        profile = await make_profile(client)
+        launch = await make_launch()
+        runners = (await client.post("/groups", json=group_payload(profile["id"], launch))).json()
+        web = (await client.post("/groups", json=group_payload(profile["id"], launch, name="web"))).json()
+
+        resp = await client.post("/groups", json=group_payload(profile["id"], launch))
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "An autoscaling group named runners exists"
+        assert [g["name"] for g in (await client.get("/groups")).json()] == ["runners", "web"]
+
+        # a taken name changes nothing, not even the other fields of the request
+        resp = await client.patch(f"/groups/{web['id']}", json={"name": "runners", "max_size": 4})
+        assert resp.status_code == 409 and "named runners exists" in resp.json()["detail"]
+        assert (await client.get(f"/groups/{web['id']}")).json()["max_size"] == 5
+        # its own name, and a free one
+        assert (await client.patch(f"/groups/{web['id']}", json={"name": "web", "max_size": 4})).status_code == 200
+        resp = await client.patch(f"/groups/{web['id']}", json={"name": "frontend"})
+        assert resp.status_code == 200 and resp.json()["name"] == "frontend"
+
+        # the name of a group being deleted is free once the group is gone
+        assert (await client.delete(f"/groups/{runners['id']}")).status_code == 202
+        resp = await client.post("/groups", json=group_payload(profile["id"], launch))
+        assert resp.status_code == 409 and resp.json()["detail"] == "An autoscaling group named runners exists (being deleted)"
+        resp = await client.patch(f"/groups/{web['id']}", json={"name": "runners"})
+        assert resp.status_code == 409 and "(being deleted)" in resp.json()["detail"]
+        async with get_db() as db:
+            await crud.finalize_autoscaling_group_deletion(db, uuid.UUID(runners["id"]))
+        assert (await client.post("/groups", json=group_payload(profile["id"], launch))).status_code == 201
+
+        assert (await client.post("/groups", json=group_payload(profile["id"], launch, name="x" * 256))).status_code == 422
+
+    api(scenario)
+
+
+def test_group_name_race_ends_in_409():
+    """Both requests pass the check before writing: the constraint of the database decides"""
+    async def scenario(client):
+        profile = await make_profile(client)
+        launch = await make_launch()
+        check = crud._check_group_name_free
+
+        async def no_check(db, name, own_id=None):
+            return None
+
+        crud._check_group_name_free = no_check
+        try:
+            first = await client.post("/groups", json=group_payload(profile["id"], launch, name="batch"))
+            second = await client.post("/groups", json=group_payload(profile["id"], launch, name="batch"))
+            web = (await client.post("/groups", json=group_payload(profile["id"], launch, name="web"))).json()
+            renamed = await client.patch(f"/groups/{web['id']}", json={"name": "batch"})
+        finally:
+            crud._check_group_name_free = check
+        assert first.status_code == 201
+        assert second.status_code == 409 and second.json()["detail"] == "An autoscaling group named batch exists"
+        assert renamed.status_code == 409 and (await client.get(f"/groups/{web['id']}")).json()["name"] == "web"
+
+    api(scenario)
+
+
 def test_dwh_source_needs_policies_of_two_minutes_at_least(monkeypatch):
     monkeypatch.setattr(main.controller.metrics, "source", SimpleNamespace(name="dwh", min_evaluation_period=2))
 
@@ -317,9 +378,9 @@ def test_dwh_source_needs_policies_of_two_minutes_at_least(monkeypatch):
 
         resp = await client.post(policies, json=policy_payload(evaluation_period=1))
         assert resp.status_code == 422 and "at least 2 minutes" in resp.json()["detail"]
-        # Kubernetes requests do not come from DWH
-        resp = await client.post(policies, json=policy_payload(metric_name="cpu_requests", evaluation_period=1))
-        assert resp.status_code == 201
+        # the service no longer reads Kubernetes requests
+        resp = await client.post(policies, json=policy_payload(metric_name="cpu_requests", evaluation_period=2))
+        assert resp.status_code == 422
 
         policy = (await client.post(policies, json=policy_payload(evaluation_period=2))).json()
         assert (await client.patch(f"/policies/{policy['id']}", json={"evaluation_period": 1})).status_code == 422
