@@ -8,6 +8,8 @@
     ovirt-autoscaling-setup metrics --dwh              cpu / ram of the VMs from oVirt DWH
     ovirt-autoscaling-setup metrics --prometheus URL   cpu / ram from Prometheus (libvirt exporter)
     ovirt-autoscaling-setup sso                        register the SSO client of the API (engine host)
+    ovirt-autoscaling-setup secrets key                create the key of the secrets in the database
+    ovirt-autoscaling-setup secrets encrypt [--rotate] encrypt them now (with the first key)
 
 `db setup` writes conf.d/10-database.conf and applies the migrations; `metrics` writes
 conf.d/20-metrics.conf; `sso` conf.d/30-auth.conf.
@@ -30,6 +32,42 @@ def _apply(url, schema) -> None:
     config.DATABASE_URL = url.render_as_string(hide_password=False) if hasattr(url, "render_as_string") else url
     config.DATABASE_SCHEMA = schema
     migrate.migrate()
+    _encrypt_secrets()
+
+
+def _encrypt_secrets() -> None:
+    """After the migrations: the secrets 2.0 stored in the clear are encrypted"""
+    from ovirt_autoscaling import secret_box
+
+    try:
+        changed = asyncio.run(secret_box.encrypt_database())
+    except secret_box.SecretKeyError as e:
+        print(f"Warning: the secrets in the database are not encrypted: {e}. "
+              "The service encrypts them at its start once the key exists", file=sys.stderr)
+        return
+    if changed:
+        print(f"Encrypted {changed} secret(s) stored in the clear")
+
+
+def secrets_key(args) -> int:
+    from ovirt_autoscaling import host, secret_box
+    from ovirt_autoscaling.db.setup import SERVICE_USER
+
+    path = secret_box.key_file()
+    ids = host.user_ids(SERVICE_USER) if os.geteuid() == 0 else None
+    if not secret_box.create_key_file(path, gid=ids[1] if ids else None):
+        print(f"{path} exists, it is kept")
+        return 0
+    print(f"Wrote {path}: copy it to every host of the service on this database and keep it with the backups")
+    return 0
+
+
+def secrets_encrypt(args) -> int:
+    from ovirt_autoscaling import secret_box
+
+    changed = asyncio.run(secret_box.encrypt_database(rotate=args.rotate))
+    print(f"Encrypted {changed} secret(s)")
+    return 0
 
 
 def _warn_environment() -> None:
@@ -258,11 +296,21 @@ def main(argv: list[str] | None = None) -> int:
     sso.add_argument("--callback-prefix-url", help="default https://<host of [OVIRT] url>/ovirt-autoscaling-api/")
     sso.add_argument("--force", action="store_true", help="register again with a new secret")
 
+    secrets = commands.add_parser("secrets", help="the key of the secrets stored in the database") \
+        .add_subparsers(dest="secrets_command", required=True)
+    secrets.add_parser("key", help="create the key file ([DATABASE] secret-key-file) if it does not exist")
+    encrypt = secrets.add_parser("encrypt", help="encrypt the secrets stored in the clear")
+    encrypt.add_argument("--rotate", action="store_true",
+                         help="also encrypt the encrypted ones again with the first key of the file")
+
     args = parser.parse_args(argv)
     from ovirt_autoscaling.db.importer import ImportFailed
     from ovirt_autoscaling.db.setup import ENGINE_DB_CONFIG, SetupError
+    from ovirt_autoscaling.secret_box import SecretKeyError
 
     try:
+        if args.command == "secrets":
+            return secrets_key(args) if args.secrets_command == "key" else secrets_encrypt(args)
         if args.command == "metrics":
             return metrics_setup(args)
         if args.command == "sso":
@@ -277,8 +325,9 @@ def main(argv: list[str] | None = None) -> int:
         from ovirt_autoscaling.db import migrate
 
         migrate.migrate()
+        _encrypt_secrets()
         return 0
-    except (SetupError, ImportFailed, ValueError) as e:
+    except (SetupError, ImportFailed, SecretKeyError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 

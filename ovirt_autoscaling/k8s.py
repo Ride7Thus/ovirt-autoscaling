@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import ssl
+import time
 from urllib.parse import quote
 
 import aiohttp
@@ -136,14 +137,50 @@ def scale_down_disabled(node: dict) -> bool:
     return str(annotations.get(SCALE_DOWN_DISABLED_ANNOTATION, "")).strip().lower() == "true"
 
 
+# What the service does in a cluster (README, "Kubernetes node groups"): (group, resource,
+# subresource, verb, name) checked with a SelfSubjectAccessReview
+PERMISSIONS = (
+    ("", "nodes", "", "get", None),
+    ("", "nodes", "", "patch", None),
+    ("", "nodes", "", "delete", None),
+    ("", "pods", "", "list", None),
+    ("", "persistentvolumes", "", "list", None),
+    ("", "pods", "eviction", "create", None),
+    ("", "namespaces", "", "get", "kube-system"),
+)
+
+
+def permission_name(permission) -> str:
+    group, resource, subresource, verb, name = permission
+    what = f"{resource}/{subresource}" if subresource else resource
+    return f"{verb} {what}" + (f" {name}" if name else "") + (f" ({group})" if group else "")
+
+
+class ClusterMismatch(KubernetesError):
+    """Another cluster answers at the address: the UID of kube-system is not the remembered one"""
+
+
 class KubernetesClient:
     def __init__(self, url: str | None = None, token: str | None = None, ca_data: str | None = None,
-                 timeout: int | None = None):
+                 timeout: int | None = None, expected_uid: str | None = None, name: str | None = None,
+                 on_uid=None):
         self.url = (url if url is not None else config.K8S_API_URL or "").rstrip("/")
         self.token = token if token is not None else config.K8S_TOKEN
         self.ca_data = ca_data if ca_data is not None else config.K8S_CA_DATA
         self.timeout = timeout or config.K8S_TIMEOUT
+        # the cluster it must be: the UID of kube-system, checked once before the first request;
+        # without one, on_uid(uid) remembers the UID seen first and returns the one to expect
+        self.expected_uid = expected_uid
+        self.on_uid = on_uid
+        self.name = name or "[KUBERNETES]"
+        self._uid_checked = expected_uid is None and on_uid is None
+        self._uid_checked_at = 0.0
+        self._uid_lock = asyncio.Lock()
+        self.mismatch: str | None = None
         self._session: aiohttp.ClientSession | None = None
+        # requests under way; a retired client closes its session when none is left
+        self._active = 0
+        self._retired = False
 
     @property
     def configured(self) -> bool:
@@ -167,15 +204,27 @@ class KubernetesClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
+    async def retire(self):
+        """No longer handed out (the connection changed): close once the requests under way end"""
+        self._retired = True
+        if not self._active:
+            await self.close()
+
     async def _request(self, method: str, path: str, *, params: dict | None = None, body: dict | None = None,
-                       content_type: str = "application/json") -> tuple[int, dict]:
+                       content_type: str = "application/json", check_uid: bool = True) -> tuple[int, dict]:
         if not self.configured:
-            raise KubernetesError("K8S_API_URL and K8S_TOKEN are not set")
+            raise KubernetesError(f"{self.name}: the API address or the token is not set")
+        if self.mismatch:
+            raise ClusterMismatch(self.mismatch)
+        if check_uid and self._uid_stale(method):
+            await self._check_uid(method)
         headers = {"Content-Type": content_type} if body is not None else None
         data = json.dumps(body) if body is not None else None
+        self._active += 1
         try:
+            # no redirects: the token must not go to another address
             async with self._get_session().request(
-                method, f"{self.url}{path}", params=params, data=data, headers=headers
+                method, f"{self.url}{path}", params=params, data=data, headers=headers, allow_redirects=False
             ) as resp:
                 text = await resp.text()
                 try:
@@ -185,10 +234,117 @@ class KubernetesClient:
                 return resp.status, payload
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise KubernetesError(f"{method} {path}: {e!r}") from e
+        finally:
+            self._active -= 1
+            if self._retired and not self._active:
+                await self.close()
 
     @staticmethod
     def _fail(what: str, status: int, payload: dict) -> KubernetesError:
         return KubernetesError(f"{what}: HTTP {status} {payload.get('message', '')}".strip())
+
+    async def kube_system_uid(self) -> str | None:
+        """The UID of the namespace kube-system, which tells one cluster from another; None: not allowed"""
+        status, payload = await self._request("GET", "/api/v1/namespaces/kube-system", check_uid=False)
+        if status == 403:
+            return None
+        if status != 200:
+            raise self._fail("namespace kube-system", status, payload)
+        return (payload.get("metadata") or {}).get("uid")
+
+    def _uid_stale(self, method: str) -> bool:
+        """
+        The UID is checked before the first request, and again before a request that changes
+        something (cordon, eviction, deletion) once the last check is [KUBERNETES]
+        check-interval old: another cluster at the same address must not get it
+        """
+        if not self._uid_checked:
+            return True
+        return (method != "GET" and self.expected_uid is not None
+                and time.monotonic() - self._uid_checked_at >= config.K8S_CHECK_INTERVAL)
+
+    async def _check_uid(self, method: str = "GET") -> None:
+        """Is this still the cluster it was?"""
+        async with self._uid_lock:
+            if not self._uid_stale(method):
+                return
+            uid = await self.kube_system_uid()
+            if uid is not None and self.expected_uid is None:
+                # the first connection: remember the cluster
+                self.expected_uid = await self.on_uid(uid) if self.on_uid else uid
+            if uid is None:
+                if not self._uid_checked:
+                    logger.warning(f"[k8s:{self.name}] The UID of kube-system cannot be read (forbidden): "
+                                   "the cluster is not checked")
+            elif uid != self.expected_uid:
+                self.mismatch = (f"{self.name}: another cluster answers at {self.url} "
+                                 f"(kube-system {uid}, expected {self.expected_uid})")
+                raise ClusterMismatch(self.mismatch)
+            self._uid_checked = True
+            self._uid_checked_at = time.monotonic()
+
+    async def version(self) -> str | None:
+        status, payload = await self._request("GET", "/version", check_uid=False)
+        if status != 200:
+            raise self._fail("version", status, payload)
+        return payload.get("gitVersion")
+
+    async def missing_permissions(self) -> list[str] | None:
+        """The rights of PERMISSIONS the token lacks; None: they cannot be checked"""
+        async def review(permission):
+            group, resource, subresource, verb, name = permission
+            attributes = {"group": group, "resource": resource, "verb": verb}
+            if subresource:
+                attributes["subresource"] = subresource
+            if name:
+                attributes["name"] = name
+            status, payload = await self._request(
+                "POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", check_uid=False,
+                body={"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
+                      "spec": {"resourceAttributes": attributes}},
+            )
+            if status not in (200, 201):
+                return None
+            return bool((payload.get("status") or {}).get("allowed"))
+
+        results = await asyncio.gather(*(review(permission) for permission in PERMISSIONS))
+        if any(result is None for result in results):
+            return None
+        return [permission_name(p) for p, allowed in zip(PERMISSIONS, results) if not allowed]
+
+    async def check(self) -> dict:
+        """
+        What the cluster is like now, as kubernetes_cluster records it: status (Ready,
+        Unreachable, Unauthorized, Forbidden, Mismatch), status_reason, kubernetes_version,
+        cluster_uid, missing_permissions
+        """
+        result = {"status": "Ready", "status_reason": None, "kubernetes_version": None, "cluster_uid": None,
+                  "missing_permissions": []}
+        try:
+            status, payload = await self._request("GET", "/version", check_uid=False)
+            if status == 401:
+                return {**result, "status": "Unauthorized", "status_reason": "The token is not accepted (HTTP 401)"}
+            if status != 200:
+                # /version is open to every authenticated user: anything else is a broken API
+                return {**result, "status": "Unreachable",
+                        "status_reason": f"/version: HTTP {status} {payload.get('message', '')}".strip()}
+            result["kubernetes_version"] = payload.get("gitVersion")
+            uid = await self.kube_system_uid()
+            result["cluster_uid"] = uid
+            if uid is not None and self.expected_uid and uid != self.expected_uid:
+                return {**result, "status": "Mismatch",
+                        "status_reason": f"Another cluster answers at {self.url}: kube-system is {uid}, "
+                                         f"expected {self.expected_uid}"}
+            missing = await self.missing_permissions()
+        except KubernetesError as e:
+            return {**result, "status": "Unreachable", "status_reason": str(e)}
+        if missing is None:
+            return {**result, "status_reason": "The rights of the token could not be checked "
+                                               "(SelfSubjectAccessReview is not allowed)"}
+        if missing:
+            return {**result, "status": "Forbidden", "missing_permissions": missing,
+                    "status_reason": "The token lacks: " + ", ".join(missing)}
+        return result
 
     async def get_node(self, name: str) -> dict | None:
         status, payload = await self._request("GET", f"/api/v1/nodes/{quote(name, safe='')}")

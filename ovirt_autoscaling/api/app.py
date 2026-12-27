@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ovirt_autoscaling import __version__, config, lifecycle, metadata
+from ovirt_autoscaling import __version__, config, lifecycle, metadata, secret_box
 from ovirt_autoscaling.api.schemas import (
     Activity,
     ClusterProfile,
@@ -44,6 +44,10 @@ from ovirt_autoscaling.api.schemas import (
     InstanceProtection,
     InstanceRefresh,
     InstanceRefreshCreate,
+    KubernetesCluster,
+    KubernetesClusterCreate,
+    KubernetesClusterTestResult,
+    KubernetesClusterUpdate,
     LaunchTemplate,
     LaunchTemplateCreate,
     LaunchTemplateUpdate,
@@ -73,7 +77,7 @@ from ovirt_autoscaling.auth import AuthError, Forbidden, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator, make_reader_plugin
 from ovirt_autoscaling.controller.policy import is_request_metric
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud, lb_crud, metadata_crud, refresh_crud
+from ovirt_autoscaling.db import crud, k8s_crud, lb_crud, metadata_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
@@ -86,9 +90,11 @@ from ovirt_autoscaling.db.schemas import (
     RefreshPreferences,
     check_min_max,
 )
+from ovirt_autoscaling.k8s import KubernetesError
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
+from ovirt_autoscaling.secret_box import SecretKeyError, encrypt_stored_at_start
 
 logging.basicConfig(
     level=config.LOG_LEVEL,
@@ -105,6 +111,8 @@ metadata_readers = Authenticator(factory=lambda: make_reader_plugin(authenticato
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # secrets 2.0 stored in the clear
+    await encrypt_stored_at_start()
     controller.start()
     logger.info("ScalingController background task started")
     try:
@@ -302,7 +310,49 @@ async def list_groups(db: AsyncSession = Depends(get_session)):
 async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_session)):
     await check_profile(db, payload.cluster_configuration_profile_id)
     await check_launch(db, payload.launch_template_id, payload.launch_template_version, payload.naming_template)
+    await check_kubernetes_cluster(db, payload.kubernetes_node, payload.kubernetes_cluster_id)
     return await crud.create_autoscaling_group(db, payload.model_dump())
+
+
+async def check_kubernetes_cluster(db: AsyncSession, kubernetes_node: bool, cluster_id) -> None:
+    """422: a cluster for a group that is not of nodes, or one that does not exist"""
+    if cluster_id is None:
+        return
+    if not kubernetes_node:
+        raise unprocessable("kubernetes_cluster_id needs kubernetes_node: true")
+    if await k8s_crud.get_cluster(db, cluster_id) is None:
+        raise unprocessable(f"Kubernetes cluster {cluster_id} does not exist")
+
+
+async def check_cluster_change(db: AsyncSession, group, cluster_id) -> None:
+    """
+    Moving a group to another cluster: allowed while it has no instance; with instances, only
+    when nothing is launched or terminated, no instance refresh runs and every node of its
+    instances is found in the new cluster (409 otherwise)
+    """
+    instances = await crud.get_instances_by_group(db, group.id)
+    if not instances:
+        return
+    if await refresh_crud.active_refresh(db, group.id) is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="The group has an instance refresh that has not ended: its Kubernetes cluster "
+                                   "cannot change until it ends")
+    busy = [str(inst.instance_id) for inst in instances
+            if inst.lifecycle_state not in (lifecycle.IN_SERVICE, lifecycle.STANDBY)
+            or inst.status in (lifecycle.FAILED_STATUS, lifecycle.TERMINATING_STATUS, lifecycle.DETACHING_STATUS)]
+    if busy:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Instances of the group are being launched or terminated "
+                                   f"({', '.join(busy)}): its Kubernetes cluster cannot change now")
+    await db.commit()
+    try:
+        missing = await controller.nodes_missing_in(cluster_id, instances, group.naming_template)
+    except KubernetesError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail=f"The nodes of the group cannot be looked up in the new cluster: {e}")
+    if missing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Nodes of the group are not in the new cluster: " + ", ".join(missing))
 
 
 @v2.get("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
@@ -311,14 +361,25 @@ async def get_group(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)
 
 
 @v2.patch("/groups/{group_id}", response_model=Group, tags=["groups"],
-           responses={**NOT_FOUND, 409: error("The launch template cannot change while an instance refresh has not "
-                                              "ended")})
+           responses={**NOT_FOUND, 409: error("The launch template or the Kubernetes cluster cannot change while an "
+                                              "instance refresh has not ended; the Kubernetes cluster cannot change "
+                                              "while instances are launched or terminated, or when nodes of the group "
+                                              "are not in the new cluster")})
 async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSession = Depends(get_session)):
     current = await existing_group(db, group_id)
     data = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
     if "instance_maintenance_policy" in payload.model_fields_set:
         # null removes the policy
         data["instance_maintenance_policy"] = data.get("instance_maintenance_policy")
+    if "kubernetes_cluster_id" in payload.model_fields_set:
+        # null: back to the cluster of [KUBERNETES]
+        data["kubernetes_cluster_id"] = data.get("kubernetes_cluster_id")
+    cluster_id = data.get("kubernetes_cluster_id", current.kubernetes_cluster_id)
+    await check_kubernetes_cluster(db, data.get("kubernetes_node", current.kubernetes_node), cluster_id)
+    if (cluster_id != current.kubernetes_cluster_id and current.kubernetes_node
+            and data.get("kubernetes_node", True)):
+        await check_cluster_change(db, current, cluster_id)
+        current = await existing_group(db, group_id)
     if "max_instance_lifetime" in payload.model_fields_set:
         data["max_instance_lifetime"] = data.get("max_instance_lifetime") or None  # 0 or null: no limit
     if (data.keys() & {"launch_template_id", "launch_template_version"}
@@ -1252,8 +1313,16 @@ async def list_notification_targets(db: AsyncSession = Depends(get_session)):
     return [await target_out(db, row) for row in await lc.list_targets(db)]
 
 
+NO_SECRET_KEY = {503: error("A secret is given, but the service has no key to encrypt it with "
+                            "([DATABASE] secret-key-file)")}
+
+
+def no_secret_key(e: SecretKeyError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+
+
 @v2.post("/notification-targets", response_model=NotificationTarget, status_code=status.HTTP_201_CREATED,
-         tags=["notifications"], responses={409: error("The name is taken")})
+         tags=["notifications"], responses={409: error("The name is taken"), **NO_SECRET_KEY})
 async def create_notification_target(payload: NotificationTargetCreate, db: AsyncSession = Depends(get_session)):
     values = payload.model_dump()
     check_target(values)
@@ -1261,6 +1330,8 @@ async def create_notification_target(payload: NotificationTargetCreate, db: Asyn
         return await target_out(db, await lc.create_target(db, values))
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SecretKeyError as e:
+        raise no_secret_key(e)
 
 
 @v2.get("/notification-targets/{target_id}", response_model=NotificationTarget, tags=["notifications"],
@@ -1270,7 +1341,7 @@ async def get_notification_target(target_id: uuid.UUID, db: AsyncSession = Depen
 
 
 @v2.patch("/notification-targets/{target_id}", response_model=NotificationTarget, tags=["notifications"],
-          responses={**NOT_FOUND, 409: error("The name is taken")})
+          responses={**NOT_FOUND, 409: error("The name is taken"), **NO_SECRET_KEY})
 async def update_notification_target(target_id: uuid.UUID, payload: NotificationTargetUpdate,
                                      db: AsyncSession = Depends(get_session)):
     current = await existing_target(db, target_id)
@@ -1284,6 +1355,8 @@ async def update_notification_target(target_id: uuid.UUID, payload: Notification
         target = await lc.update_target(db, target_id, values)
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SecretKeyError as e:
+        raise no_secret_key(e)
     if not target:
         raise not_found("Notification target")
     return await target_out(db, target)
@@ -1312,6 +1385,117 @@ async def test_notification_target(target_id: uuid.UUID, db: AsyncSession = Depe
     except DeliveryError as e:
         return NotificationTestResult(delivered=False, error=str(e))
     return NotificationTestResult(delivered=True)
+
+
+# ---- Kubernetes clusters ----
+
+async def cluster_out(db: AsyncSession, row) -> KubernetesCluster:
+    fields = {name: getattr(row, name) for name in KubernetesCluster.model_fields if hasattr(row, name)}
+    fields.pop("token", None)
+    try:
+        expires_at = k8s_crud.token_expires_at(secret_box.reveal(row.token))
+    except SecretKeyError:
+        expires_at = None
+    return KubernetesCluster(**fields, token_set=bool(row.token), token_expires_at=expires_at,
+                             used_by=await k8s_crud.cluster_users(db, row.id))
+
+
+async def existing_cluster(db: AsyncSession, cluster_id: uuid.UUID):
+    cluster = await k8s_crud.get_cluster(db, cluster_id)
+    if cluster is None:
+        raise not_found("Kubernetes cluster")
+    return cluster
+
+
+def check_connection(values: dict) -> dict:
+    """422 for an api_url that is not https://host[:port] or ca_data that is not base64 PEM"""
+    try:
+        if "api_url" in values:
+            values["api_url"] = k8s_crud.check_api_url(values["api_url"])
+        if "ca_data" in values:
+            values["ca_data"] = k8s_crud.check_ca_data(values["ca_data"])
+    except ValueError as e:
+        raise unprocessable(str(e))
+    return values
+
+
+@v2.get("/kubernetes-clusters", response_model=list[KubernetesCluster], tags=["kubernetes"])
+async def list_kubernetes_clusters(db: AsyncSession = Depends(get_session)):
+    return [await cluster_out(db, row) for row in await k8s_crud.list_clusters(db)]
+
+
+@v2.post("/kubernetes-clusters", response_model=KubernetesCluster, status_code=status.HTTP_201_CREATED,
+         tags=["kubernetes"], responses={409: error("The name is taken"), **NO_SECRET_KEY})
+async def create_kubernetes_cluster(payload: KubernetesClusterCreate, db: AsyncSession = Depends(get_session)):
+    """
+    A connection to a Kubernetes API for groups of its nodes. The cluster does not have to be
+    reachable; without a token the connection is Pending and no request goes to the cluster.
+    """
+    values = check_connection(payload.model_dump())
+    try:
+        return await cluster_out(db, await k8s_crud.create_cluster(db, values))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SecretKeyError as e:
+        raise no_secret_key(e)
+
+
+@v2.get("/kubernetes-clusters/{cluster_id}", response_model=KubernetesCluster, tags=["kubernetes"],
+        responses=NOT_FOUND)
+async def get_kubernetes_cluster(cluster_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    return await cluster_out(db, await existing_cluster(db, cluster_id))
+
+
+@v2.patch("/kubernetes-clusters/{cluster_id}", response_model=KubernetesCluster, tags=["kubernetes"],
+          responses={**NOT_FOUND, 409: error("The name is taken"), **NO_SECRET_KEY})
+async def update_kubernetes_cluster(cluster_id: uuid.UUID, payload: KubernetesClusterUpdate,
+                                    db: AsyncSession = Depends(get_session)):
+    """
+    A new api_url, ca_data or token is used from the next request; requests under way end with
+    the previous one. The UID of the cluster stays: another cluster needs a new connection.
+    """
+    await existing_cluster(db, cluster_id)
+    changes = payload.model_dump(exclude_unset=True)
+    for key in ("name", "api_url"):
+        if changes.get(key, "") is None:
+            raise unprocessable(f"{key} cannot be null")
+    if "token" in changes and changes["token"] is None:
+        del changes["token"]
+    try:
+        cluster = await k8s_crud.update_cluster(db, cluster_id, check_connection(changes))
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SecretKeyError as e:
+        raise no_secret_key(e)
+    if cluster is None:
+        raise not_found("Kubernetes cluster")
+    return await cluster_out(db, cluster)
+
+
+@v2.delete("/kubernetes-clusters/{cluster_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["kubernetes"],
+           responses={**NOT_FOUND, 409: error("A group (one being deleted too) uses it")})
+async def delete_kubernetes_cluster(cluster_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    try:
+        deleted = await k8s_crud.delete_cluster(db, cluster_id)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not deleted:
+        raise not_found("Kubernetes cluster")
+
+
+@v2.post("/kubernetes-clusters/{cluster_id}/test", response_model=KubernetesClusterTestResult,
+         tags=["kubernetes"], responses=NOT_FOUND)
+async def test_kubernetes_cluster(cluster_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    Check the connection now and store the result: /version, the UID of kube-system and the
+    rights of the token (SelfSubjectAccessReview)
+    """
+    await existing_cluster(db, cluster_id)
+    await db.commit()
+    result = await controller.check_kubernetes_cluster(str(cluster_id))
+    if result is None:
+        raise not_found("Kubernetes cluster")
+    return KubernetesClusterTestResult(**result)
 
 
 # ---- Notifications of groups ----

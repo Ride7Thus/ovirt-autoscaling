@@ -58,6 +58,16 @@ def signature(secret: str, timestamp: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
+def _secret(target: Target) -> str | None:
+    """The secret in the clear (the stored value is encrypted, see secret_box.py)"""
+    from ovirt_autoscaling.secret_box import SecretKeyError, reveal
+
+    try:
+        return reveal(target.secret)
+    except SecretKeyError as e:
+        raise DeliveryError(str(e)) from None
+
+
 def _ssl_context(target: Target):
     if not target.verify_tls:
         return False
@@ -76,8 +86,9 @@ async def webhook(session, target: Target, body: bytes, event: str, timeout: flo
         EVENT_HEADER: event,
         TIMESTAMP_HEADER: timestamp,
     }
-    if target.secret:
-        headers[SIGNATURE_HEADER] = signature(target.secret, timestamp, body)
+    secret = _secret(target)
+    if secret:
+        headers[SIGNATURE_HEADER] = signature(secret, timestamp, body)
     try:
         async with session.post(target.url, data=body, headers=headers, ssl=_ssl_context(target),
                                 timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
@@ -99,7 +110,7 @@ def _aws_client(target: Target, service: str, timeout: float):
         region_name=target.region,
         endpoint_url=target.endpoint_url or None,
         aws_access_key_id=target.access_key_id or None,
-        aws_secret_access_key=target.secret or None,
+        aws_secret_access_key=_secret(target) or None,
         verify=verify,
         config=AioConfig(connect_timeout=timeout, read_timeout=timeout, retries={"max_attempts": 1}),
     )
@@ -137,8 +148,9 @@ async def amqp(target: Target, body: bytes, event: str, timeout: float) -> None:
     from yarl import URL
 
     url = URL(target.url)
-    if target.secret:
-        url = url.with_password(target.secret)
+    secret = _secret(target)
+    if secret:
+        url = url.with_password(secret)
     kwargs = {}
     if url.scheme == "amqps":
         context = _ssl_context(target)

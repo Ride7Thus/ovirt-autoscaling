@@ -330,7 +330,8 @@ class NotificationTargetBase(BaseModel):
 
 class NotificationTargetCreate(NotificationTargetBase):
     secret: Optional[str] = Field(default=None, max_length=4096,
-                                  description="Webhook HMAC key, AWS secret access key or AMQP password; never read back")
+                                  description="Webhook HMAC key, AWS secret access key or AMQP password; "
+                                              "stored encrypted, never read back")
 
 
 class NotificationTargetUpdate(BaseModel):
@@ -361,6 +362,69 @@ class NotificationTarget(NotificationTargetBase):
 class NotificationTestResult(BaseModel):
     delivered: bool
     error: Optional[str] = None
+
+
+# ---- Kubernetes clusters ----
+
+KubernetesClusterStatus = Literal["Pending", "Ready", "Unreachable", "Unauthorized", "Forbidden", "Mismatch"]
+_API_URL = Field(max_length=2048, description="https://host[:port] of the Kubernetes API, no path")
+_CA_DATA = Field(default=None, max_length=262144,
+                 description="base64 of the PEM CA certificates, as certificate-authority-data of a kubeconfig; "
+                             "null: the CA of the system")
+_TOKEN = Field(default=None, max_length=16384,
+               description="ServiceAccount token; stored encrypted, never read back")
+
+
+class KubernetesClusterBase(BaseModel):
+    """
+    A connection to the API of a Kubernetes cluster for the groups of its nodes. The token
+    needs the rights in README (Kubernetes node groups). Pending (no token) and Mismatch
+    (another cluster answers at the address) stop every request to the cluster.
+    """
+    name: Annotated[str, Field(min_length=1, max_length=128)]
+    description: Optional[str] = Field(default=None, max_length=4096)
+    api_url: str = _API_URL
+    ca_data: Optional[str] = _CA_DATA
+
+
+class KubernetesClusterCreate(KubernetesClusterBase):
+    token: Optional[str] = _TOKEN
+
+
+class KubernetesClusterUpdate(BaseModel):
+    """The fields given change; token: a new one, '' removes it (Pending), missing keeps it"""
+    name: Optional[Annotated[str, Field(min_length=1, max_length=128)]] = None
+    description: Optional[str] = Field(default=None, max_length=4096)
+    api_url: Optional[str] = Field(default=None, max_length=2048)
+    ca_data: Optional[str] = _CA_DATA
+    token: Optional[str] = _TOKEN
+
+
+class KubernetesCluster(KubernetesClusterBase):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    token_set: bool = Field(description="A token is stored")
+    token_expires_at: Optional[datetime] = Field(
+        default=None, description="exp of the token (a JWT); null: no expiry or not a JWT")
+    revision: int = Field(description="Grows when api_url, ca_data or the token change")
+    cluster_uid: Optional[str] = Field(
+        default=None, description="UID of the namespace kube-system, remembered at the first connection")
+    status: KubernetesClusterStatus
+    status_reason: Optional[str] = None
+    kubernetes_version: Optional[str] = None
+    checked_at: Optional[datetime] = None
+    used_by: list[str] = Field(default_factory=list, description="Groups of its nodes")
+    created_at: datetime
+    updated_at: datetime
+
+
+class KubernetesClusterTestResult(BaseModel):
+    status: KubernetesClusterStatus
+    status_reason: Optional[str] = None
+    kubernetes_version: Optional[str] = None
+    cluster_uid: Optional[str] = None
+    missing_permissions: list[str] = Field(default_factory=list)
 
 
 # ---- Group notifications ----

@@ -259,6 +259,13 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.1.0-1
+- 2.1.0: groups of nodes of several Kubernetes clusters
+  (/v2/kubernetes-clusters, kubernetes_cluster_id of a group); drains and
+  scale-in wait while no node of a group is found in its cluster
+- Secrets in the database (notification targets, cluster tokens) are
+  encrypted with the key in /etc/ovirt-autoscaling/secret.key
+
 * Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
 - 2.0.0: API v2 with the SSO of the engine; SQLite, MariaDB and PostgreSQL
   (a schema in the engine database); metrics from Prometheus or ovirt-dwh;

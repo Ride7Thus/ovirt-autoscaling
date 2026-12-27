@@ -1,7 +1,8 @@
 # Image of ovirt-autoscaling: API and controller. Runs on the engine host as the unit
 # ovirt-autoscaling (packages ovirt-autoscaling-podman / -docker), with the host network and
 # the configuration of the host mounted at /etc/ovirt-autoscaling and /run/ovirt-autoscaling.
-# Elsewhere: -e OVIRT_AUTOSCALING__API__HOST=0.0.0.0 and the options as environment variables.
+# Elsewhere: -e OVIRT_AUTOSCALING__API__HOST=0.0.0.0 and the options as environment variables,
+# and a volume at /etc/ovirt-autoscaling for the key of the secrets (secret.key, README).
 
 # ---- build: wheels for EL9 (the oVirt SDK and pycurl are compiled against libxml2 and libcurl)
 FROM quay.io/centos/centos:stream9 AS build

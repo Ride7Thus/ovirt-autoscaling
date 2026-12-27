@@ -151,9 +151,11 @@ size of the version.
 
 ## Kubernetes node groups
 
-A group with `kubernetes_node: true` holds Kubernetes nodes of the cluster in `[KUBERNETES] api-url`.
-The VM has to join the cluster under its VM name (its host name, see *New instances*), e.g. from
-the cloud-init of the template, so the Node name is the VM name.
+A group with `kubernetes_node: true` holds Kubernetes nodes. Their cluster is the connection in
+`kubernetes_cluster_id` (`/v2/kubernetes-clusters`, see *Several clusters* below), or, without
+one, the cluster in `[KUBERNETES] api-url`. The VM has to join the cluster under its VM name (its
+host name, see *New instances*), e.g. from the cloud-init of the template, so the Node name is the
+VM name.
 
 - **Rules.** `cpu_requests` and `ram_requests` are the share (%) of the allocatable CPU / memory
   of the group's Ready nodes that the pods on them request (finished pods excluded, DaemonSet
@@ -174,6 +176,11 @@ the cloud-init of the template, so the Node name is the VM name.
   than `[KUBERNETES] drain-warn-minutes` sends a warning to oVirt events. When the Kubernetes API is
   unreachable the node keeps draining; it is deleted without its pods being evicted only when
   its VM is down or gone. A cancelled drain uncordons the node.
+- **A node that is not found** has no pods to evict, so its VM goes. But when **not one** node
+  of the group is found in its cluster (the group points to a wrong cluster, or its VMs did not
+  join), drains and scale-in wait and a warning goes to oVirt events: otherwise the VMs of
+  another cluster's nodes would go without a drain. `DELETE /v2/instances/{vm_id}?force=true`
+  and VMs that are down still go, and the deletion of a group does not drain.
 - **Other removals** (group deletion, `DELETE /v2/instances/{vm_id}` without `drain`, failed instances)
   delete the VM right away and then the Node object, again once it is no longer Ready.
 - **VM size.** `cpu` and `memory_gb` of the launch template version replace the template's size,
@@ -197,10 +204,20 @@ rules:
   - apiGroups: [""]
     resources: [pods/eviction]
     verbs: [create]
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [kube-system]
+    verbs: [get]
 ```
 
+The UID of the namespace `kube-system` tells one cluster from another (see *Several clusters*);
+without the right to read it the check is skipped with a warning. The checks of a connection
+read the rights of the token with `SelfSubjectAccessReview`, which Kubernetes allows every
+authenticated user by default.
+
 Example: a vCluster node group of 8 vCPU / 16 GiB nodes that grows above 80 % requests and
-shrinks below 40 %. First the launch template (`POST /v2/launch-templates`), then the group:
+shrinks below 40 %. First the launch template (`POST /v2/launch-templates`), then the group
+(with `"kubernetes_cluster_id": "<connection>"` for a cluster of `/v2/kubernetes-clusters`):
 
 ```json
 {"name": "vcluster-node", "version": {"template_id": "<template>", "cpu": 8, "memory_gb": 16}}
@@ -214,6 +231,51 @@ shrinks below 40 %. First the launch template (`POST /v2/launch-templates`), the
 
 Rules: `cpu_requests > 80` and `ram_requests > 80` (`adjustment_value` 1), `cpu_requests < 40`
 and `ram_requests < 40`, `evaluation_period` 3.
+
+### Several clusters
+
+A connection to a cluster, `POST /v2/kubernetes-clusters`:
+
+```json
+{"name": "ovks-prod", "api_url": "https://203.0.113.10:6443", "ca_data": "LS0tLS1C…", "token": "eyJ…"}
+```
+
+- `api_url` is `https://host[:port]` without a path; `ca_data` the base64 of the PEM CA
+  certificates (`certificate-authority-data` of a kubeconfig), `null` for the CAs of the system.
+- The token is stored encrypted (*Secrets in the database*) and never returned: the answers
+  have `token_set` and `token_expires_at` (`exp` of the JWT; `null` for a token without one).
+  `PATCH` without `token` keeps it, `"token": ""` removes it.
+- Neither the connection nor a group on it needs the cluster to be reachable: they can be made
+  before the cluster exists, and the VMs are launched without the Kubernetes API.
+- A group points to it with `kubernetes_cluster_id` (`kubernetes_node: true` is needed). `PATCH`
+  of a group with `kubernetes_cluster_id: null` returns it to `[KUBERNETES]`. A group with
+  instances moves to another cluster only when every node of its instances is found there, no
+  instance is launched or terminated and no instance refresh runs (409 otherwise): this moves a
+  group from `[KUBERNETES]` to a connection without new VMs.
+- `DELETE` of a connection answers 409 while a group, one being deleted too, uses it.
+
+| `status` | |
+|---|---|
+| `Pending` | no token: no request goes to the cluster, drains and scale-in wait |
+| `Ready` | the API answers, the token is accepted and has the rights (also before the first check) |
+| `Unreachable` | no connection, timeout, TLS error, 5xx |
+| `Unauthorized` | 401 |
+| `Forbidden` | the token lacks rights, listed in `status_reason` |
+| `Mismatch` | another cluster answers at the address: the UID of `kube-system` is not the one remembered at the first connection. No request goes to the cluster |
+
+Only `Pending` and `Mismatch` stop the requests; with the others every request is still tried,
+so the service goes on as soon as the API is back. Each client checks the UID of `kube-system`
+before its first request, and again before a cordon, an eviction or a deletion once its last check
+is `check-interval` old; it never follows redirects, so the token goes only to the address given.
+A new `api_url`, `ca_data` or token (`revision` + 1) is used from the next request without a
+restart; the requests under way end with the previous one. The UID of a connection does not change:
+another cluster needs a new connection.
+
+The active controller checks every connection with a token each `[KUBERNETES] check-interval`
+seconds: `/version`, the UID, the rights of the token. Changes of the state go to the log and to
+oVirt events, as does a token that expires within 7 days; `POST /v2/kubernetes-clusters/{id}/test`
+checks now and answers with the result. `ovirt_autoscaler_kubernetes_cluster_up{cluster}` is 1
+while a connection is `Ready`.
 
 ## Configuration
 
@@ -248,6 +310,7 @@ url = http://prometheus.example.com:9090
 |---|---|---|---|
 | `DATABASE` | `url` | `postgresql+asyncpg://postgres:postgres@localhost:5432/postgres` | `postgresql://`, `mariadb://`, `mysql://` or `sqlite:///<path>`; the async driver is chosen automatically. Written by `db setup` |
 | `DATABASE` | `schema` | — | PostgreSQL only: schema of the tables (`ovirt_autoscaling` in the engine database) |
+| `DATABASE` | `secret-key-file` | `/etc/ovirt-autoscaling/secret.key` | keys of the secrets stored in the database, see *Secrets in the database* |
 | `API` | `host` / `port` | `127.0.0.1` / `8098` | API listen address (behind the engine's Apache) |
 | `API` | `root-path` | — | Path prefix of the proxy, for the links of `/docs`; `auto.conf` sets `/ovirt-autoscaling-api` |
 | `API` | `public-url` | `https://<host of [OVIRT] url>/ovirt-autoscaling-api` | The API as VMs and notification receivers reach it: `CompleteUrl` of lifecycle actions, `{{ api_url }}` |
@@ -271,9 +334,10 @@ url = http://prometheus.example.com:9090
 | `PROMETHEUS` | `timeout` | `10` | Seconds per query |
 | `DWH` | `url` | — | PostgreSQL URL of the DWH database `ovirt_engine_history`; written by `setup metrics --dwh` |
 | `DWH` | `timeout` | `10` | Seconds per query and per connection attempt |
-| `KUBERNETES` | `api-url`, `token` | — | Kubernetes API and ServiceAccount token for `kubernetes_node` groups |
+| `KUBERNETES` | `api-url`, `token` | — | Kubernetes API and ServiceAccount token for `kubernetes_node` groups without `kubernetes_cluster_id` |
 | `KUBERNETES` | `ca-data` | — | Base64 PEM of the cluster CA, as `certificate-authority-data` in a kubeconfig; the system CAs without it |
-| `KUBERNETES` | `timeout` | `10` | Seconds per Kubernetes API request |
+| `KUBERNETES` | `timeout` | `10` | Seconds per Kubernetes API request (every cluster, as the three options below) |
+| `KUBERNETES` | `check-interval` | `60` | Seconds between the checks of the connections of `/v2/kubernetes-clusters` |
 | `KUBERNETES` | `drain-warn-minutes` | `30` | Warn when a node drain takes longer |
 | `KUBERNETES` | `node-delete-timeout` / `node-delete-interval` | `300` / `10` | After the VM is deleted, how long / how often to wait for its node to leave Ready before deleting the Node object |
 | `CONTROLLER` | `interval` | `30` | Seconds between controller cycles |
@@ -334,6 +398,12 @@ curl --cacert /etc/pki/ovirt-engine/ca.pem https://$(hostname -f)/ovirt-autoscal
   `/run/ovirt-autoscaling/auto.conf`: `[OVIRT] url` from `ENGINE_FQDN` of
   `/etc/ovirt-engine/engine.conf.d`, `ca-file` (a copy of the engine CA) and `[API] root-path`.
   Everything else comes from the files `ovirt-autoscaling-setup` writes to `conf.d`.
+- With `-podman` and `-docker` the container gets `/etc/ovirt-autoscaling` of the host as a
+  volume, so the key of the secrets (*Secrets in the database*) stays on the host. The image run
+  some other way needs a volume for it too: mount a directory at `/etc/ovirt-autoscaling` (or
+  point `OVIRT_AUTOSCALING__DATABASE__SECRET_KEY_FILE` to a file on a volume) and create the key
+  there once with `ovirt-autoscaling-setup secrets key`. A key inside the container is gone with
+  the container, and so are the secrets stored with it.
 - The containers use the host network and the service user of the host. They mount
   `/etc/ovirt-autoscaling`, `/run/ovirt-autoscaling` and `/var/lib/ovirt-autoscaling` (for a
   SQLite database) at the same paths. The image is never pulled: build it (`make image`),
@@ -413,6 +483,27 @@ every group gets a launch template whose version 1 holds its `template_id`, `vm_
 `vm_ram`; `ansible_role` is dropped. The target has to be empty; stop the 1.x service first,
 the groups own its VMs.
 
+### Secrets in the database
+
+The secrets the API takes (the `secret` of notification targets, the `token` of Kubernetes
+clusters) are stored encrypted with a
+key of the service host, so the database and its backups (`engine-backup`) do not hold them in
+the clear. The API never returns them.
+
+- The key file is `/etc/ovirt-autoscaling/secret.key` (`[DATABASE] secret-key-file`), mode 0640,
+  group `ovirt-autoscaling`: Fernet keys (AES-128-CBC with HMAC-SHA256), one per line.
+  `ovirt-autoscaling-prepare` creates it at the first start; `ovirt-autoscaling-setup secrets
+  key` creates it where prepare does not run. **Keep a copy with the backups of the database**,
+  and give every instance of the service on one database the same file: without it the stored
+  secrets cannot be read and have to be given again.
+- Without a key, an API call that gives a secret answers 503, and a delivery that needs one
+  fails.
+- Secrets 2.0 stored in the clear are encrypted at every start of the service and by
+  `ovirt-autoscaling-setup db upgrade`; a value in the clear is still read until then.
+- Rotation: put a new key on the first line, keep the old one below it, run
+  `ovirt-autoscaling-setup secrets encrypt --rotate` (every secret is encrypted again with the
+  new key), copy the file to the other hosts, then remove the old line.
+
 ### Leader lease
 
 Only one controller per database acts on VMs: the holder of the `controller` row of
@@ -429,7 +520,7 @@ new leader resumes it.
 - `GET /healthz`: 200 while the controller loop is alive, 503 otherwise
 - `GET /metrics`: Prometheus metrics (`ovirt_autoscaler_up`, `ovirt_autoscaler_leader`,
   `ovirt_autoscaler_group_desired_capacity`, `ovirt_autoscaler_group_instances{state}`,
-  `ovirt_autoscaler_actions_total`, ...)
+  `ovirt_autoscaler_actions_total`, `ovirt_autoscaler_kubernetes_cluster_up{cluster}`, ...)
 
 ## API v2
 
@@ -458,6 +549,7 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/lifecycle-actions/{token}/complete`, `.../heartbeat` | `POST`, with the token of the action instead of an SSO token |
 | `/v2/notification-targets`, `/v2/notification-targets/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while used); `POST` |
 | `/v2/groups/{id}/notifications`, `.../notifications/{target_id}` | `GET`; `PUT`, `DELETE` |
+| `/v2/kubernetes-clusters`, `/v2/kubernetes-clusters/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while a group uses it); `POST`, see *Several clusters* |
 | `/v2/groups/{id}/activities?limit=` | `GET`, newest first |
 | `/v2/groups/{id}/instance-refreshes`, `/v2/instance-refreshes/{id}`, `.../cancel`, `.../rollback` | `GET` (newest first), `POST` (201; 409 while one is active); `GET`; `POST`; `POST` |
 

@@ -44,6 +44,9 @@ def _options() -> dict[str, Option]:
         "DATABASE_URL": o("DATABASE", "url", "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"),
         # PostgreSQL only: schema of the tables, e.g. ovirt_autoscaling inside the engine database
         "DATABASE_SCHEMA": o("DATABASE", "schema", None),
+        # Fernet keys of the secrets stored in the database (secret_box.py); not set:
+        # <configuration directory>/secret.key, created by ovirt-autoscaling-prepare
+        "DATABASE_SECRET_KEY_FILE": o("DATABASE", "secret-key-file", None),
 
         # --- API ---
         # Behind the engine's Apache (/ovirt-autoscaling-api/ -> 127.0.0.1:8098)
@@ -112,6 +115,7 @@ def _options() -> dict[str, Option]:
         "K8S_DRAIN_WARN_MINUTES": o("KUBERNETES", "drain-warn-minutes", 30, int),
         "K8S_NODE_DELETE_TIMEOUT": o("KUBERNETES", "node-delete-timeout", 300, int),
         "K8S_NODE_DELETE_INTERVAL": o("KUBERNETES", "node-delete-interval", 10, int),
+        "K8S_CHECK_INTERVAL": o("KUBERNETES", "check-interval", 60, int),
 
         # --- Controller ---
         "SCALING_CONTROLLER_INTERVAL": o("CONTROLLER", "interval", 30, int),

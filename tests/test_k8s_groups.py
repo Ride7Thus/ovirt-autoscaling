@@ -188,7 +188,7 @@ def test_deleting_vms_removes_their_nodes():
 
         await controller.delete_group(str(group.id))
         await settle(controller)
-        assert sorted(controller.k8s.deleted) == sorted(vm_name(group, inst) for inst in instances)
+        assert sorted(controller.kubernetes.default.deleted) == sorted(vm_name(group, inst) for inst in instances)
 
         async with get_db() as db:
             runners = await make_group(db, desired=1, name="runners-2")
@@ -197,7 +197,7 @@ def test_deleting_vms_removes_their_nodes():
         name_vms(ovirt, runners, [runner])
         await controller.delete_group(str(runners.id))
         await settle(controller)
-        assert len(controller.k8s.deleted) == 2
+        assert len(controller.kubernetes.default.deleted) == 2
 
     run_with_db(scenario)
 
@@ -212,7 +212,7 @@ def test_drain_requested_via_api_cordons_the_node():
         inst = SimpleNamespace(instance_id=instances[0].instance_id, id=instances[0].id, termination_requested="drain")
 
         await controller.on_termination_requested(inst, group)
-        assert controller.k8s.cordoned == [vm_name(group, instances[0])]
+        assert controller.kubernetes.default.cordoned == [vm_name(group, instances[0])]
 
     run_with_db(scenario)
 

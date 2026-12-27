@@ -98,7 +98,7 @@ def test_no_samples_are_no_data_not_an_idle_group(dwh):
     old = SimpleNamespace(instance_id=VM_C, provisioned_at=None)
 
     async def scenario(source):
-        analyzer = MetricsAnalyzer(source, kubernetes=SimpleNamespace(close=lambda: None))
+        analyzer = MetricsAnalyzer(source)
         [evaluation] = await analyzer.analyze("g", [rule], [old], {VM_C: "c"}, now)
         assert evaluation.value is None and not evaluation.triggered
 
@@ -119,7 +119,7 @@ def test_dwh_outage_is_no_data(new_database):  # noqa: F811
     rule = SimpleNamespace(metric_name="ram", comparison_operator=">", threshold=70, evaluation_period=3)
 
     async def scenario(source):
-        analyzer = MetricsAnalyzer(source, kubernetes=SimpleNamespace())
+        analyzer = MetricsAnalyzer(source)
         [evaluation] = await analyzer.analyze(
             "g", [rule], [SimpleNamespace(instance_id=VM_A, provisioned_at=None)], {VM_A: "a"}
         )
