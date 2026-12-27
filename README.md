@@ -267,8 +267,9 @@ Only `Pending` and `Mismatch` stop the requests; with the others every request i
 so the service goes on as soon as the API is back. Each client checks the UID of `kube-system`
 before its first request, and again before a cordon, an eviction or a deletion once its last check
 is `check-interval` old; it never follows redirects, so the token goes only to the address given.
-A new `api_url`, `ca_data` or token (`revision` + 1) is used from the next request without a restart; the requests under way end with the previous one. The UID of a connection does not
-change: another cluster needs a new connection.
+A new `api_url`, `ca_data` or token (`revision` + 1) is used from the next request without a
+restart; the requests under way end with the previous one. The UID of a connection does not change:
+another cluster needs a new connection.
 
 The active controller checks every connection with a token each `[KUBERNETES] check-interval`
 seconds: `/version`, the UID, the rights of the token. Changes of the state go to the log and to
