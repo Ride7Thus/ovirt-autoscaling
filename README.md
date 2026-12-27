@@ -398,6 +398,12 @@ curl --cacert /etc/pki/ovirt-engine/ca.pem https://$(hostname -f)/ovirt-autoscal
   `/run/ovirt-autoscaling/auto.conf`: `[OVIRT] url` from `ENGINE_FQDN` of
   `/etc/ovirt-engine/engine.conf.d`, `ca-file` (a copy of the engine CA) and `[API] root-path`.
   Everything else comes from the files `ovirt-autoscaling-setup` writes to `conf.d`.
+- With `-podman` and `-docker` the container gets `/etc/ovirt-autoscaling` of the host as a
+  volume, so the key of the secrets (*Secrets in the database*) stays on the host. The image run
+  some other way needs a volume for it too: mount a directory at `/etc/ovirt-autoscaling` (or
+  point `OVIRT_AUTOSCALING__DATABASE__SECRET_KEY_FILE` to a file on a volume) and create the key
+  there once with `ovirt-autoscaling-setup secrets key`. A key inside the container is gone with
+  the container, and so are the secrets stored with it.
 - The containers use the host network and the service user of the host. They mount
   `/etc/ovirt-autoscaling`, `/run/ovirt-autoscaling` and `/var/lib/ovirt-autoscaling` (for a
   SQLite database) at the same paths. The image is never pulled: build it (`make image`),
