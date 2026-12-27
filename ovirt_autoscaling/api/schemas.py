@@ -41,6 +41,23 @@ class GroupUpdate(AutoScalingGroupUpdate):
     """Only the fields given change"""
 
 
+class GroupVnicProfile(BaseModel):
+    """A vNIC profile the service keeps for a NIC of a group"""
+    model_config = ConfigDict(from_attributes=True)
+
+    nic: str
+    network_id: uuid.UUID
+    vnic_profile_id: Optional[uuid.UUID] = Field(default=None, description="null until it is made in the engine")
+    name: Optional[str] = Field(default=None, description="asg-<group>-<nic>")
+    security_group_ids: Optional[list[uuid.UUID]] = Field(
+        default=None, description="Of the profile; null: the default of the provider")
+    ports_security_group_ids: Optional[list[uuid.UUID]] = Field(
+        default=None, description="What the ports of the running VMs were last given (the profile applies at "
+                                  "their next start, the service changes them at once)")
+    current: bool = Field(description="False: of a former network or NIC; removed once no VM uses it")
+    instances: int = Field(default=0, description="Instances of the group launched with it")
+
+
 class LaunchTemplate(LaunchTemplateResponse):
     """default_version is what groups with '$Default' launch, latest_version what '$Latest' ones do"""
 

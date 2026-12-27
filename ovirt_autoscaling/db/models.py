@@ -149,6 +149,10 @@ class AutoScalingGroup(Base):
     max_healthy_percentage = Column(Integer, nullable=True)
     # Seconds an instance may serve before it is replaced (null: no limit)
     max_instance_lifetime = Column(Integer, nullable=True)
+    # [{nic, network_id, security_group_ids}]: the NICs of new VMs get vNIC profiles of the
+    # group on these networks instead of the profiles of the launch template (networks.py);
+    # null as [] (a JSON column has no server default on MariaDB)
+    network_interfaces = Column(JSON, nullable=True, default=list)
     created_at = created_at()
     updated_at = updated_at()
 
@@ -227,9 +231,38 @@ class Instance(Base):
     # Since when the instance is scheduled to be replaced (an instance refresh, its maximum
     # lifetime): the rebalance recommendation of its metadata
     rebalance_recommended_at = Column(UtcDateTime(), nullable=True)
+    # {nic: vNIC profile id}: the profiles of the group the VM was launched with (networks.py);
+    # null: the group named no NICs then
+    vnic_profile_ids = Column(JSON, nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")
+
+
+class GroupVnicProfile(Base):
+    """
+    A vNIC profile the service made for a NIC of a group (networks.py). No foreign key: the
+    profile outlives its group (or a change of its network) while VMs still use it, and the
+    row is removed once the profile is.
+    """
+    __tablename__ = "group_vnic_profile"
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    autoscaling_group_id = Column(Uuid, nullable=False, index=True)
+    nic = Column(Str(), nullable=False)
+    network_id = Column(Uuid, nullable=False)
+    # null until the profile is made in the engine
+    vnic_profile_id = Column(Uuid, nullable=True)
+    # asg-<group>-<nic> (follows a rename of the group while current)
+    name = Column(Str(), nullable=True)
+    # The security groups of the profile (null: the default of the provider)
+    security_group_ids = Column(JSON, nullable=True)
+    # The security groups the ports of the VMs on the profile were last given
+    ports_security_group_ids = Column(JSON, nullable=True)
+    # False: the group no longer launches with it; removed once no VM uses it
+    current = Column(Boolean, nullable=False, default=True, server_default=sa_true())
+    created_at = created_at()
+    updated_at = updated_at()
 
 
 class InstanceRefresh(Base):

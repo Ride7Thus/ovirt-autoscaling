@@ -149,6 +149,15 @@ the VM name is the Windows computer name of at most 15 characters, so the groups
 version have a `naming_template` of at most 8. The cluster profile limit is computed with the
 size of the version.
 
+### Networks and security groups
+
+A group may name the networks of its NICs and the security groups of ovirt-provider-ovn for
+their ports (`network_interfaces`), like the subnets of an AWS group. For each NIC the service
+keeps a vNIC profile of its own, `asg-<group>-<nic>`, with the security groups in its custom
+property `SecurityGroups`. New VMs get this profile instead of the launch template's. Changed
+security groups apply to the ports of the running VMs at once. VMs on a former network are
+replaced by an instance refresh. See [docs/networks.md](docs/networks.md).
+
 ## Clients that look after their instances
 
 The service calls no API of what runs in the VMs: it scales, and it tells. A client whose

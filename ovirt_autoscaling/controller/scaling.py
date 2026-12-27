@@ -49,6 +49,7 @@ from ovirt_autoscaling.db.database import get_db
 from ovirt_autoscaling.launch import LaunchSpec, build_initialization, instance_tags, uses_vm_id
 from ovirt_autoscaling.lb import ProviderClient, ProviderError
 from ovirt_autoscaling.metrics.service import MetricsAnalyzer
+from ovirt_autoscaling.networks import GroupNetworks, NetworkError, networks_current, with_group_profiles
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.notifications import Dispatcher, Target, messages
 from ovirt_autoscaling.ovirt import OVirtClient, VmNotFound, new_instance_name, vm_status
@@ -162,6 +163,9 @@ class ScalingController:
         # members of the instances in the load balancer pools of ovirt-provider-ovn
         self.lb = Balancer(ProviderClient.from_config(), ovirt=lambda: self.ovirt, clock=lambda: self.clock())
         self.register_retry_delay = 10                             # s between registration attempts
+        # the vNIC profiles of the groups and the security groups of their ports
+        self.networks = GroupNetworks(ovirt=lambda: self.ovirt, provider=lambda: self.lb.client)
+        self._group_profiles: dict[str, dict] = {}                 # group id -> NIC -> vNIC profile id it launches with
         self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
         self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
         self._health_checked: dict[str, datetime] = {}             # group id -> last health check
@@ -327,6 +331,7 @@ class ScalingController:
 
                     if loop.time() >= next_cleanup:
                         self._spawn_once("cleanup:orphans", self.cleanup_orphaned_instances)
+                        self._spawn_once("cleanup:networks", self.check_networks)
                         next_cleanup = loop.time() + config.ORPHAN_CLEANUP_INTERVAL
 
                     if loop.time() >= next_watchdog:
@@ -425,6 +430,7 @@ class ScalingController:
         version = await resolve_launch_template_version(db, group.launch_template_id, group.launch_template_version)
         launch = LaunchSpec.of(version) if version is not None else None
         await self._end_read(db)
+        launch = await self._group_networks(group, state, launch)
         self._launch[str(group.id)] = launch
         profile_limit = None
         if launch is None:
@@ -511,6 +517,28 @@ class ScalingController:
             logger.debug(f"[{group.name}] Scaling mode {group.scaling_mode}: scaling rules are not evaluated")
             return
         await self._evaluate_rules(db, group, state, capacity_limit, profile_limit)
+
+    async def _group_networks(self, group, state: GroupState, launch: LaunchSpec | None) -> LaunchSpec | None:
+        """
+        The vNIC profiles of the NICs the group names (networks.py) and the security groups of
+        the ports of its VMs; the version with the profiles of the group, or None when they
+        cannot be made (no VM is launched then)
+        """
+        gid = str(group.id)
+        try:
+            mapping = await self.networks.reconcile(group)
+        except (NetworkError, ProviderError) as e:
+            logger.error(f"[{group.name}] No instances can be created: {e}")
+            self.notifier.send_error(f"[{group.name}] {e}", throttle_key=f"{gid}:networks")
+            self._group_profiles.pop(gid, None)
+            return None
+        self.notifier.reset(f"{gid}:networks")
+        self._group_profiles[gid] = mapping
+        try:
+            await self.networks.sync_ports(group, state.instances)
+        except Exception as e:
+            logger.warning(f"[{group.name}] Security groups of the ports not set: {e}")
+        return with_group_profiles(launch, mapping)
 
     async def _evaluate_rules(self, db, group, state: GroupState, capacity_limit: int, profile_limit: int | None):
         provisioned = state.provisioned
@@ -992,8 +1020,11 @@ class ScalingController:
             return None
         skip = refresh.skip_matching or refresh.status == lifecycle.REFRESH_ROLLBACK_IN_PROGRESS
         ignore_protected = refresh.scale_in_protected_instances == lifecycle.PROTECTED_IGNORE
+        profiles = self._group_profiles.get(str(group.id))
+        # an instance matches with the version and the vNIC profiles the group launches with
         ids = [str(i.instance_id) for i in state.serving
-               if not (skip and (i.launch_template_id, i.launch_template_version) == target)
+               if not (skip and (i.launch_template_id, i.launch_template_version) == target
+                       and networks_current(i, profiles))
                and not (ignore_protected and i.protected_from_scale_in)]
         async with get_db() as db:
             row = await refresh_crud.choose_instances(db, refresh.id, target, ids, now)
@@ -1096,7 +1127,7 @@ class ScalingController:
         if launch is None:
             self.notifier.send_error(
                 f"[{group.name}] Cannot scale up: launch template version {group.launch_template_version} "
-                f"not found", throttle_key=f"{group.id}:launch"
+                f"not found, or the vNIC profiles of the group not ready", throttle_key=f"{group.id}:launch"
             )
             return 0
         self.notifier.reset(f"{group.id}:launch")
@@ -1160,6 +1191,7 @@ class ScalingController:
                         "protected_from_scale_in": info.protect_new,
                         "instance_token": token,
                         "replacement_of": replacement_of,
+                        "vnic_profile_ids": dict(launch.group_profiles) or None,
                     },
                     id=db_id
                 )
@@ -1427,8 +1459,10 @@ class ScalingController:
                 continue
             name = await self._vm_name(inst, group.naming_template)
             logger.info(f"[{group.name}:{name}] Resuming provisioning after restart")
-            # the version the VM was created with: it is prepared with that one
-            launch = launches.get((inst.launch_template_id, inst.launch_template_version))
+            # the version the VM was created with: it is prepared with that one, and the vNIC
+            # profiles of the group it was created with
+            launch = with_group_profiles(launches.get((inst.launch_template_id, inst.launch_template_version)),
+                                         inst.vnic_profile_ids)
             self._spawn(self._bring_up(GroupInfo.of(group, launch), ovirt_id, name, resume=True,
                                        token=inst.instance_token),
                         name=f"resume:{name}")
@@ -1943,8 +1977,34 @@ class ScalingController:
         self.notifier.send_info(f"[{group.name}] Autoscaling group deleted")
         self._creating.pop(group_id, None)
         self._launch.pop(group_id, None)
+        self._group_profiles.pop(group_id, None)
         self._health_checked.pop(group_id, None)
         self.lb.forget(group_id)
+        try:
+            await self.networks.remove_unused()
+        except Exception as e:
+            logger.warning(f"[{group.name}] vNIC profiles of the group not removed yet: {e}")
+
+    async def check_networks(self):
+        """
+        The ports of the VMs of every group have its security groups (changed at the provider
+        by hand, say), and the vNIC profiles no VM of a group uses any more are removed
+        """
+        async with get_db() as db:
+            groups = [g for g in await list_autoscaling_groups(db) if not g.marked_for_deletion]
+        for group in groups:
+            if not getattr(group, "network_interfaces", None):
+                continue
+            try:
+                async with get_db() as db:
+                    instances = await get_instances_by_group(db, group.id)
+                await self.networks.sync_ports(group, instances, force=True)
+            except Exception as e:
+                logger.warning(f"[{group.name}] Security groups of the ports not checked: {e}")
+        try:
+            await self.networks.remove_unused()
+        except Exception as e:
+            logger.warning(f"[networks] vNIC profiles not removed: {e}")
 
     async def cleanup_failed_instances(self):
         """

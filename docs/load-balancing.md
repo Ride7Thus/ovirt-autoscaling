@@ -106,6 +106,13 @@ packet to the unbound VIP port). Clients in another subnet behind the same route
 through a floating IP on the VIP work. Until the provider is updated, put the VIP in a subnet of
 its own when the clients are in the subnet of the members, e.g. other instances of the groups.
 
+### Security groups of the members
+
+OVN load balancers keep the address of the client, so the security groups of the members (the
+ports of the VMs, see [networks.md](networks.md)) must let in the clients of the VIP and the
+health monitor of the pool; check the rules of the groups, also those of the default group of
+the provider when a NIC has none.
+
 ## Health checks
 
 Every `[CONTROLLER] health-check-interval` (30 s) the controller checks the instances in service

@@ -152,7 +152,7 @@ async def create_autoscaling_group(db: AsyncSession, group_input: dict):
     """Conflict when the name is taken (also by a group being deleted)"""
     group = AutoScalingGroupCreate(**group_input)
     await _check_group_name_free(db, group.name)
-    db_group = AutoScalingGroup(**group.model_dump())
+    db_group = AutoScalingGroup(**{**group.model_dump(), **group.model_dump(mode="json", include={"network_interfaces"})})
     db.add(db_group)
     await _commit_group(db, group.name)
     await db.refresh(db_group)
@@ -178,7 +178,10 @@ async def update_autoscaling_group(db: AsyncSession, group_id, group_update_inpu
         return None
     if group_update.name is not None:
         await _check_group_name_free(db, group_update.name, own_id=db_group.id)
-    for key, value in group_update.model_dump(exclude_unset=True).items():
+    values = group_update.model_dump(exclude_unset=True)
+    if values.get("network_interfaces") is not None:
+        values["network_interfaces"] = group_update.model_dump(mode="json")["network_interfaces"]
+    for key, value in values.items():
         setattr(db_group, key, value)
     await _commit_group(db, db_group.name)
     await db.refresh(db_group)

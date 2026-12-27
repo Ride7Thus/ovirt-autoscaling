@@ -49,6 +49,8 @@ class LaunchSpec:
     initialization: dict | None = None
     init_kind: str | None = None
     tags: dict = field(default_factory=dict)
+    # ((nic, vNIC profile id), ...): the profiles of the group on its NICs (networks.py), part of vnic_profiles
+    group_profiles: tuple = ()
 
     @classmethod
     def of(cls, version) -> "LaunchSpec":
