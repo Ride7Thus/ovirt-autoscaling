@@ -248,6 +248,7 @@ url = http://prometheus.example.com:9090
 |---|---|---|---|
 | `DATABASE` | `url` | `postgresql+asyncpg://postgres:postgres@localhost:5432/postgres` | `postgresql://`, `mariadb://`, `mysql://` or `sqlite:///<path>`; the async driver is chosen automatically. Written by `db setup` |
 | `DATABASE` | `schema` | — | PostgreSQL only: schema of the tables (`ovirt_autoscaling` in the engine database) |
+| `DATABASE` | `secret-key-file` | `/etc/ovirt-autoscaling/secret.key` | keys of the secrets stored in the database, see *Secrets in the database* |
 | `API` | `host` / `port` | `127.0.0.1` / `8098` | API listen address (behind the engine's Apache) |
 | `API` | `root-path` | — | Path prefix of the proxy, for the links of `/docs`; `auto.conf` sets `/ovirt-autoscaling-api` |
 | `API` | `public-url` | `https://<host of [OVIRT] url>/ovirt-autoscaling-api` | The API as VMs and notification receivers reach it: `CompleteUrl` of lifecycle actions, `{{ api_url }}` |
@@ -412,6 +413,26 @@ set up a new database and copy the data with `db import --from <URL of the 1.x d
 every group gets a launch template whose version 1 holds its `template_id`, `vm_cpu` and
 `vm_ram`; `ansible_role` is dropped. The target has to be empty; stop the 1.x service first,
 the groups own its VMs.
+
+### Secrets in the database
+
+The secrets the API takes (the `secret` of notification targets) are stored encrypted with a
+key of the service host, so the database and its backups (`engine-backup`) do not hold them in
+the clear. The API never returns them.
+
+- The key file is `/etc/ovirt-autoscaling/secret.key` (`[DATABASE] secret-key-file`), mode 0640,
+  group `ovirt-autoscaling`: Fernet keys (AES-128-CBC with HMAC-SHA256), one per line.
+  `ovirt-autoscaling-prepare` creates it at the first start; `ovirt-autoscaling-setup secrets
+  key` creates it where prepare does not run. **Keep a copy with the backups of the database**,
+  and give every instance of the service on one database the same file: without it the stored
+  secrets cannot be read and have to be given again.
+- Without a key, an API call that gives a secret answers 503, and a delivery that needs one
+  fails.
+- Secrets 2.0 stored in the clear are encrypted at every start of the service and by
+  `ovirt-autoscaling-setup db upgrade`; a value in the clear is still read until then.
+- Rotation: put a new key on the first line, keep the old one below it, run
+  `ovirt-autoscaling-setup secrets encrypt --rotate` (every secret is encrypted again with the
+  new key), copy the file to the other hosts, then remove the old line.
 
 ### Leader lease
 

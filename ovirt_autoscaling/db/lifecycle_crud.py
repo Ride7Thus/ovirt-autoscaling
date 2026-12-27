@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ovirt_autoscaling import lifecycle
+from ovirt_autoscaling import lifecycle, secret_box
 from ovirt_autoscaling.db.crud import Conflict, _complete_open_actions
 from ovirt_autoscaling.db.models import (
     AutoScalingGroup,
@@ -69,6 +69,7 @@ async def _check_target_name(db: AsyncSession, name: str, own_id=None) -> None:
 async def create_target(db: AsyncSession, data: dict):
     await _check_target_name(db, data["name"])
     target = NotificationTarget(**{key: data.get(key) for key in TARGET_FIELDS if key in data})
+    target.secret = secret_box.encrypt(target.secret)
     db.add(target)
     await _commit_unique(db, f"A notification target named {data['name']} exists")
     await db.refresh(target)
@@ -84,7 +85,7 @@ async def update_target(db: AsyncSession, target_id, values: dict):
     for key in TARGET_FIELDS:
         if key == "secret":
             if values.get("secret") is not None:
-                target.secret = values["secret"] or None
+                target.secret = secret_box.encrypt(values["secret"]) or None
         elif key in values:
             setattr(target, key, values[key])
     await _commit_unique(db, f"A notification target named {values['name']} exists")

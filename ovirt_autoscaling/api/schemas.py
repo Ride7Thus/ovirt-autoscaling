@@ -330,7 +330,8 @@ class NotificationTargetBase(BaseModel):
 
 class NotificationTargetCreate(NotificationTargetBase):
     secret: Optional[str] = Field(default=None, max_length=4096,
-                                  description="Webhook HMAC key, AWS secret access key or AMQP password; never read back")
+                                  description="Webhook HMAC key, AWS secret access key or AMQP password; "
+                                              "stored encrypted, never read back")
 
 
 class NotificationTargetUpdate(BaseModel):

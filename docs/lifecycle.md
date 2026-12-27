@@ -214,7 +214,8 @@ Targets are shared by groups and hooks: `/v2/notification-targets` (`GET`, `POST
 `autoscaling:TEST_NOTIFICATION` once and returns `{"delivered": ..., "error": ...}`.
 
 `secret` is write-only: the answers carry `secret_set`. In a `PATCH`, a secret left out is
-kept and `""` removes it.
+kept and `""` removes it. It is stored encrypted with the key of the service host (README,
+*Secrets in the database*); without the key a request with a secret answers 503.
 
 | `type` | Fields | |
 |---|---|---|

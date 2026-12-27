@@ -89,6 +89,7 @@ from ovirt_autoscaling.db.schemas import (
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
+from ovirt_autoscaling.secret_box import SecretKeyError, encrypt_stored_at_start
 
 logging.basicConfig(
     level=config.LOG_LEVEL,
@@ -105,6 +106,8 @@ metadata_readers = Authenticator(factory=lambda: make_reader_plugin(authenticato
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # secrets 2.0 stored in the clear
+    await encrypt_stored_at_start()
     controller.start()
     logger.info("ScalingController background task started")
     try:
@@ -1252,8 +1255,16 @@ async def list_notification_targets(db: AsyncSession = Depends(get_session)):
     return [await target_out(db, row) for row in await lc.list_targets(db)]
 
 
+NO_SECRET_KEY = {503: error("A secret is given, but the service has no key to encrypt it with "
+                            "([DATABASE] secret-key-file)")}
+
+
+def no_secret_key(e: SecretKeyError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+
+
 @v2.post("/notification-targets", response_model=NotificationTarget, status_code=status.HTTP_201_CREATED,
-         tags=["notifications"], responses={409: error("The name is taken")})
+         tags=["notifications"], responses={409: error("The name is taken"), **NO_SECRET_KEY})
 async def create_notification_target(payload: NotificationTargetCreate, db: AsyncSession = Depends(get_session)):
     values = payload.model_dump()
     check_target(values)
@@ -1261,6 +1272,8 @@ async def create_notification_target(payload: NotificationTargetCreate, db: Asyn
         return await target_out(db, await lc.create_target(db, values))
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SecretKeyError as e:
+        raise no_secret_key(e)
 
 
 @v2.get("/notification-targets/{target_id}", response_model=NotificationTarget, tags=["notifications"],
@@ -1270,7 +1283,7 @@ async def get_notification_target(target_id: uuid.UUID, db: AsyncSession = Depen
 
 
 @v2.patch("/notification-targets/{target_id}", response_model=NotificationTarget, tags=["notifications"],
-          responses={**NOT_FOUND, 409: error("The name is taken")})
+          responses={**NOT_FOUND, 409: error("The name is taken"), **NO_SECRET_KEY})
 async def update_notification_target(target_id: uuid.UUID, payload: NotificationTargetUpdate,
                                      db: AsyncSession = Depends(get_session)):
     current = await existing_target(db, target_id)
@@ -1284,6 +1297,8 @@ async def update_notification_target(target_id: uuid.UUID, payload: Notification
         target = await lc.update_target(db, target_id, values)
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SecretKeyError as e:
+        raise no_secret_key(e)
     if not target:
         raise not_found("Notification target")
     return await target_out(db, target)

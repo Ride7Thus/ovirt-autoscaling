@@ -19,10 +19,27 @@ ENGINE_PROXY_HTTPS_PORT=443
 def prepare(tmp_path: Path, conf_d: Path) -> subprocess.CompletedProcess:
     ca = tmp_path / "ca.pem"
     ca.write_text("-----BEGIN CERTIFICATE-----\n")
+    (tmp_path / "etc").mkdir(exist_ok=True)
     env = dict(os.environ, OVIRT_AUTOSCALING_ENGINE_CONF_D=str(conf_d), OVIRT_AUTOSCALING_ENGINE_CA=str(ca),
-               OVIRT_AUTOSCALING_RUN_DIR=str(tmp_path / "run"))
+               OVIRT_AUTOSCALING_RUN_DIR=str(tmp_path / "run"), OVIRT_AUTOSCALING_CONF_DIR=str(tmp_path / "etc"))
     return subprocess.run([sys.executable, "-I", str(PACKAGING / "libexec" / "prepare")],
                           env=env, capture_output=True, text=True)
+
+
+def test_prepare_creates_the_key_of_the_secrets_once(tmp_path, monkeypatch):
+    from ovirt_autoscaling import secret_box
+
+    prepare(tmp_path, tmp_path / "missing")
+    key = tmp_path / "etc" / "secret.key"
+    assert key.stat().st_mode & 0o777 == 0o640
+    monkeypatch.setattr(config, "DATABASE_SECRET_KEY_FILE", str(key))
+    monkeypatch.setattr(secret_box, "_cache", None)
+    stored = secret_box.encrypt("s3cret")
+    assert stored.startswith("enc:v1:") and secret_box.reveal(stored) == "s3cret"
+
+    first = key.read_text()
+    prepare(tmp_path, tmp_path / "missing")
+    assert key.read_text() == first
 
 
 def test_prepare_writes_the_engine_url_ca_and_root_path(tmp_path):

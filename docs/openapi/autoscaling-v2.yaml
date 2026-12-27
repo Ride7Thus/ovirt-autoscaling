@@ -3768,6 +3768,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          description: A secret is given, but the service has no key to encrypt it with ([DATABASE] secret-key-file)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
       security:
       - HTTPBearer: []
       - APIKeyHeader: []
@@ -3900,6 +3906,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: The name is taken
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: A secret is given, but the service has no key to encrypt it with ([DATABASE] secret-key-file)
           content:
             application/json:
               schema:
@@ -6585,7 +6597,8 @@ components:
             maxLength: 4096
           - type: 'null'
           title: Secret
-          description: Webhook HMAC key, AWS secret access key or AMQP password; never read back
+          description: Webhook HMAC key, AWS secret access key or AMQP password; stored encrypted, never
+            read back
       type: object
       required:
       - name

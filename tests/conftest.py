@@ -13,8 +13,10 @@ by TEST_DATABASE_URL (the schema is recreated for every test): PostgreSQL, Maria
     TEST_DATABASE_URL=sqlite:////tmp/ovirt-autoscaling-test.db pytest
 """
 import asyncio
+import base64
 import os
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +33,12 @@ os.environ["OVIRT_AUTOSCALING_CONF_DIR"] = os.environ["OVIRT_AUTOSCALING_RUN_DIR
 if TEST_DATABASE_URL:
     os.environ["OVIRT_AUTOSCALING__DATABASE__URL"] = TEST_DATABASE_URL
 os.environ["OVIRT_AUTOSCALING__PROMETHEUS__URL"] = "http://prometheus.invalid"
+# the key of the secrets stored in the database (secret_box.py)
+_KEY_DIR = tempfile.mkdtemp(prefix="ovirt-autoscaling-test-")
+TEST_SECRET_KEY_FILE = os.path.join(_KEY_DIR, "secret.key")
+with open(TEST_SECRET_KEY_FILE, "w") as _key:
+    _key.write(base64.urlsafe_b64encode(os.urandom(32)).decode() + "\n")
+os.environ["OVIRT_AUTOSCALING__DATABASE__SECRET_KEY_FILE"] = TEST_SECRET_KEY_FILE
 
 from ovirt_autoscaling.db import crud  # noqa: E402
 from ovirt_autoscaling.db.models import Instance  # noqa: E402

@@ -44,6 +44,9 @@ def _options() -> dict[str, Option]:
         "DATABASE_URL": o("DATABASE", "url", "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"),
         # PostgreSQL only: schema of the tables, e.g. ovirt_autoscaling inside the engine database
         "DATABASE_SCHEMA": o("DATABASE", "schema", None),
+        # Fernet keys of the secrets stored in the database (secret_box.py); not set:
+        # <configuration directory>/secret.key, created by ovirt-autoscaling-prepare
+        "DATABASE_SECRET_KEY_FILE": o("DATABASE", "secret-key-file", None),
 
         # --- API ---
         # Behind the engine's Apache (/ovirt-autoscaling-api/ -> 127.0.0.1:8098)
