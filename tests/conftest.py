@@ -374,10 +374,10 @@ class FakeMetrics:
         self.values = values or {}  # metric name -> value (None = no data)
         self.loads = loads or {}    # VM name -> load
 
-    async def analyze(self, group_name, rules, instances, vm_names, now=None):
+    async def analyze(self, group_name, rules, instances, vm_names, now=None, kubernetes=None):
         return [RuleEval(rule, self.values.get(rule.metric_name)) for rule in rules]
 
-    async def get_instance_loads(self, group_name, vm_names, metric_name):
+    async def get_instance_loads(self, group_name, vm_names, metric_name, kubernetes=None):
         return {iid: self.loads.get(name, 0.0) for iid, name in vm_names.items()}
 
     async def close(self):
@@ -483,14 +483,16 @@ class FakeClock:
 
 
 def make_controller(ovirt=None, metrics=None, k8s=None, clock=None, provider=None):
+    """k8s: the fake of the cluster of [KUBERNETES] (controller.kubernetes.default)"""
     from ovirt_autoscaling.events import Notifier
     from ovirt_autoscaling.controller.scaling import ScalingController
+    from ovirt_autoscaling.k8s_clusters import KubernetesClusters
 
     controller = ScalingController()
     controller.ovirt = ovirt or FakeOVirt()
     controller.notifier = Notifier(controller.ovirt)
     controller.metrics = metrics or FakeMetrics()
-    controller.k8s = k8s or FakeKubernetes()
+    controller.kubernetes = KubernetesClusters(k8s or FakeKubernetes())
     controller.dispatcher = FakeDispatcher()
     controller.lb.client = provider or FakeProvider()
     controller.register_retry_delay = 0

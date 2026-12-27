@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -117,7 +118,11 @@ class FakePrometheus:
 
 
 def prometheus_analyzer(prometheus, kubernetes=None):
-    return MetricsAnalyzer(PrometheusSource(prometheus), kubernetes or FakeKubernetesShares())
+    """The analyzer with the client of the group's cluster given to every call, as the controller does"""
+    analyzer = MetricsAnalyzer(PrometheusSource(prometheus))
+    kubernetes = kubernetes or FakeKubernetesShares()
+    return SimpleNamespace(analyze=partial(analyzer.analyze, kubernetes=kubernetes),
+                           get_instance_loads=partial(analyzer.get_instance_loads, kubernetes=kubernetes))
 
 
 def rule(metric="cpu", ep=3):

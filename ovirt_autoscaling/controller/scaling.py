@@ -46,7 +46,8 @@ from ovirt_autoscaling.db.crud import (
     update_instance,
 )
 from ovirt_autoscaling.db.database import get_db
-from ovirt_autoscaling.k8s import KubernetesClient, is_ready, share_after_removal
+from ovirt_autoscaling.k8s import KubernetesClient, KubernetesError, is_ready, share_after_removal
+from ovirt_autoscaling.k8s_clusters import KubernetesClusters, NodeOf, cluster_of, node_of
 from ovirt_autoscaling.launch import LaunchSpec, build_initialization, instance_tags, uses_vm_id
 from ovirt_autoscaling.lb import ProviderClient, ProviderError
 from ovirt_autoscaling.metrics.service import MetricsAnalyzer
@@ -133,12 +134,15 @@ class GroupInfo:
     protect_new: bool = False
     # Why instances are launched (scaling activity)
     cause: str | None = None
+    # The cluster of the nodes (None: [KUBERNETES])
+    kubernetes_cluster_id: str | None = None
 
     @classmethod
     def of(cls, group, launch: LaunchSpec | None = None) -> "GroupInfo":
         tags = instance_tags(launch.tags if launch else None, group.tags)
         return cls(str(group.id), group.name, group.naming_template, bool(group.kubernetes_node), launch, tags,
-                   bool(getattr(group, "new_instances_protected_from_scale_in", False)))
+                   bool(getattr(group, "new_instances_protected_from_scale_in", False)),
+                   kubernetes_cluster_id=cluster_of(group))
 
 
 class ScalingController:
@@ -153,8 +157,9 @@ class ScalingController:
         self.scale_up_rate_limit_window_minutes = config.SCALE_UP_RATE_LIMIT_WINDOW
 
         self.ovirt = OVirtClient()
-        self.k8s = KubernetesClient()
-        self.metrics = MetricsAnalyzer(kubernetes=self.k8s)
+        # the Kubernetes API of each group of nodes
+        self.kubernetes = KubernetesClusters(KubernetesClient())
+        self.metrics = MetricsAnalyzer()
         self.notifier = Notifier(self.ovirt, origin="Scaling Controller")
         # lifecycle hook messages and group notifications
         self.dispatcher = Dispatcher()
@@ -216,7 +221,7 @@ class ScalingController:
         await self.dispatcher.drain()
         await self.dispatcher.close()
         await self.metrics.close()
-        await self.k8s.close()
+        await self.kubernetes.close()
         await self.lb.close()
         await self._release_leadership()
         await asyncio.to_thread(self.ovirt.close)
@@ -531,7 +536,8 @@ class ScalingController:
 
         now = datetime.now(timezone.utc)
         names = await self._vm_names(provisioned, group.naming_template)
-        evals = await self.metrics.analyze(group.name, rules, provisioned, names, now)
+        evals = await self.metrics.analyze(group.name, rules, provisioned, names, now,
+                                           kubernetes=await self._metrics_client(group))
         signals = policy.classify(evals, group.soft_scale_down_enabled, self.soft_scale_down_divisor)
 
         if signals.up:
@@ -865,7 +871,7 @@ class ScalingController:
         if group.kubernetes_node:
             name = await self._vm_name(inst, group.naming_template)
             try:
-                node = await self.k8s.get_node(name)
+                node = await (await self._client_of(group)).get_node(name)
             except Exception as e:
                 logger.warning(f"[{group.name}:{name}] Could not read the Kubernetes node: {e}")
                 return False
@@ -1710,7 +1716,7 @@ class ScalingController:
 
         loads = await self.metrics.get_instance_loads(
             group.name, {str(i.instance_id): names[str(i.instance_id)] for i in idle},
-            policy.load_metric(group.kubernetes_node, metric_name)
+            policy.load_metric(group.kubernetes_node, metric_name), kubernetes=await self._metrics_client(group)
         )
 
         notice = getattr(group, "termination_notice_seconds", 0) or 0
@@ -1753,9 +1759,24 @@ class ScalingController:
             )
         return len(drained)
 
+    async def _client_of(self, group) -> KubernetesClient:
+        """The Kubernetes client of a group of nodes; KubernetesError when its cluster cannot be used now"""
+        return await self.kubernetes.client(cluster_of(group))
+
+    async def _metrics_client(self, group) -> KubernetesClient | None:
+        """The client of the *_requests rules of a group; None leaves them without a value (no scale in)"""
+        if not group.kubernetes_node:
+            return None
+        try:
+            return await self._client_of(group)
+        except KubernetesError as e:
+            logger.warning(f"[{group.name}] The requests of the Kubernetes nodes cannot be read: {e}")
+            return None
+
     async def _removable_nodes(self, group, candidates: list, names: dict[str, str]) -> list:
         try:
-            protected = await self.k8s.protected_nodes([names[str(i.instance_id)] for i in candidates])
+            client = await self._client_of(group)
+            protected = await client.protected_nodes([names[str(i.instance_id)] for i in candidates])
         except Exception as e:
             logger.warning(f"[{group.name}] Cannot check the Kubernetes nodes before a scale-down: {e}")
             return []
@@ -1771,7 +1792,7 @@ class ScalingController:
     async def _node_usage(self, group, instances: list) -> dict | None:
         names = await self._vm_names(instances, group.naming_template)
         try:
-            return await self.k8s.node_usage(list(names.values()))
+            return await (await self._client_of(group)).node_usage(list(names.values()))
         except Exception as e:
             logger.warning(f"[{group.name}] Cannot read the requests of the Kubernetes nodes: {e}")
             return None
@@ -1790,18 +1811,31 @@ class ScalingController:
 
     async def _take_out_of_service(self, group, hostname: str) -> bool:
         """Kubernetes nodes are cordoned; other instances have nothing to take offline (yet)"""
-        if group.kubernetes_node:
-            return await self.k8s.set_unschedulable(hostname, True)
-        return True
+        return await self._set_unschedulable(group, hostname, True)
 
     async def _return_to_service(self, group, hostname: str) -> bool:
-        if group.kubernetes_node:
-            return await self.k8s.set_unschedulable(hostname, False)
-        return True
+        return await self._set_unschedulable(group, hostname, False)
+
+    async def _set_unschedulable(self, group, hostname: str, unschedulable: bool) -> bool:
+        if not group.kubernetes_node:
+            return True
+        try:
+            client = await self._client_of(group)
+        except KubernetesError as e:
+            logger.warning(f"[{group.name}:{hostname}] Could not {'cordon' if unschedulable else 'uncordon'} "
+                           f"the node: {e}")
+            return False
+        return await client.set_unschedulable(hostname, unschedulable)
 
     async def _drain_nodes(self, group, candidates: list, names: dict[str, str]) -> dict[str, int | None]:
+        """Pods left on each node ({instance id: count}); None: unknown, the drain waits"""
+        try:
+            client = await self._client_of(group)
+        except KubernetesError as e:
+            logger.warning(f"[{group.name}] The nodes cannot be drained now: {e}")
+            return {str(inst.instance_id): None for inst in candidates}
         results = await asyncio.gather(
-            *(self.k8s.drain_step(names[str(inst.instance_id)]) for inst in candidates), return_exceptions=True
+            *(client.drain_step(names[str(inst.instance_id)]) for inst in candidates), return_exceptions=True
         )
         remaining = {}
         for inst, result in zip(candidates, results):
@@ -1918,11 +1952,11 @@ class ScalingController:
                 if inst.termination_requested:
                     self._spawn_delete(group.name, iid, hostname, reason="drained, requested via API",
                                        notify=f"[{group.name}] Removed instance {hostname} (requested via API)",
-                                       kubernetes_node=group.kubernetes_node, group_id=str(group.id))
+                                       kubernetes=node_of(group), group_id=str(group.id))
                 else:
                     self._spawn_delete(group.name, iid, hostname, reason="drained",
                                        notify=f"[{group.name}] Terminated drained instance {hostname}",
-                                       kubernetes_node=group.kubernetes_node, group_id=str(group.id))
+                                       kubernetes=node_of(group), group_id=str(group.id))
             else:
                 self._warn_slow_drain(group, iid, hostname, jobs)
 
@@ -1960,23 +1994,24 @@ class ScalingController:
         return True
 
     def _spawn_delete(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                      notify: str | None = None, warn: bool = False, kubernetes_node: bool = False,
+                      notify: str | None = None, warn: bool = False, kubernetes: NodeOf | None = None,
                       group_id: str | None = None) -> bool:
         if not self._claim(ovirt_id):
             return False
         self._spawn(
-            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, kubernetes_node,
+            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, kubernetes,
                                  group_id=group_id),
             name=f"delete:{hostname}"
         )
         return True
 
     async def _delete_claimed(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                              notify: str | None = None, warn: bool = False, kubernetes_node: bool = False,
+                              notify: str | None = None, warn: bool = False, kubernetes: NodeOf | None = None,
                               group_id: str | None = None) -> bool:
         """
         Delete a claimed instance: VM in oVirt, then its DB row. Releases the claim. The terminate
         activity ends (or is recorded), and the group's targets get TERMINATE / TERMINATE_ERROR.
+        kubernetes: the cluster whose Node object of the VM is removed (node_of(group)).
         """
         ctx = f"[{group_name}:{hostname}]"
         try:
@@ -2005,8 +2040,8 @@ class ScalingController:
                                               cause=reason, status=lifecycle.SUCCESSFUL)
             self._drain_started.pop(ovirt_id, None)
             self._terminate_errors.discard(ovirt_id)
-            if kubernetes_node:
-                await self._remove_node(ctx, hostname)
+            if kubernetes is not None:
+                await self._remove_node(ctx, hostname, kubernetes.cluster_id)
             self.actions[(group_name, "instance_deleted")] += 1
             logger.info(f"{ctx} Removed ({reason})")
             if notify:
@@ -2018,18 +2053,26 @@ class ScalingController:
         finally:
             self._deleting.discard(ovirt_id)
 
-    async def _remove_node(self, ctx: str, hostname: str):
+    async def _remove_node(self, ctx: str, hostname: str, cluster_id: str | None):
+        """The Node object of a deleted VM, in the cluster of its group, once it is no longer Ready"""
+        try:
+            client = await self.kubernetes.client(cluster_id)
+        except KubernetesError as e:
+            logger.warning(f"{ctx} The Node object is left in place: {e}")
+            self.notifier.send_warning(f"{ctx} The Node object of the deleted VM is left in Kubernetes: {e}",
+                                       throttle_key=f"{cluster_id}:node-left")
+            return
         deadline = time.monotonic() + config.K8S_NODE_DELETE_TIMEOUT
         while True:
             try:
-                node = await self.k8s.get_node(hostname)
+                node = await client.get_node(hostname)
             except Exception as e:
                 logger.warning(f"{ctx} Could not read the Node object, it is left in place: {e}")
                 return
             if node is None:
                 return
             if not is_ready(node):
-                if await self.k8s.delete_node(hostname):
+                if await client.delete_node(hostname):
                     logger.info(f"{ctx} Node object removed from Kubernetes")
                 return
             if time.monotonic() >= deadline:
@@ -2092,7 +2135,7 @@ class ScalingController:
             raise
         await self._delete_claimed(group_name, ovirt_id, hostname, reason="deleted via API",
                                    notify=f"[{group_name}] Instance {hostname} deleted via API",
-                                   kubernetes_node=bool(group and group.kubernetes_node),
+                                   kubernetes=node_of(group),
                                    group_id=str(group.id) if group else None)
 
     # ------------------------------------------------------------------
@@ -2116,7 +2159,7 @@ class ScalingController:
             names = await self._vm_names(instances, group.naming_template)
             deletions = [
                 self._delete_claimed(group.name, iid, names[iid], reason="group deleted",
-                                     kubernetes_node=bool(group.kubernetes_node), group_id=str(group.id))
+                                     kubernetes=node_of(group), group_id=str(group.id))
                 for iid in names if self._claim(iid)
             ]
             await asyncio.gather(*deletions, return_exceptions=True)
@@ -2172,7 +2215,7 @@ class ScalingController:
             self._spawn_delete(
                 group_name, iid, hostname, reason="failed provisioning",
                 notify=f"[{group_name}] Cleaned up failed instance {hostname}", warn=True,
-                kubernetes_node=bool(group and group.kubernetes_node),
+                kubernetes=node_of(group),
                 group_id=str(group.id) if group else None
             )
 

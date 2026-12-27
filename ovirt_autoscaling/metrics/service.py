@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import aiohttp
 
 from ovirt_autoscaling import config
-from ovirt_autoscaling.k8s import KubernetesClient
+from ovirt_autoscaling.k8s import KubernetesClient, KubernetesError
 from ovirt_autoscaling.controller.policy import RuleEval, is_mature, is_request_metric
 
 logger = logging.getLogger(__name__)
@@ -160,30 +160,29 @@ def make_source(name: str | None = None):
 
 
 class MetricsAnalyzer:
-    def __init__(self, source=None, kubernetes: KubernetesClient | None = None):
+    def __init__(self, source=None):
         self.source = source or make_source()
-        self.kubernetes = kubernetes or KubernetesClient()
         # Extra time for the metrics source to accumulate data for a fresh instance
         self.maturity_buffer_minutes = config.METRICS_MATURITY_BUFFER_MINUTES
 
     async def close(self):
         await self.source.close()
-        await self.kubernetes.close()
 
     async def analyze(self, group_name: str, rules, instances, vm_names: dict[str, str],
-                      now: datetime | None = None) -> list[RuleEval]:
+                      now: datetime | None = None, kubernetes: KubernetesClient | None = None) -> list[RuleEval]:
         """
         Evaluate scaling rules over provisioned instances that are mature for each rule.
 
         vm_names maps oVirt VM id -> VM (libvirt domain) name. A rule that could not be
         evaluated gets value=None: missing data must not look like an idle group.
+        kubernetes: the client of the group's cluster for the *_requests rules (none: no value).
         """
         now = now or datetime.now(timezone.utc)
         results = []
 
         for rule in rules:
             if is_request_metric(rule.metric_name):
-                results.append(await self._analyze_requests(group_name, rule, instances, vm_names))
+                results.append(await self._analyze_requests(group_name, rule, instances, vm_names, kubernetes))
                 continue
             ep_min = rule.evaluation_period
             mature = [
@@ -228,13 +227,17 @@ class MetricsAnalyzer:
 
         return results
 
-    async def _analyze_requests(self, group_name: str, rule, instances, vm_names: dict[str, str]) -> RuleEval:
+    async def _analyze_requests(self, group_name: str, rule, instances, vm_names: dict[str, str],
+                                kubernetes: KubernetesClient | None) -> RuleEval:
         names = [vm_names[str(inst.instance_id)] for inst in instances if vm_names.get(str(inst.instance_id))]
         if not names:
             logger.warning(f"[{group_name}] Could not resolve VM names for rule {rule.metric_name}")
             return RuleEval(rule, None)
+        if kubernetes is None:
+            logger.warning(f"[{group_name}] No Kubernetes cluster to read '{rule.metric_name}' from")
+            return RuleEval(rule, None)
         try:
-            value = await self.kubernetes.request_share(names, rule.metric_name)
+            value = await kubernetes.request_share(names, rule.metric_name)
         except Exception as e:
             logger.error(f"[{group_name}] Error reading '{rule.metric_name}' from Kubernetes: {e}")
             return RuleEval(rule, None)
@@ -248,7 +251,8 @@ class MetricsAnalyzer:
         )
         return evaluation
 
-    async def get_instance_loads(self, group_name: str, vm_names: dict[str, str], metric_name: str) -> dict[str, float]:
+    async def get_instance_loads(self, group_name: str, vm_names: dict[str, str], metric_name: str,
+                                 kubernetes: KubernetesClient | None = None) -> dict[str, float]:
         """
         Current load per instance: {oVirt VM id: percent}, one query for all VMs.
         Instances without data get 100% so they are not picked for removal first.
@@ -257,7 +261,9 @@ class MetricsAnalyzer:
             return {}
         if is_request_metric(metric_name):
             try:
-                shares = await self.kubernetes.node_shares(list(vm_names.values()), metric_name)
+                if kubernetes is None:
+                    raise KubernetesError("no Kubernetes cluster")
+                shares = await kubernetes.node_shares(list(vm_names.values()), metric_name)
             except Exception as e:
                 logger.warning(f"[{group_name}] Failed to get per-node requests: {e}")
                 shares = {}

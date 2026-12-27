@@ -298,22 +298,22 @@ def test_client_without_configuration():
 def test_node_object_is_deleted_once_it_leaves_ready(monkeypatch):
     monkeypatch.setattr(config, "K8S_NODE_DELETE_INTERVAL", 0)
     controller = make_controller()
-    controller.k8s.ready_polls["n1"] = 2
-    controller.k8s.missing.add("gone")
+    controller.kubernetes.default.ready_polls["n1"] = 2
+    controller.kubernetes.default.missing.add("gone")
 
-    asyncio.run(controller._remove_node("[g:n1]", "n1"))
-    asyncio.run(controller._remove_node("[g:gone]", "gone"))
+    asyncio.run(controller._remove_node("[g:n1]", "n1", None))
+    asyncio.run(controller._remove_node("[g:gone]", "gone", None))
 
-    assert controller.k8s.deleted == ["n1"]
-    assert controller.k8s.ready_polls["n1"] == -1
+    assert controller.kubernetes.default.deleted == ["n1"]
+    assert controller.kubernetes.default.ready_polls["n1"] == -1
 
 
 def test_ready_node_is_left_in_place_after_the_timeout(monkeypatch):
     monkeypatch.setattr(config, "K8S_NODE_DELETE_TIMEOUT", 0)
     monkeypatch.setattr(config, "K8S_NODE_DELETE_INTERVAL", 0)
     controller = make_controller()
-    controller.k8s.ready_polls["n1"] = 100
+    controller.kubernetes.default.ready_polls["n1"] = 100
 
-    asyncio.run(controller._remove_node("[g:n1]", "n1"))
+    asyncio.run(controller._remove_node("[g:n1]", "n1", None))
 
-    assert controller.k8s.deleted == []
+    assert controller.kubernetes.default.deleted == []
