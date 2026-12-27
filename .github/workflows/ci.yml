@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: [master]
+    tags: ['*']
   pull_request:
 
 jobs:
@@ -84,28 +86,55 @@ jobs:
       - run: pip install -r requirements-dev.txt -e .
       - run: pytest -q -rs tests/test_notifications.py
 
-  rpm:
-    runs-on: ubuntu-latest
-    container: quay.io/centos/centos:stream9
+  package:
+    runs-on: ubuntu-24.04
     steps:
-      - run: dnf -q -y install git
       - uses: actions/checkout@v4
-      - name: Build the RPMs
-        run: |
-          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' ovirt_autoscaling/__init__.py)
-          packaging/rpmbuild.sh rpm "$version" "ovirt-autoscaling:$version"
+      - name: Image tarball (x86_64) for the -image RPM
+        run: make image-tar ENGINE=docker
+      - name: RPMs (in a CentOS Stream 9 container)
+        run: make rpm
       - uses: actions/upload-artifact@v4
         with:
           name: rpms
-          path: dist/rpmbuild/RPMS/
+          path: dist/rpmbuild/RPMS/**/*.rpm
 
-  image:
-    runs-on: ubuntu-latest
+  # A tag <version> gets a GitHub release with the RPMs built above and
+  # SHA256SUMS. A second run of the same tag replaces the files of the
+  # existing release; the release notes are written by hand.
+  release:
+    needs: [test, notifications, package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Build the image
-        run: make image-tar ENGINE=docker
-      - uses: actions/upload-artifact@v4
+      - name: The tag must match the version of ovirt_autoscaling/__init__.py
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' ovirt_autoscaling/__init__.py)
+          if [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the version $version"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
         with:
-          name: image
-          path: dist/ovirt-autoscaling-image.tar
+          name: rpms
+          path: artifacts
+      - name: Collect release files
+        run: |
+          mkdir release
+          find artifacts -name '*.rpm' -exec cp {} release/ \;
+          cd release && sha256sum -- * > SHA256SUMS
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ovirt-autoscaling:$TAG"
+            gh release create "$TAG" release/* --verify-tag --title "$TAG" \
+              --notes "RPMs built by CI for el9. Container image: \`$IMAGE\`."
+          fi

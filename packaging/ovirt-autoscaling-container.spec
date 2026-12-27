@@ -138,5 +138,5 @@ fi
 %{_unitdir}/%{service}.service
 
 %changelog
-* Fri Dec 25 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
+* Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
 - ovirt-autoscaling-podman (quadlet) and ovirt-autoscaling-docker
