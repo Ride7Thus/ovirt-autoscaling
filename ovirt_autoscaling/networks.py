@@ -113,8 +113,20 @@ class GroupNetworks:
                             f"current: they are removed once no VM uses them")
             for row_id in gone:
                 current = {nic: row for nic, row in current.items() if row.id != row_id}
+            former = [row for row in rows if not row.current]
             for nic, interface in wanted.items():
-                if nic not in current:
+                if nic in current:
+                    continue
+                # back on a former network: its profile, which the VMs still on it use, is current again
+                again = next((row for row in reversed(former)
+                              if row.nic == nic and str(row.network_id) == str(interface["network_id"])), None)
+                if again is not None:
+                    await network_crud.update_profile(db, again.id, current=True)
+                    again.current = True
+                    current[nic] = again
+                    logger.info(f"[{group.name}] {nic} is back on network {interface['network_id']}: its former "
+                                f"vNIC profile is current again")
+                else:
                     current[nic] = await network_crud.add_profile(
                         db, group.id, nic, interface["network_id"], sg_ids(interface.get("security_group_ids")))
 
@@ -135,21 +147,21 @@ class GroupNetworks:
                 if profile is not None and profile["description"] != description:
                     raise NetworkError(f"{ctx}: the network has a vNIC profile of this name that is not the "
                                        f"group's: rename it, or the group")
-                if profile is None:
-                    external = await self.ovirt.network_external(row.network_id)
-                    try:
-                        profile_id = await self.ovirt.add_vnic_profile(row.network_id, name, description,
-                                                                       sg_property(groups), external)
-                    except sdk.Error:
-                        # the request may have made it before it failed
-                        found = await self.ovirt.find_vnic_profile(row.network_id, name)
-                        if found is None or found["description"] != description:
-                            raise
-                        profile_id = found["id"]
-                    logger.info(f"{ctx} made on network {row.network_id}"
-                                + (f" with security groups {', '.join(groups)}" if groups else ""))
-                    profile = {"id": profile_id, "name": name, "description": description,
-                               "security_groups": sg_property(groups)}
+            if profile is None:
+                external = await self.ovirt.network_external(row.network_id)
+                try:
+                    profile_id = await self.ovirt.add_vnic_profile(row.network_id, name, description,
+                                                                   sg_property(groups), external)
+                except sdk.Error:
+                    # the request may have made it before it failed
+                    found = await self.ovirt.find_vnic_profile(row.network_id, name)
+                    if found is None or found["description"] != description:
+                        raise
+                    profile_id = found["id"]
+                logger.info(f"{ctx} made on network {row.network_id}"
+                            + (f" with security groups {', '.join(groups)}" if groups else ""))
+                profile = {"id": profile_id, "name": name, "description": description,
+                           "security_groups": sg_property(groups)}
             else:
                 # a network filter on an external network keeps the VMs from starting (made by a
                 # version before this one, or set by hand)
@@ -238,10 +250,17 @@ class GroupNetworks:
             rows = await network_crud.profiles_to_remove(db)
             if not rows:
                 return 0
-            used = await network_crud.profile_ids_in_use(db) | await network_crud.current_profile_ids(db)
+            current = await network_crud.current_profile_ids(db)
+            used = await network_crud.profile_ids_in_use(db) | current
         removed = 0
         for row in rows:
             profile_id = str(row.vnic_profile_id) if row.vnic_profile_id else None
+            if profile_id in current and not row.current:
+                # a second row of a current profile (a group back on a former network, by a
+                # version before this one): only the row goes
+                async with get_db() as db:
+                    await network_crud.delete_profile(db, row.id)
+                continue
             if profile_id in used:
                 continue
             if profile_id is not None:

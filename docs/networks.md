@@ -57,7 +57,7 @@ On every cycle the controller makes sure that:
 |---|---|
 | security groups | The profile is updated (the engine allows this on a profile in use). The ports of the running VMs get the groups at once (`PUT /v2.0/ports/{id}` of the provider, the port found by `device_id` = the vNIC). |
 | security groups removed (`null`) | The profile loses the property. The ports keep their groups until the VM starts again. |
-| network | The engine does not let a profile in use change its network. A new profile is made on the new network for new VMs. The VMs on the former one are no longer current: an instance refresh with `skip_matching` replaces exactly them. The former profile is removed once no VM of a group uses it. |
+| network | The engine does not let a profile in use change its network. A new profile is made on the new network for new VMs. The VMs on the former one are no longer current: an instance refresh with `skip_matching` replaces exactly them. The former profile is removed once no VM of a group uses it (checked every `orphan-cleanup-interval`). A NIC back on a former network before that gets its former profile again, with the security groups of the group: the VMs still on it are current again. |
 | NIC removed, or `network_interfaces: []` | New VMs get the profiles of the launch template again. The former profiles go like those of a former network. |
 | group deleted | Its profiles are removed after its VMs. |
 

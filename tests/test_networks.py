@@ -223,6 +223,68 @@ def test_a_new_network_gets_a_new_profile_the_former_one_goes_with_its_vms():
 
 
 @requires_db
+def test_back_on_a_former_network_its_profile_is_current_again():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, name="web", network_interfaces=nics())
+        controller = make_controller()
+        await evaluate(controller, group)
+        [old] = controller.ovirt.vnic_profiles().values()
+        [first] = await instances_of(group)
+        [old_row] = await rows_of(group)
+        controller.ovirt.profiles_in_use.add(old["id"])
+
+        group = await patch(group, network_interfaces=nics(network=DB))
+        await evaluate(controller, group)
+        new = next(p for p in controller.ovirt.vnic_profiles().values() if p["network_id"] == DB)
+
+        group = await patch(group, network_interfaces=nics(groups=(SG_WEB,)))
+        await evaluate(controller, group)
+        rows = await rows_of(group)
+        assert [(r.id, str(r.network_id), r.current) for r in rows] == [(old_row.id, WEB, True), (rows[1].id, DB, False)]
+        assert controller._group_profiles[str(group.id)] == {"nic1": old["id"]}
+        assert controller.ovirt.vnic_profiles()[old["id"]]["security_groups"] == SG_WEB
+        assert networks_current(first, controller._group_profiles[str(group.id)])
+
+        await controller.check_networks()
+        assert new["id"] not in controller.ovirt.vnic_profiles() and old["id"] in controller.ovirt.vnic_profiles()
+        assert [str(r.network_id) for r in await rows_of(group)] == [WEB]
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_a_profile_found_by_name_gets_the_security_groups_and_a_second_row_goes():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=0, name="web", network_interfaces=nics())
+        controller = make_controller()
+        await evaluate(controller, group)
+        [profile] = controller.ovirt.vnic_profiles().values()
+        # the row of the group is lost: the profile is found by its name and gets what the group says
+        [row] = await rows_of(group)
+        async with get_db() as db:
+            await network_crud.delete_profile(db, row.id)
+        group = await patch(group, network_interfaces=nics(groups=(SG_SSH,)))
+        await evaluate(controller, group)
+        assert controller.ovirt.vnic_profiles()[profile["id"]]["security_groups"] == SG_SSH
+        assert controller.ovirt.profile_calls[-1] == ("update", "asg-web-nic1", SG_SSH)
+        [row] = await rows_of(group)
+        assert (row.current, str(row.vnic_profile_id)) == (True, profile["id"])
+
+        # a second, former row of the profile (kept by a version before this one) goes, the profile stays
+        async with get_db() as db:
+            second = await network_crud.add_profile(db, group.id, "nic1", WEB, [SG_WEB])
+            await network_crud.update_profile(db, second.id, current=False, vnic_profile_id=profile["id"])
+        assert len(await rows_of(group)) == 2
+        await controller.check_networks()
+        assert profile["id"] in controller.ovirt.vnic_profiles()
+        assert [(r.current, str(r.vnic_profile_id)) for r in await rows_of(group)] == [(True, profile["id"])]
+
+    run_with_db(scenario)
+
+
+@requires_db
 def test_the_profiles_of_a_deleted_group_are_removed_once_no_vm_uses_them():
     async def scenario():
         async with get_db() as db:
