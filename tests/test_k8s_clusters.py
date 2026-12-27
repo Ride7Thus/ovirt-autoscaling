@@ -168,6 +168,28 @@ def test_the_uid_is_checked_once_remembered_first_and_skipped_when_forbidden(cap
     assert "cannot be read" in caplog.text
 
 
+def test_the_uid_is_checked_again_before_a_change_once_the_last_check_is_old(monkeypatch):
+    """Found on the stand: another cluster put at the address after the first check got a cordon"""
+    api = ClusterApi()
+    api.nodes["n1"] = node("n1")
+
+    async def scenario(client):
+        assert await client.set_unschedulable("n1", True) is True
+        api.uid = "uid-other"
+        # reads and changes within check-interval of the last check go on
+        await client.get_node("n1")
+        assert await client.set_unschedulable("n1", False) is True
+        monkeypatch.setattr(config, "K8S_CHECK_INTERVAL", 0)
+        await client.get_node("n1")
+        assert await client.set_unschedulable("n1", True) is False
+        with pytest.raises(KubernetesError, match="another cluster"):
+            await client.get_node("n1")
+
+    with_cluster(api, scenario, expected_uid="uid-1")
+    assert [patch[2]["spec"]["unschedulable"] for patch in api.patches] == [True, False]
+    assert api.calls.count("GET /api/v1/namespaces/kube-system") == 2
+
+
 def test_the_token_does_not_follow_redirects():
     elsewhere = FakeApi()
     elsewhere.nodes["n1"] = node("n1")
@@ -593,6 +615,15 @@ def test_checks_store_the_state_report_changes_and_set_the_metric(monkeypatch):
         events = controller.ovirt.events
         assert any("Kubernetes cluster ovks: Unreachable (timeout)" in event for event in events)
         assert any("The token of the Kubernetes cluster ovks expires" in event for event in events)
+
+        # found on the stand: a new token mends the connection, and that is reported too
+        async with get_db() as db:
+            await k8s_crud.update_cluster(db, cluster.id, {"token": "sa-token-2"})
+        results = iter([{"status": "Ready", "status_reason": None, "kubernetes_version": "v1.31.2",
+                         "cluster_uid": "uid-1", "missing_permissions": []}])
+        await controller.check_kubernetes_cluster(str(cluster.id))
+        await settle(controller)
+        assert controller.ovirt.events[-1].endswith("Kubernetes cluster ovks: Ready")
 
     run_with_db(scenario)
 

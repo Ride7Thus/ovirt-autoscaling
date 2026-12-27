@@ -265,9 +265,9 @@ A connection to a cluster, `POST /v2/kubernetes-clusters`:
 
 Only `Pending` and `Mismatch` stop the requests; with the others every request is still tried,
 so the service goes on as soon as the API is back. Each client checks the UID of `kube-system`
-once before its first request and never follows redirects, so the token goes only to the address
-given. A new `api_url`, `ca_data` or token (`revision` + 1) is used from the next request without
-a restart; the requests under way end with the previous one. The UID of a connection does not
+before its first request, and again before a cordon, an eviction or a deletion once its last check
+is `check-interval` old; it never follows redirects, so the token goes only to the address given.
+A new `api_url`, `ca_data` or token (`revision` + 1) is used from the next request without a restart; the requests under way end with the previous one. The UID of a connection does not
 change: another cluster needs a new connection.
 
 The active controller checks every connection with a token each `[KUBERNETES] check-interval`

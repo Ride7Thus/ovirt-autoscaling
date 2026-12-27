@@ -2136,7 +2136,7 @@ class ScalingController:
         self.kubernetes_up[name] = int(result["status"] == k8s_crud.READY)
         if previous is not None and (previous["status"], previous["status_reason"]) != (
                 result["status"], result["status_reason"]):
-            self._report_cluster_state(cluster_id, name, previous["status"], result)
+            self._report_cluster_state(cluster_id, name, previous, result)
         if expires_at is not None and expires_at - self.clock() < TOKEN_EXPIRY_WARNING:
             self.notifier.send_warning(
                 f"The token of the Kubernetes cluster {name} expires at {expires_at:%Y-%m-%d %H:%M} UTC",
@@ -2144,12 +2144,13 @@ class ScalingController:
             )
         return result
 
-    def _report_cluster_state(self, cluster_id: str, name: str, before: str, result: dict) -> None:
+    def _report_cluster_state(self, cluster_id: str, name: str, previous: dict, result: dict) -> None:
         state, reason = result["status"], result.get("status_reason")
         text = f"Kubernetes cluster {name}: {state}" + (f" ({reason})" if reason else "")
         if state == k8s_crud.READY:
             logger.info(f"[k8s] {text}")
-            if before != k8s_crud.READY:
+            # also the first check after the connection changed (it was Ready, not checked yet)
+            if previous["status"] != k8s_crud.READY or previous["status_reason"] == k8s_crud.NOT_CHECKED:
                 self.notifier.reset(f"{cluster_id}:state")
                 self.notifier.send_info(text)
         else:

@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import ssl
+import time
 from urllib.parse import quote
 
 import aiohttp
@@ -173,6 +174,7 @@ class KubernetesClient:
         self.on_uid = on_uid
         self.name = name or "[KUBERNETES]"
         self._uid_checked = expected_uid is None and on_uid is None
+        self._uid_checked_at = 0.0
         self._uid_lock = asyncio.Lock()
         self.mismatch: str | None = None
         self._session: aiohttp.ClientSession | None = None
@@ -214,8 +216,8 @@ class KubernetesClient:
             raise KubernetesError(f"{self.name}: the API address or the token is not set")
         if self.mismatch:
             raise ClusterMismatch(self.mismatch)
-        if check_uid and not self._uid_checked:
-            await self._check_uid()
+        if check_uid and self._uid_stale(method):
+            await self._check_uid(method)
         headers = {"Content-Type": content_type} if body is not None else None
         data = json.dumps(body) if body is not None else None
         self._active += 1
@@ -250,23 +252,36 @@ class KubernetesClient:
             raise self._fail("namespace kube-system", status, payload)
         return (payload.get("metadata") or {}).get("uid")
 
-    async def _check_uid(self) -> None:
-        """Once, before the first request: is this still the cluster it was?"""
+    def _uid_stale(self, method: str) -> bool:
+        """
+        The UID is checked before the first request, and again before a request that changes
+        something (cordon, eviction, deletion) once the last check is [KUBERNETES]
+        check-interval old: another cluster at the same address must not get it
+        """
+        if not self._uid_checked:
+            return True
+        return (method != "GET" and self.expected_uid is not None
+                and time.monotonic() - self._uid_checked_at >= config.K8S_CHECK_INTERVAL)
+
+    async def _check_uid(self, method: str = "GET") -> None:
+        """Is this still the cluster it was?"""
         async with self._uid_lock:
-            if self._uid_checked:
+            if not self._uid_stale(method):
                 return
             uid = await self.kube_system_uid()
             if uid is not None and self.expected_uid is None:
                 # the first connection: remember the cluster
                 self.expected_uid = await self.on_uid(uid) if self.on_uid else uid
             if uid is None:
-                logger.warning(f"[k8s:{self.name}] The UID of kube-system cannot be read (forbidden): "
-                               "the cluster is not checked")
+                if not self._uid_checked:
+                    logger.warning(f"[k8s:{self.name}] The UID of kube-system cannot be read (forbidden): "
+                                   "the cluster is not checked")
             elif uid != self.expected_uid:
                 self.mismatch = (f"{self.name}: another cluster answers at {self.url} "
                                  f"(kube-system {uid}, expected {self.expected_uid})")
                 raise ClusterMismatch(self.mismatch)
             self._uid_checked = True
+            self._uid_checked_at = time.monotonic()
 
     async def version(self) -> str | None:
         status, payload = await self._request("GET", "/version", check_uid=False)
