@@ -59,6 +59,14 @@ def test_unknown_options_are_logged(tmp_path, caplog):
     assert "Unknown option [JENKINS] url" in caplog.text
 
 
+def test_the_kubernetes_section_of_before_2_1_gets_one_warning(tmp_path, caplog):
+    path = write(tmp_path / "a.conf", "[KUBERNETES]\napi-url = https://k8s:6443\ntoken = secret\n")
+    with caplog.at_level(logging.WARNING, logger=config.__name__):
+        config.load([path], environ={})
+    assert caplog.text.count("[config]") == 1
+    assert "[KUBERNETES] is ignored: since 2.1" in caplog.text and "secret" not in caplog.text
+
+
 def test_missing_required_names_the_options(monkeypatch):
     monkeypatch.setattr(config, "OVIRT_URL", "https://engine/ovirt-engine/api")
     monkeypatch.setattr(config, "OVIRT_PASSWORD", None)

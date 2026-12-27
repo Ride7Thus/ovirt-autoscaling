@@ -15,13 +15,6 @@ EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Sorts instances that are not in service yet after those that are
 FAR_FUTURE = datetime(9999, 1, 1, tzinfo=timezone.utc)
 
-REQUEST_METRICS = {"cpu_requests": "cpu", "ram_requests": "memory"}
-
-
-def is_request_metric(metric_name: str) -> bool:
-    return metric_name in REQUEST_METRICS
-
-
 MANUAL = "manual"
 METRICS = "metrics"
 
@@ -31,23 +24,8 @@ def rules_apply(scaling_mode: str | None) -> bool:
     return (scaling_mode or METRICS) == METRICS
 
 
-def load_metric(kubernetes_node: bool, metric_name: str = "cpu") -> str:
-    if kubernetes_node and not is_request_metric(metric_name):
-        return "cpu_requests"
-    return metric_name
-
-
 def vm_size(specs: dict, vm_cpu: int | None, vm_ram: int | None) -> tuple[int, float]:
     return (vm_cpu or specs["cpu"], vm_ram or specs["ram_gb"])
-
-
-def request_share_limits(rules) -> dict[str, float]:
-    limits = dict.fromkeys(REQUEST_METRICS.values(), 100.0)
-    for rule in rules:
-        if is_request_metric(rule.metric_name) and rule.comparison_operator in UP_OPERATORS:
-            resource = REQUEST_METRICS[rule.metric_name]
-            limits[resource] = min(limits[resource], float(rule.threshold))
-    return limits
 
 
 def ensure_aware(dt: datetime | None) -> datetime | None:

@@ -275,8 +275,7 @@ async def complete_action(db: AsyncSession, token: str, result: str, now: dateti
     return await get_action(db, token)
 
 
-async def complete_instance_action(db: AsyncSession, instance_id, hook_name: str | None, result: str,
-                                   now: datetime, by: str = "api"):
+async def _open_instance_action(db: AsyncSession, instance_id, hook_name: str | None) -> LifecycleAction:
     """The open action of the instance (of hook_name, when it has several); LookupError, Conflict"""
     actions = [a for a in await actions_of_instance(db, instance_id) if a.result is None]
     if hook_name:
@@ -285,7 +284,20 @@ async def complete_instance_action(db: AsyncSession, instance_id, hook_name: str
         raise LookupError("The instance has no open lifecycle action" + (f" of hook {hook_name}" if hook_name else ""))
     if len(actions) > 1:
         raise Conflict("The instance waits for several lifecycle hooks: name the hook")
-    return await complete_action(db, actions[0].token, result, now, by)
+    return actions[0]
+
+
+async def complete_instance_action(db: AsyncSession, instance_id, hook_name: str | None, result: str,
+                                   now: datetime, by: str = "api"):
+    """The open action of the instance (of hook_name, when it has several); LookupError, Conflict"""
+    action = await _open_instance_action(db, instance_id, hook_name)
+    return await complete_action(db, action.token, result, now, by)
+
+
+async def heartbeat_instance_action(db: AsyncSession, instance_id, hook_name: str | None, now: datetime):
+    """heartbeat() of the open action of the instance (of hook_name, when it has several)"""
+    action = await _open_instance_action(db, instance_id, hook_name)
+    return await heartbeat(db, action.token, now)
 
 
 async def heartbeat(db: AsyncSession, token: str, now: datetime):

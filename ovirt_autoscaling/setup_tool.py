@@ -155,6 +155,11 @@ def db_import(args) -> int:
     print(f"{verb}: " + ", ".join(f"{table}: {count}" for table, count in result["rows"].items()))
     for table, columns in result["dropped"].items():
         print(f"Dropped columns of {table}: {', '.join(columns)}")
+    for rule in result["skipped_rules"]:
+        print(f"Skipped the scaling rule {rule['id']} of the group {rule['group']}: {rule['metric']} "
+              "(Kubernetes requests are no longer read)")
+    for group in result["renamed_groups"]:
+        print(f"Renamed the group {group['id']} from {group['from']} to {group['to']}: group names are unique")
     return 0
 
 

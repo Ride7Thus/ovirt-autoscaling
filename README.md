@@ -67,8 +67,7 @@ Each cycle, per group:
 
 The `cpu` and `ram` rules read the average load of the group's instances over the last
 `evaluation_period` minutes from the source in `[METRICS] source`; an instance counts once it
-has been in service for the whole period (+ `metrics-maturity-buffer-minutes`). `cpu_requests`
-and `ram_requests` come from Kubernetes (see below) whatever the source.
+has been in service for the whole period (+ `metrics-maturity-buffer-minutes`).
 
 | Source | Where from | Notes |
 |---|---|---|
@@ -90,8 +89,9 @@ an instance of an older launch template version first, then the lowest load) get
 termination notice of the group (`termination_notice_seconds`, default 120): it no longer
 counts, but the VM works until `termination_time`, and the removal is cancelled if the group
 needs the capacity again meanwhile. Then its load balancer members take no new connections for
-the deregistration delay of their pools, the terminating lifecycle hooks run, a Kubernetes node
-is cordoned and its pods are evicted (see below), the VM is deleted, and last its members. See
+the deregistration delay of their pools, the terminating lifecycle hooks run (a client drains
+what it runs there, see *Clients that look after their instances*), the VM is deleted, and
+last its members. See
 [docs/lifecycle.md](docs/lifecycle.md) and [docs/load-balancing.md](docs/load-balancing.md).
 
 ### New instances
@@ -149,133 +149,25 @@ the VM name is the Windows computer name of at most 15 characters, so the groups
 version have a `naming_template` of at most 8. The cluster profile limit is computed with the
 size of the version.
 
-## Kubernetes node groups
+## Clients that look after their instances
 
-A group with `kubernetes_node: true` holds Kubernetes nodes. Their cluster is the connection in
-`kubernetes_cluster_id` (`/v2/kubernetes-clusters`, see *Several clusters* below), or, without
-one, the cluster in `[KUBERNETES] api-url`. The VM has to join the cluster under its VM name (its
-host name, see *New instances*), e.g. from the cloud-init of the template, so the Node name is the
-VM name.
+The service calls no API of what runs in the VMs: it scales, and it tells. A client whose
+instances need more than a VM, e.g. a Kubernetes service whose worker nodes are a group, does
+that part itself with the API and the notifications, as with AWS Auto Scaling. Up to 2.0 the
+service drained Kubernetes nodes itself; from 2.1 a client does:
 
-- **Rules.** `cpu_requests` and `ram_requests` are the share (%) of the allocatable CPU / memory
-  of the group's Ready nodes that the pods on them request (finished pods excluded, DaemonSet
-  pods included), read from the Kubernetes API. Every provisioned node counts right away, there
-  is no maturity wait. A rule without data (API unreachable, no Ready node) blocks scale-down.
-  `cpu` and `ram` (libvirt usage) still work for these groups.
-- **Choosing a node to remove.** The node with the lowest requests goes first. Never removed:
-  - nodes annotated `ovirt-autoscaling/scale-down-disabled: "true"`;
-  - nodes holding a local volume: a Bound or Released PV whose node affinity names the node
-    with a `*hostname` / `*nodename` key, e.g. the `openebs-lvm-vgssd` volume of a vCluster's etcd;
-  - on a rule-driven scale-down, a node without which the requests of the remaining nodes would
-    exceed the lowest threshold of the group's `>` request rules for that resource (100 % when
-    there is none). A scale-down through `desired_capacity` skips this check.
-- **Drain.** The node is cordoned and marked `terminating`. Every cycle its pods are evicted
-  through the Eviction API, which respects PodDisruptionBudgets; DaemonSet and static pods stay.
-  When no other pod is left, the VM is deleted, then the Node object as soon as it is no longer
-  Ready (at most `[KUBERNETES] node-delete-timeout` seconds later). A drain blocked for longer
-  than `[KUBERNETES] drain-warn-minutes` sends a warning to oVirt events. When the Kubernetes API is
-  unreachable the node keeps draining; it is deleted without its pods being evicted only when
-  its VM is down or gone. A cancelled drain uncordons the node.
-- **A node that is not found** has no pods to evict, so its VM goes. But when **not one** node
-  of the group is found in its cluster (the group points to a wrong cluster, or its VMs did not
-  join), drains and scale-in wait and a warning goes to oVirt events: otherwise the VMs of
-  another cluster's nodes would go without a drain. `DELETE /v2/instances/{vm_id}?force=true`
-  and VMs that are down still go, and the deletion of a group does not drain.
-- **Other removals** (group deletion, `DELETE /v2/instances/{vm_id}` without `drain`, failed instances)
-  delete the VM right away and then the Node object, again once it is no longer Ready.
-- **VM size.** `cpu` and `memory_gb` of the launch template version replace the template's size,
-  so one template serves several node profiles.
-- Pods that wait for room inside a vCluster stay in its own API and are not seen by the host
-  cluster, so growth follows the request share only.
-
-The token needs these rights in the cluster. The Kyverno policy `ovirt-autoscaling-node-scope`
-(kub/resources) narrows the writes to nodes with the label `ovirt-autoscaling/group`, which the
-kubelet sets at join: only `spec.unschedulable` may change, and a node may be deleted only when it
-is not Ready.
-
-```yaml
-rules:
-  - apiGroups: [""]
-    resources: [nodes]
-    verbs: [get, patch, delete]
-  - apiGroups: [""]
-    resources: [pods, persistentvolumes]
-    verbs: [list]
-  - apiGroups: [""]
-    resources: [pods/eviction]
-    verbs: [create]
-  - apiGroups: [""]
-    resources: [namespaces]
-    resourceNames: [kube-system]
-    verbs: [get]
-```
-
-The UID of the namespace `kube-system` tells one cluster from another (see *Several clusters*);
-without the right to read it the check is skipped with a warning. The checks of a connection
-read the rights of the token with `SelfSubjectAccessReview`, which Kubernetes allows every
-authenticated user by default.
-
-Example: a vCluster node group of 8 vCPU / 16 GiB nodes that grows above 80 % requests and
-shrinks below 40 %. First the launch template (`POST /v2/launch-templates`), then the group
-(with `"kubernetes_cluster_id": "<connection>"` for a cluster of `/v2/kubernetes-clusters`):
-
-```json
-{"name": "vcluster-node", "version": {"template_id": "<template>", "cpu": 8, "memory_gb": 16}}
-```
-
-```json
-{"name": "vcluster-demo", "naming_template": "vcluster-demo", "launch_template_id": "<launch template>",
- "cluster_configuration_profile_id": "<profile>", "min_size": 1, "max_size": 4, "desired_capacity": 1,
- "soft_scale_down_enabled": false, "kubernetes_node": true}
-```
-
-Rules: `cpu_requests > 80` and `ram_requests > 80` (`adjustment_value` 1), `cpu_requests < 40`
-and `ram_requests < 40`, `evaluation_period` 3.
-
-### Several clusters
-
-A connection to a cluster, `POST /v2/kubernetes-clusters`:
-
-```json
-{"name": "ovks-prod", "api_url": "https://203.0.113.10:6443", "ca_data": "LS0tLS1C…", "token": "eyJ…"}
-```
-
-- `api_url` is `https://host[:port]` without a path; `ca_data` the base64 of the PEM CA
-  certificates (`certificate-authority-data` of a kubeconfig), `null` for the CAs of the system.
-- The token is stored encrypted (*Secrets in the database*) and never returned: the answers
-  have `token_set` and `token_expires_at` (`exp` of the JWT; `null` for a token without one).
-  `PATCH` without `token` keeps it, `"token": ""` removes it.
-- Neither the connection nor a group on it needs the cluster to be reachable: they can be made
-  before the cluster exists, and the VMs are launched without the Kubernetes API.
-- A group points to it with `kubernetes_cluster_id` (`kubernetes_node: true` is needed). `PATCH`
-  of a group with `kubernetes_cluster_id: null` returns it to `[KUBERNETES]`. A group with
-  instances moves to another cluster only when every node of its instances is found there, no
-  instance is launched or terminated and no instance refresh runs (409 otherwise): this moves a
-  group from `[KUBERNETES]` to a connection without new VMs.
-- `DELETE` of a connection answers 409 while a group, one being deleted too, uses it.
-
-| `status` | |
+| The client needs | It uses |
 |---|---|
-| `Pending` | no token: no request goes to the cluster, drains and scale-in wait |
-| `Ready` | the API answers, the token is accepted and has the rights (also before the first check) |
-| `Unreachable` | no connection, timeout, TLS error, 5xx |
-| `Unauthorized` | 401 |
-| `Forbidden` | the token lacks rights, listed in `status_reason` |
-| `Mismatch` | another cluster answers at the address: the UID of `kube-system` is not the one remembered at the first connection. No request goes to the cluster |
+| a new instance to be in service only once it is ready (a node Ready) | a launching lifecycle hook: it completes the action with `CONTINUE`, or `ABANDON` for a VM that never became ready (the group launches another). The `InstanceToken` of the message reads the metadata of the VM ([docs/metadata.md](docs/metadata.md)). An instance refresh counts a new VM healthy only once its launching hooks are completed, it has warmed up and its pool members are in service |
+| to prepare an instance before it goes (cordon and drain a node) | a terminating lifecycle hook. It comes after the termination notice and after the drain of the load balancer members ([docs/load-balancing.md](docs/load-balancing.md)); the VM is deleted once the action is completed (`CONTINUE`) or its timeout has run out. A long drain extends the wait with `POST /v2/instances/{vm_id}/record-lifecycle-action-heartbeat` (or the `HeartbeatUrl` of the message); the lifecycle actions of an instance are in `GET /v2/instances/{vm_id}/lifecycle-actions` |
+| to size the group by its own measure (the requests of the pods) | `scaling_mode: manual` and `POST /v2/groups/{id}/set-desired-capacity`; to remove a given instance, `DELETE /v2/instances/{vm_id}?decrement_desired_capacity=true` |
+| to keep some instances (a node with local volumes) | `POST /v2/instances/{vm_id}/set-protection`, `new_instances_protected_from_scale_in` of the group |
+| to clean up after an instance (the Node object) | the `autoscaling:EC2_INSTANCE_TERMINATE` notification of the group: it comes for every removal, also for those without terminating hooks (see [docs/lifecycle.md](docs/lifecycle.md#removals-without-terminating-hooks)) |
 
-Only `Pending` and `Mismatch` stop the requests; with the others every request is still tried,
-so the service goes on as soon as the API is back. Each client checks the UID of `kube-system`
-before its first request, and again before a cordon, an eviction or a deletion once its last check
-is `check-interval` old; it never follows redirects, so the token goes only to the address given.
-A new `api_url`, `ca_data` or token (`revision` + 1) is used from the next request without a
-restart; the requests under way end with the previous one. The UID of a connection does not change:
-another cluster needs a new connection.
-
-The active controller checks every connection with a token each `[KUBERNETES] check-interval`
-seconds: `/version`, the UID, the rights of the token. Changes of the state go to the log and to
-oVirt events, as does a token that expires within 7 days; `POST /v2/kubernetes-clusters/{id}/test`
-checks now and answers with the result. `ovirt_autoscaler_kubernetes_cluster_up{cluster}` is 1
-while a connection is `Ready`.
+`cpu` and `memory_gb` of a launch template version replace the size of the template, so one
+template serves several node profiles. Upgrading to 2.1 deletes the scaling policies on
+`cpu_requests` and `ram_requests` and the `kubernetes_node` flag of groups, with a warning in the
+log for each policy.
 
 ## Configuration
 
@@ -334,12 +226,6 @@ url = http://prometheus.example.com:9090
 | `PROMETHEUS` | `timeout` | `10` | Seconds per query |
 | `DWH` | `url` | — | PostgreSQL URL of the DWH database `ovirt_engine_history`; written by `setup metrics --dwh` |
 | `DWH` | `timeout` | `10` | Seconds per query and per connection attempt |
-| `KUBERNETES` | `api-url`, `token` | — | Kubernetes API and ServiceAccount token for `kubernetes_node` groups without `kubernetes_cluster_id` |
-| `KUBERNETES` | `ca-data` | — | Base64 PEM of the cluster CA, as `certificate-authority-data` in a kubeconfig; the system CAs without it |
-| `KUBERNETES` | `timeout` | `10` | Seconds per Kubernetes API request (every cluster, as the three options below) |
-| `KUBERNETES` | `check-interval` | `60` | Seconds between the checks of the connections of `/v2/kubernetes-clusters` |
-| `KUBERNETES` | `drain-warn-minutes` | `30` | Warn when a node drain takes longer |
-| `KUBERNETES` | `node-delete-timeout` / `node-delete-interval` | `300` / `10` | After the VM is deleted, how long / how often to wait for its node to leave Ready before deleting the Node object |
 | `CONTROLLER` | `interval` | `30` | Seconds between controller cycles |
 | `CONTROLLER` | `vm-start-retries` / `vm-start-delay` | `30` / `15` | VM start attempts / seconds between them |
 | `CONTROLLER` | `scale-down-cooldown-factor` | `3` | Scale-down cooldown = `evaluation_period` × factor |
@@ -480,13 +366,19 @@ that squashes those of 1.x. A 1.x database is not upgraded in place (`db upgrade
 set up a new database and copy the data with `db import --from <URL of the 1.x database>`
 (`--dry-run` checks only). Profiles, groups, rules, instances and cooldowns keep their ids;
 every group gets a launch template whose version 1 holds its `template_id`, `vm_cpu` and
-`vm_ram`; `ansible_role` is dropped. The target has to be empty; stop the 1.x service first,
-the groups own its VMs.
+`vm_ram`; `ansible_role` and `kubernetes_node` are dropped, and rules on `cpu_requests` /
+`ram_requests` are skipped. The target has to be empty; stop the 1.x service first, the groups
+own its VMs.
+
+Group names are unique from 2.1. The migration to 2.1 (and `db import`) renames the groups that
+share a name: the oldest keeps it, the others get the first 8 characters of their id appended
+(`web-1a2b3c4d`), or their whole id when that is taken too; a warning in the log names each
+one. The names of the VMs do not change (they come from `naming_template`). Whoever relies on
+group names (Prometheus rules, notification handlers) can rename such groups before upgrading.
 
 ### Secrets in the database
 
-The secrets the API takes (the `secret` of notification targets, the `token` of Kubernetes
-clusters) are stored encrypted with a
+The secrets the API takes (the `secret` of notification targets) are stored encrypted with a
 key of the service host, so the database and its backups (`engine-backup`) do not hold them in
 the clear. The API never returns them.
 
@@ -520,7 +412,7 @@ new leader resumes it.
 - `GET /healthz`: 200 while the controller loop is alive, 503 otherwise
 - `GET /metrics`: Prometheus metrics (`ovirt_autoscaler_up`, `ovirt_autoscaler_leader`,
   `ovirt_autoscaler_group_desired_capacity`, `ovirt_autoscaler_group_instances{state}`,
-  `ovirt_autoscaler_actions_total`, `ovirt_autoscaler_kubernetes_cluster_up{cluster}`, ...)
+  `ovirt_autoscaler_actions_total`, ...)
 
 ## API v2
 
@@ -532,7 +424,7 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 |---|---|
 | `/v2/tokens` | `POST` user name and password → SSO token (no token needed) |
 | `/v2/info` | `GET` version, metrics source, minimum `evaluation_period`, controller state |
-| `/v2/groups`, `/v2/groups/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (202: the controller deletes the VMs, then the group) |
+| `/v2/groups`, `/v2/groups/{id}` | `GET`, `POST` (409 for a name another group has); `GET`, `PATCH`, `DELETE` (202: the controller deletes the VMs, then the group) |
 | `/v2/groups/{id}/set-desired-capacity` | `POST`, see below |
 | `/v2/groups/{id}/instances` | `GET` |
 | `/v2/groups/{id}/policies`, `/v2/policies/{id}` | scaling policies (the rules of the `metrics` mode): `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
@@ -543,13 +435,12 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/instances/{vm_id}/set-protection`, `.../detach` | `POST`: scale-in protection; take the instance out of its group, the VM keeps running |
 | `/v2/instances/{vm_id}/set-health`, `.../enter-standby`, `.../exit-standby` | `POST`: mark it unhealthy (it is replaced) or healthy again; standby and back |
 | `/v2/groups/{id}/load-balancers`, `/v2/load-balancer-attachments/{id}`, `.../members` | `GET`, `POST` (pool, port, subnet); `PATCH` (`deregistration_delay`), `DELETE` (202: the members drain, then go); `GET` |
-| `/v2/instances/{vm_id}/lifecycle-actions`, `.../complete-lifecycle-action` | `GET`; `POST` (also with the instance token of the VM) |
+| `/v2/instances/{vm_id}/lifecycle-actions`, `.../complete-lifecycle-action`, `.../record-lifecycle-action-heartbeat` | `GET`; `POST`; `POST` (both also with the instance token of the VM) |
 | `/v2/instances/{vm_id}/metadata` | `GET` the metadata of the instance, for the instance (its instance token), the hypervisors (`[AUTH] metadata-reader-role-id`) and users ([docs/metadata.md](docs/metadata.md)) |
 | `/v2/groups/{id}/lifecycle-hooks`, `/v2/lifecycle-hooks/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
 | `/v2/lifecycle-actions/{token}/complete`, `.../heartbeat` | `POST`, with the token of the action instead of an SSO token |
 | `/v2/notification-targets`, `/v2/notification-targets/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while used); `POST` |
 | `/v2/groups/{id}/notifications`, `.../notifications/{target_id}` | `GET`; `PUT`, `DELETE` |
-| `/v2/kubernetes-clusters`, `/v2/kubernetes-clusters/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while a group uses it); `POST`, see *Several clusters* |
 | `/v2/groups/{id}/activities?limit=` | `GET`, newest first |
 | `/v2/groups/{id}/instance-refreshes`, `/v2/instance-refreshes/{id}`, `.../cancel`, `.../rollback` | `GET` (newest first), `POST` (201; 409 while one is active); `GET`; `POST`; `POST` |
 
@@ -559,9 +450,11 @@ Instance refresh and maximum instance lifetime: [docs/instance-refresh.md](docs/
 Metadata of the instances: [docs/metadata.md](docs/metadata.md).
 
 - Ids in paths are UUIDs; anything else returns 422. `{vm_id}` is the oVirt VM id.
-- Policies: `metric_name` is `cpu`, `ram`, `cpu_requests` or `ram_requests`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
+- Policies: `metric_name` is `cpu` or `ram`, `comparison_operator` one of `>`, `>=`, `<`, `<=`,
   `evaluation_period` and `adjustment_value` > 0, `threshold` in (0, 100].
-- Groups: `min_size <= max_size`, sizes >= 0; `desired_capacity` is clamped by the controller.
+- Groups: the `name` (up to 255 characters) is unique: `POST` or `PATCH` with a name another
+  group has answers 409, and the name of a group being deleted is free once it is gone. MySQL
+  and MariaDB compare names without case. `min_size <= max_size`, sizes >= 0; `desired_capacity` is clamped by the controller.
   `scaling_mode` is `metrics` or `manual`. `tags` is a map of strings (keys up to 128
   characters, values up to 256). `launch_template_version` is a number, `$Default` (when not
   given) or `$Latest`, and has to exist. `health_check_type` is `ovirt` or `lb`,
@@ -626,7 +519,7 @@ controller creates or drains instances to match within a cycle.
 
 | Query parameter | `true` | `false` (default) |
 |---|---|---|
-| `force` | the VM is deleted right away: no termination notice, no lifecycle hooks, no drain | the whole path: termination notice, terminating hooks, drain (a Kubernetes node: cordoned, pods evicted), then deletion |
+| `force` | the VM is deleted right away: no termination notice, no drain, no lifecycle hooks; `EC2_INSTANCE_TERMINATE` still comes | the whole path: termination notice, drain of the load balancer members, terminating hooks, then deletion |
 | `decrement_desired_capacity` | `desired_capacity` is lowered by one, the group shrinks (409 at `min_size`) | the group creates a replacement |
 
 The protection from scale in does not stop it. `POST /v2/instances/{vm_id}/detach` keeps the VM

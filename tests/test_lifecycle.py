@@ -456,3 +456,24 @@ def test_failed_launch_is_recorded_and_notified():
         assert await activities_of(group) == [("launch", "Failed")]
 
     run_with_db(scenario)
+
+
+def test_a_vm_gone_from_ovirt_is_notified_as_terminated():
+    """No terminating hook runs for it: the client cleans up after the instance on the event"""
+    async def scenario():
+        group = await hooked_group(transition=lifecycle.TERMINATING, target=False, events=ALL_EVENTS, desired=1)
+        async with get_db() as db:
+            inst = await make_instance(db, group)
+        controller = make_controller()  # the fake oVirt has no VMs
+
+        await controller.cleanup_orphaned_instances()
+        await settle(controller)
+
+        assert await instances_of(group) == []
+        [(target, message)] = controller.dispatcher.sent
+        assert target == "hooks" and message["Event"] == lifecycle.TERMINATE
+        assert message["EC2InstanceId"] == str(inst.instance_id)
+        assert message["Cause"] == "The VM is gone from oVirt"
+        assert await activities_of(group) == [("terminate", "Successful")]
+
+    run_with_db(scenario)

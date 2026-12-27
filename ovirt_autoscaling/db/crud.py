@@ -113,11 +113,48 @@ async def get_scaling_rules_by_autoscaling_group(db: AsyncSession, group_id):
 # ----------------------------
 # AutoScalingGroup CRUD
 # ----------------------------
+GROUP_NAME_CONSTRAINT = "uq_autoscaling_group_name"
+
+
+def _group_name_taken(name: str, being_deleted: bool = False) -> "Conflict":
+    return Conflict(f"An autoscaling group named {name} exists" + (" (being deleted)" if being_deleted else ""))
+
+
+async def _check_group_name_free(db: AsyncSession, name: str, own_id=None) -> None:
+    """Conflict when another group has the name (compared like the database does: MySQL ignores the case)"""
+    query = select(AutoScalingGroup.marked_for_deletion).where(AutoScalingGroup.name == name)
+    if own_id is not None:
+        query = query.where(AutoScalingGroup.id != own_id)
+    row = (await db.execute(query.limit(1))).first()
+    if row is not None:
+        await db.rollback()
+        raise _group_name_taken(name, bool(row[0]))
+
+
+def is_group_name_violation(error: IntegrityError) -> bool:
+    """The unique name of the groups is violated (not a foreign key or another constraint)"""
+    message = str(error.orig)
+    # PostgreSQL and MySQL name the constraint, SQLite the column
+    return GROUP_NAME_CONSTRAINT in message or "autoscaling_group.name" in message
+
+
+async def _commit_group(db: AsyncSession, name: str) -> None:
+    try:
+        await db.commit()
+    except IntegrityError as e:
+        await db.rollback()
+        if is_group_name_violation(e):
+            raise _group_name_taken(name) from None
+        raise
+
+
 async def create_autoscaling_group(db: AsyncSession, group_input: dict):
+    """Conflict when the name is taken (also by a group being deleted)"""
     group = AutoScalingGroupCreate(**group_input)
+    await _check_group_name_free(db, group.name)
     db_group = AutoScalingGroup(**group.model_dump())
     db.add(db_group)
-    await db.commit()
+    await _commit_group(db, group.name)
     await db.refresh(db_group)
     return db_group
 
@@ -134,13 +171,16 @@ async def list_autoscaling_groups(db: AsyncSession):
     return result.scalars().all()
 
 async def update_autoscaling_group(db: AsyncSession, group_id, group_update_input: dict):
+    """Conflict (and nothing changes) when the new name is taken by another group"""
     group_update = AutoScalingGroupUpdate(**group_update_input)
     db_group = await get_autoscaling_group(db, group_id)
     if not db_group:
         return None
+    if group_update.name is not None:
+        await _check_group_name_free(db, group_update.name, own_id=db_group.id)
     for key, value in group_update.model_dump(exclude_unset=True).items():
         setattr(db_group, key, value)
-    await db.commit()
+    await _commit_group(db, db_group.name)
     await db.refresh(db_group)
     return db_group
 
@@ -316,7 +356,7 @@ async def request_instance_termination(db: AsyncSession, instance_id, mode: str,
     optionally, lowers desired_capacity of its group in one transaction.
 
     'drain': an instance in service gets the termination notice of its group, then the
-    terminating lifecycle hooks run and a Kubernetes node is drained; 'immediate': the VM is
+    load balancer members drain and the terminating lifecycle hooks run; 'immediate': the VM is
     deleted right away, without notice and hooks. Open launching actions are abandoned.
     Returns the instance (None if it does not exist); raises Conflict if it cannot be done.
     Nothing is written in these two cases. A repeated request does not lower desired_capacity

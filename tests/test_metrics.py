@@ -1,6 +1,5 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -117,12 +116,8 @@ class FakePrometheus:
         return self.by_domain
 
 
-def prometheus_analyzer(prometheus, kubernetes=None):
-    """The analyzer with the client of the group's cluster given to every call, as the controller does"""
-    analyzer = MetricsAnalyzer(PrometheusSource(prometheus))
-    kubernetes = kubernetes or FakeKubernetesShares()
-    return SimpleNamespace(analyze=partial(analyzer.analyze, kubernetes=kubernetes),
-                           get_instance_loads=partial(analyzer.get_instance_loads, kubernetes=kubernetes))
+def prometheus_analyzer(prometheus):
+    return MetricsAnalyzer(PrometheusSource(prometheus))
 
 
 def rule(metric="cpu", ep=3):
@@ -161,52 +156,3 @@ def test_instance_loads_single_query_with_safe_default():
 
     analyzer = prometheus_analyzer(FakePrometheus(error=ConnectionError("down")))
     assert asyncio.run(analyzer.get_instance_loads("g", {"i1": "vm-1"}, "cpu")) == {"i1": 100.0}
-
-
-class FakeKubernetesShares:
-    def __init__(self, share=None, shares=None, error=None):
-        self.share = share
-        self.shares = shares or {}
-        self.error = error
-        self.calls = []
-
-    async def request_share(self, names, metric_name):
-        self.calls.append((sorted(names), metric_name))
-        if self.error:
-            raise self.error
-        return self.share
-
-    async def node_shares(self, names, metric_name):
-        if self.error:
-            raise self.error
-        return self.shares
-
-    async def close(self):
-        pass
-
-
-def test_request_rules_use_all_provisioned_nodes():
-    kubernetes = FakeKubernetesShares(share=85.0)
-    analyzer = prometheus_analyzer(FakePrometheus(value=1.0), kubernetes)
-    instances = [instance("old", 60), instance("fresh", 1)]
-    result = asyncio.run(analyzer.analyze(
-        "g", [rule("cpu_requests", ep=3)], instances, {"old": "node-old", "fresh": "node-fresh"}, NOW
-    ))
-    assert result[0].value == 85.0 and result[0].triggered
-    assert kubernetes.calls == [(["node-fresh", "node-old"], "cpu_requests")]
-
-
-def test_request_rules_without_nodes_or_api_have_no_data():
-    for kubernetes in (FakeKubernetesShares(share=None), FakeKubernetesShares(error=ConnectionError("down"))):
-        analyzer = prometheus_analyzer(FakePrometheus(value=1.0), kubernetes)
-        result = asyncio.run(analyzer.analyze("g", [rule("ram_requests")], [instance("i1", 60)], {"i1": "n1"}, NOW))
-        assert result[0].value is None
-
-
-def test_node_loads_from_requests():
-    analyzer = prometheus_analyzer(FakePrometheus(), FakeKubernetesShares(shares={"n1": 30.0}))
-    loads = asyncio.run(analyzer.get_instance_loads("g", {"i1": "n1", "i2": "n2"}, "cpu_requests"))
-    assert loads == {"i1": 30.0, "i2": 100.0}
-
-    analyzer = prometheus_analyzer(FakePrometheus(), FakeKubernetesShares(error=ConnectionError("down")))
-    assert asyncio.run(analyzer.get_instance_loads("g", {"i1": "n1"}, "ram_requests")) == {"i1": 100.0}

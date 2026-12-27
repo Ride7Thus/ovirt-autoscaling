@@ -1,7 +1,7 @@
 """
-Secrets kept in the database: the secret of notification targets (and, from 2.1, the tokens of
-Kubernetes clusters). They are encrypted with a key of the service host, so the database and
-its backups (engine-backup) do not hold them in the clear.
+Secrets kept in the database: the secret of notification targets. They are encrypted with a
+key of the service host, so the database and its backups (engine-backup) do not hold them in
+the clear.
 
 The key file ([DATABASE] secret-key-file, default /etc/ovirt-autoscaling/secret.key, mode 0640,
 group ovirt-autoscaling) holds one or more Fernet keys (AES-128-CBC with HMAC-SHA256), one per
@@ -117,9 +117,9 @@ def create_key_file(path: Path | None = None, gid: int | None = None) -> bool:
 
 def _columns():
     """(model, column name) of every encrypted column"""
-    from ovirt_autoscaling.db.models import KubernetesCluster, NotificationTarget
+    from ovirt_autoscaling.db.models import NotificationTarget
 
-    return [(NotificationTarget, "secret"), (KubernetesCluster, "token")]
+    return [(NotificationTarget, "secret")]
 
 
 async def encrypt_stored(db, rotate: bool = False) -> int:
