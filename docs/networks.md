@@ -27,6 +27,13 @@ For each NIC the service keeps a vNIC profile of its own on that network:
 | name | `asg-<group>-<nic>` (`asg-<group id>-<nic>` when longer than 256 characters) |
 | description | `managed by ovirt-autoscaling, group <group id>` |
 | custom property `SecurityGroups` | the security groups, comma separated; not set when the NIC has none |
+| network filter | none on an external network, as WebAdmin makes such a profile; the default of the engine on other networks |
+
+The network filter matters on an external network. Without an explicit "no filter" the engine
+gives a new profile its default filter, `vdsm-no-mac-spoofing`. libvirt refuses that filter on
+the Open vSwitch port of an OVN network, and the VM does not start: `filterref is not supported
+for network interfaces with virtualport type openvswitch`. The controller therefore makes these
+profiles without a filter. It also removes the filter from a profile of the group that has one.
 
 New VMs get this profile on the NIC instead of the profile of the launch template version. The
 instance records it (`vnic_profile_ids` of `GET /v2/instances`). `GET

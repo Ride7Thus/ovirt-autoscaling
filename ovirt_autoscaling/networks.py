@@ -136,9 +136,10 @@ class GroupNetworks:
                     raise NetworkError(f"{ctx}: the network has a vNIC profile of this name that is not the "
                                        f"group's: rename it, or the group")
                 if profile is None:
+                    external = await self.ovirt.network_external(row.network_id)
                     try:
                         profile_id = await self.ovirt.add_vnic_profile(row.network_id, name, description,
-                                                                       sg_property(groups))
+                                                                       sg_property(groups), external)
                     except sdk.Error:
                         # the request may have made it before it failed
                         found = await self.ovirt.find_vnic_profile(row.network_id, name)
@@ -149,10 +150,18 @@ class GroupNetworks:
                                 + (f" with security groups {', '.join(groups)}" if groups else ""))
                     profile = {"id": profile_id, "name": name, "description": description,
                                "security_groups": sg_property(groups)}
-            elif (profile["name"], profile["description"], profile["security_groups"]) != (
-                    name, description, sg_property(groups)):
-                await self.ovirt.update_vnic_profile(profile["id"], name, description, sg_property(groups))
-                logger.info(f"{ctx}: name, description or security groups set again")
+            else:
+                # a network filter on an external network keeps the VMs from starting (made by a
+                # version before this one, or set by hand)
+                no_filter = (profile.get("network_filter") is not None
+                             and await self.ovirt.network_external(row.network_id))
+                if no_filter or (profile["name"], profile["description"], profile["security_groups"]) != (
+                        name, description, sg_property(groups)):
+                    await self.ovirt.update_vnic_profile(profile["id"], name, description, sg_property(groups),
+                                                         no_filter=no_filter)
+                    logger.info(f"{ctx}: name, description, security groups"
+                                + (" or network filter (removed: external network)" if no_filter else "")
+                                + " set again")
         except sdk.Error as e:
             raise NetworkError(f"{ctx}: {e}") from e
 

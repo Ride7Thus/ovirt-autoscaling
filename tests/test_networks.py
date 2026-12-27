@@ -83,6 +83,8 @@ def test_new_vms_go_on_the_profile_of_the_group_with_its_security_groups():
         assert profile["name"] == "asg-web-nic1" and profile["network_id"] == WEB
         assert profile["description"] == owner(group.id)
         assert profile["security_groups"] == f"{SG_WEB},{SG_SSH}"
+        # no network filter on an external network: libvirt refuses one on its OVS port
+        assert profile["network_filter"] is None
 
         assert len(controller.ovirt.created) == 2
         for name in controller.ovirt.created:
@@ -94,6 +96,29 @@ def test_new_vms_go_on_the_profile_of_the_group_with_its_security_groups():
         assert (row.current, row.name, str(row.vnic_profile_id)) == (True, "asg-web-nic1", profile["id"])
 
         # nothing changes the next time
+        calls = list(controller.ovirt.profile_calls)
+        await evaluate(controller, group)
+        assert controller.ovirt.profile_calls == calls
+
+        # a profile with the default filter (made by an earlier build) loses it
+        profile_id = profile["id"]
+        profiles[profile_id]["network_filter"] = FakeOVirt.DEFAULT_FILTER
+        await evaluate(controller, group)
+        assert controller.ovirt.profile_calls[-1] == ("update", "asg-web-nic1", f"{SG_WEB},{SG_SSH}", "no filter")
+        assert profiles[profile_id]["network_filter"] is None
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_a_profile_on_an_internal_network_keeps_the_default_filter():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=0, name="mgmt", network_interfaces=nics(network=MGMT, groups=None))
+        controller = make_controller()
+        await evaluate(controller, group)
+        [profile] = controller.ovirt.vnic_profiles().values()
+        assert profile["network_filter"] == FakeOVirt.DEFAULT_FILTER
         calls = list(controller.ovirt.profile_calls)
         await evaluate(controller, group)
         assert controller.ovirt.profile_calls == calls
@@ -154,7 +179,7 @@ def test_the_profile_follows_a_rename_and_a_foreign_one_stops_launches():
         assert (await rows_of(group))[0].name == "asg-shop-nic1"
 
         # someone else's profile of the name of a new group: no VM is launched
-        await controller.ovirt.add_vnic_profile(DB, "asg-api-nic1", "made by hand", None)
+        await controller.ovirt.add_vnic_profile(DB, "asg-api-nic1", "made by hand", None, True)
         async with get_db() as db:
             other = await make_group(db, desired=1, name="api", network_interfaces=nics(network=DB, groups=None))
         await evaluate(controller, other)
@@ -280,7 +305,7 @@ def test_the_api_checks_the_networks_of_a_group(monkeypatch):
         provider.down = True
         await refused(502, nics(), "could not be asked")
         provider.down = False
-        await ovirt.add_vnic_profile(WEB, "asg-web-nic1", "made by hand", None)
+        await ovirt.add_vnic_profile(WEB, "asg-web-nic1", "made by hand", None, True)
         await refused(409, nics(), "not the group's")
         ovirt.vnic_profiles().clear()
 
@@ -298,7 +323,7 @@ def test_the_api_checks_the_networks_of_a_group(monkeypatch):
         assert (await client.patch(f"/groups/{group['id']}", json={"min_size": 0})).status_code == 200
         assert (await client.patch(f"/groups/{group['id']}", json={"name": "web"})).status_code == 200
         # a rename onto a name taken on the network
-        await ovirt.add_vnic_profile(WEB, "asg-shop-nic1", "made by hand", None)
+        await ovirt.add_vnic_profile(WEB, "asg-shop-nic1", "made by hand", None, True)
         assert (await client.patch(f"/groups/{group['id']}", json={"name": "shop"})).status_code == 409
 
         listed = (await client.get(f"/groups/{group['id']}/vnic-profiles")).json()

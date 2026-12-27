@@ -498,7 +498,8 @@ class OVirtClient:
         properties = {p.name: p.value for p in profile.custom_properties or []}
         return {"id": profile.id, "name": profile.name, "description": profile.description or "",
                 "network_id": profile.network.id if profile.network is not None else None,
-                "security_groups": properties.get(SECURITY_GROUPS_PROPERTY)}
+                "security_groups": properties.get(SECURITY_GROUPS_PROPERTY),
+                "network_filter": profile.network_filter.id if profile.network_filter is not None else None}
 
     async def get_vnic_profile(self, profile_id) -> dict | None:
         """id, name, description, network_id and the SecurityGroups property; None when it is gone"""
@@ -522,27 +523,46 @@ class OVirtClient:
 
         return await self._run(read)
 
+    async def network_external(self, network_id) -> bool:
+        """The network is on an external provider (ovirt-provider-ovn)"""
+        def read(conn):
+            network = conn.system_service().networks_service().network_service(str(network_id)).get()
+            return network.external_provider is not None
+
+        return await self._run(read)
+
     @staticmethod
-    def _profile_type(name: str, description: str, security_groups: str | None, network_id=None):
+    def _profile_type(name: str, description: str, security_groups: str | None, network_id=None,
+                      no_filter: bool = False):
         # without the property the provider gives the port its default security group
         properties = ([types.CustomProperty(name=SECURITY_GROUPS_PROPERTY, value=security_groups)]
                       if security_groups is not None else [])
+        # an empty <network_filter/> is "no network filter"; without it AddVnicProfile sets the
+        # default one (vdsm-no-mac-spoofing), which libvirt refuses on an OVS port of an
+        # external network: "filterref is not supported ... virtualport type openvswitch"
         return types.VnicProfile(name=name, description=description, custom_properties=properties,
-                                 network=types.Network(id=str(network_id)) if network_id else None)
+                                 network=types.Network(id=str(network_id)) if network_id else None,
+                                 network_filter=types.NetworkFilter() if no_filter else None)
 
-    async def add_vnic_profile(self, network_id, name: str, description: str, security_groups: str | None) -> str:
+    async def add_vnic_profile(self, network_id, name: str, description: str, security_groups: str | None,
+                               external: bool) -> str:
+        """On an external network without a network filter, like WebAdmin makes one"""
         def add(conn):
-            profile = self._profile_type(name, description, security_groups, network_id)
+            profile = self._profile_type(name, description, security_groups, network_id, no_filter=external)
             return conn.system_service().vnic_profiles_service().add(profile).id
 
         # not retried blindly: the first request may have made it (the caller finds it by name)
         return await self._run(add, retry=False)
 
-    async def update_vnic_profile(self, profile_id, name: str, description: str, security_groups: str | None):
-        """The engine lets a profile in use change its name, description and custom properties"""
+    async def update_vnic_profile(self, profile_id, name: str, description: str, security_groups: str | None,
+                                  no_filter: bool = False):
+        """
+        The engine lets a profile in use change its name, description, custom properties and
+        network filter (no_filter: remove it; else it stays)
+        """
         def update(conn):
             service = conn.system_service().vnic_profiles_service().profile_service(str(profile_id))
-            service.update(self._profile_type(name, description, security_groups))
+            service.update(self._profile_type(name, description, security_groups, no_filter=no_filter))
 
         await self._run(update)
 

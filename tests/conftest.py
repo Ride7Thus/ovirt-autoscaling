@@ -284,17 +284,26 @@ class FakeOVirt:
         return next((dict(p) for p in self.vnic_profiles().values()
                      if p["network_id"] == str(network_id) and p["name"] == name), None)
 
-    async def add_vnic_profile(self, network_id, name, description, security_groups):
+    DEFAULT_FILTER = "d2370ab4-fee3-11e9-a310-8c1645ce738e"   # vdsm-no-mac-spoofing
+
+    async def network_external(self, network_id):
+        return self.engine_networks()[str(network_id)]["external"]
+
+    async def add_vnic_profile(self, network_id, name, description, security_groups, external):
+        # the engine sets its default network filter unless told "none" (external)
         profile_id = str(uuid.uuid4())
         self.vnic_profiles()[profile_id] = {"id": profile_id, "name": name, "description": description,
-                                            "network_id": str(network_id), "security_groups": security_groups}
+                                            "network_id": str(network_id), "security_groups": security_groups,
+                                            "network_filter": None if external else self.DEFAULT_FILTER}
         self.profile_calls.append(("add", name, security_groups))
         return profile_id
 
-    async def update_vnic_profile(self, profile_id, name, description, security_groups):
-        self.vnic_profiles()[str(profile_id)].update(name=name, description=description,
-                                                     security_groups=security_groups)
-        self.profile_calls.append(("update", name, security_groups))
+    async def update_vnic_profile(self, profile_id, name, description, security_groups, no_filter=False):
+        profile = self.vnic_profiles()[str(profile_id)]
+        profile.update(name=name, description=description, security_groups=security_groups)
+        if no_filter:
+            profile["network_filter"] = None
+        self.profile_calls.append(("update", name, security_groups) + (("no filter",) if no_filter else ()))
 
     async def remove_vnic_profile(self, profile_id):
         import ovirtsdk4 as sdk
