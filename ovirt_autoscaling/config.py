@@ -115,6 +115,7 @@ def _options() -> dict[str, Option]:
         "K8S_DRAIN_WARN_MINUTES": o("KUBERNETES", "drain-warn-minutes", 30, int),
         "K8S_NODE_DELETE_TIMEOUT": o("KUBERNETES", "node-delete-timeout", 300, int),
         "K8S_NODE_DELETE_INTERVAL": o("KUBERNETES", "node-delete-interval", 10, int),
+        "K8S_CHECK_INTERVAL": o("KUBERNETES", "check-interval", 60, int),
 
         # --- Controller ---
         "SCALING_CONTROLLER_INTERVAL": o("CONTROLLER", "interval", 30, int),

@@ -81,7 +81,8 @@ async def make_launch_template(db, name=None, **data):
 async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners", kubernetes_node=False,
                      vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default",
-                     notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None):
+                     notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None,
+                     kubernetes_cluster_id=None):
     """
     notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120);
     maintenance: (min_healthy_percentage, max_healthy_percentage) or None
@@ -102,6 +103,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "tags": {"team": "ci"},
         "soft_scale_down_enabled": soft,
         "kubernetes_node": kubernetes_node,
+        "kubernetes_cluster_id": kubernetes_cluster_id,
         "termination_notice_seconds": notice,
         "new_instances_protected_from_scale_in": protect_new,
         "health_check_type": health_check,
@@ -385,7 +387,10 @@ class FakeMetrics:
 
 
 class FakeKubernetes:
-    def __init__(self):
+    def __init__(self, name="[KUBERNETES]"):
+        self.name = name
+        self.mismatch = None
+        self.retired = False
         self.protected: dict[str, str] = {}
         self.pods: dict[str, int] = {}
         self.usage: dict[str, tuple] = {}
@@ -430,6 +435,9 @@ class FakeKubernetes:
 
     async def close(self):
         pass
+
+    async def retire(self):
+        self.retired = True
 
 
 class FakeDispatcher:
@@ -482,17 +490,38 @@ class FakeClock:
         self.now += timedelta(seconds=seconds)
 
 
-def make_controller(ovirt=None, metrics=None, k8s=None, clock=None, provider=None):
-    """k8s: the fake of the cluster of [KUBERNETES] (controller.kubernetes.default)"""
+def fake_clusters(default=None, clusters=None):
+    """
+    The registry of Kubernetes clusters with fakes: default for [KUBERNETES], clusters
+    {cluster id: FakeKubernetes} for the kubernetes_cluster rows (which the tests create)
+    """
+    from ovirt_autoscaling.k8s_clusters import KubernetesClusters
+
+    clusters = {str(key): value for key, value in (clusters or {}).items()}
+    made: list = []
+
+    def factory(row, on_uid=None):
+        made.append(str(row.id))
+        return clusters[str(row.id)]
+
+    registry = KubernetesClusters(default or FakeKubernetes(), factory=factory)
+    registry.made = made
+    return registry
+
+
+def make_controller(ovirt=None, metrics=None, k8s=None, clock=None, provider=None, clusters=None):
+    """
+    k8s: the fake of the cluster of [KUBERNETES] (controller.kubernetes.default); clusters:
+    {kubernetes_cluster id: FakeKubernetes}
+    """
     from ovirt_autoscaling.events import Notifier
     from ovirt_autoscaling.controller.scaling import ScalingController
-    from ovirt_autoscaling.k8s_clusters import KubernetesClusters
 
     controller = ScalingController()
     controller.ovirt = ovirt or FakeOVirt()
     controller.notifier = Notifier(controller.ovirt)
     controller.metrics = metrics or FakeMetrics()
-    controller.kubernetes = KubernetesClusters(k8s or FakeKubernetes())
+    controller.kubernetes = fake_clusters(k8s, clusters)
     controller.dispatcher = FakeDispatcher()
     controller.lb.client = provider or FakeProvider()
     controller.register_retry_delay = 0

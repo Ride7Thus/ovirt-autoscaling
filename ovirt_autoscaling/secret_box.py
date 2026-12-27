@@ -117,9 +117,9 @@ def create_key_file(path: Path | None = None, gid: int | None = None) -> bool:
 
 def _columns():
     """(model, column name) of every encrypted column"""
-    from ovirt_autoscaling.db.models import NotificationTarget
+    from ovirt_autoscaling.db.models import KubernetesCluster, NotificationTarget
 
-    return [(NotificationTarget, "secret")]
+    return [(NotificationTarget, "secret"), (KubernetesCluster, "token")]
 
 
 async def encrypt_stored(db, rotate: bool = False) -> int:

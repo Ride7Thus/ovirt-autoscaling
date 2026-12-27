@@ -593,7 +593,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: The launch template cannot change while an instance refresh has not ended
+          description: The launch template or the Kubernetes cluster cannot change while an instance refresh
+            has not ended; the Kubernetes cluster cannot change while instances are launched or terminated,
+            or when nodes of the group are not in the new cluster
           content:
             application/json:
               schema:
@@ -4040,6 +4042,391 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /v2/kubernetes-clusters:
+    get:
+      tags:
+      - kubernetes
+      summary: List Kubernetes Clusters
+      operationId: list_kubernetes_clusters
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/KubernetesCluster'
+                type: array
+                title: Response List Kubernetes Clusters
+        '401':
+          description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - HTTPBearer: []
+      - APIKeyHeader: []
+    post:
+      tags:
+      - kubernetes
+      summary: Create Kubernetes Cluster
+      description: |-
+        A connection to a Kubernetes API for groups of its nodes. The cluster does not have to be
+        reachable; without a token the connection is Pending and no request goes to the cluster.
+      operationId: create_kubernetes_cluster
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KubernetesClusterCreate'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KubernetesCluster'
+        '401':
+          description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The name is taken
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: A secret is given, but the service has no key to encrypt it with ([DATABASE] secret-key-file)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - HTTPBearer: []
+      - APIKeyHeader: []
+  /v2/kubernetes-clusters/{cluster_id}:
+    get:
+      tags:
+      - kubernetes
+      summary: Get Kubernetes Cluster
+      operationId: get_kubernetes_cluster
+      security:
+      - HTTPBearer: []
+      - APIKeyHeader: []
+      parameters:
+      - name: cluster_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Cluster Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KubernetesCluster'
+        '401':
+          description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags:
+      - kubernetes
+      summary: Update Kubernetes Cluster
+      description: |-
+        A new api_url, ca_data or token is used from the next request; requests under way end with
+        the previous one. The UID of the cluster stays: another cluster needs a new connection.
+      operationId: update_kubernetes_cluster
+      security:
+      - HTTPBearer: []
+      - APIKeyHeader: []
+      parameters:
+      - name: cluster_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Cluster Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KubernetesClusterUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KubernetesCluster'
+        '401':
+          description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The name is taken
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: A secret is given, but the service has no key to encrypt it with ([DATABASE] secret-key-file)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - kubernetes
+      summary: Delete Kubernetes Cluster
+      operationId: delete_kubernetes_cluster
+      security:
+      - HTTPBearer: []
+      - APIKeyHeader: []
+      parameters:
+      - name: cluster_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Cluster Id
+      responses:
+        '204':
+          description: Successful Response
+        '401':
+          description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A group (one being deleted too) uses it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v2/kubernetes-clusters/{cluster_id}/test:
+    post:
+      tags:
+      - kubernetes
+      summary: Test Kubernetes Cluster
+      description: |-
+        Check the connection now and store the result: /version, the UID of kube-system and the
+        rights of the token (SelfSubjectAccessReview)
+      operationId: test_kubernetes_cluster
+      security:
+      - HTTPBearer: []
+      - APIKeyHeader: []
+      parameters:
+      - name: cluster_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Cluster Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KubernetesClusterTestResult'
+        '401':
+          description: No token, or the engine does not accept it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The user is not allowed to manage autoscaling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'The request is outside the schema (detail: the list of problems), or a value is
+            not allowed (detail: the message)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The engine is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The engine did not answer in time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v2/groups/{group_id}/notifications:
     get:
       tags:
@@ -4619,6 +5006,14 @@ components:
           type: boolean
           title: Kubernetes Node
           default: false
+        kubernetes_cluster_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Kubernetes Cluster Id
+          description: 'With kubernetes_node: the connection (/v2/kubernetes-clusters) of the cluster
+            of the nodes; null: the cluster of [KUBERNETES] of the service'
         termination_notice_seconds:
           type: integer
           maximum: 3600.0
@@ -4750,6 +5145,14 @@ components:
           type: boolean
           title: Kubernetes Node
           default: false
+        kubernetes_cluster_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Kubernetes Cluster Id
+          description: 'With kubernetes_node: the connection (/v2/kubernetes-clusters) of the cluster
+            of the nodes; null: the cluster of [KUBERNETES] of the service'
         termination_notice_seconds:
           type: integer
           maximum: 3600.0
@@ -4941,6 +5344,14 @@ components:
           - type: boolean
           - type: 'null'
           title: Kubernetes Node
+        kubernetes_cluster_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Kubernetes Cluster Id
+          description: 'null: the cluster of [KUBERNETES]; on a group with instances, every node of its
+            instances in service has to be found in the new cluster'
         termination_notice_seconds:
           anyOf:
           - type: integer
@@ -5404,6 +5815,222 @@ components:
           $ref: '#/components/schemas/RefreshPreferences'
       type: object
       title: InstanceRefreshCreate
+    KubernetesCluster:
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          minLength: 1
+          title: Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        api_url:
+          type: string
+          maxLength: 2048
+          title: Api Url
+          description: https://host[:port] of the Kubernetes API, no path
+        ca_data:
+          anyOf:
+          - type: string
+            maxLength: 262144
+          - type: 'null'
+          title: Ca Data
+          description: 'base64 of the PEM CA certificates, as certificate-authority-data of a kubeconfig;
+            null: the CA of the system'
+        id:
+          type: string
+          format: uuid
+          title: Id
+        token_set:
+          type: boolean
+          title: Token Set
+          description: A token is stored
+        token_expires_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Token Expires At
+          description: 'exp of the token (a JWT); null: no expiry or not a JWT'
+        revision:
+          type: integer
+          title: Revision
+          description: Grows when api_url, ca_data or the token change
+        cluster_uid:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster Uid
+          description: UID of the namespace kube-system, remembered at the first connection
+        status:
+          type: string
+          enum:
+          - Pending
+          - Ready
+          - Unreachable
+          - Unauthorized
+          - Forbidden
+          - Mismatch
+          title: Status
+        status_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status Reason
+        kubernetes_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Kubernetes Version
+        checked_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Checked At
+        used_by:
+          items:
+            type: string
+          type: array
+          title: Used By
+          description: Groups of its nodes
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+        updated_at:
+          type: string
+          format: date-time
+          title: Updated At
+      type: object
+      required:
+      - name
+      - api_url
+      - id
+      - token_set
+      - revision
+      - status
+      - created_at
+      - updated_at
+      title: KubernetesCluster
+    KubernetesClusterCreate:
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          minLength: 1
+          title: Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        api_url:
+          type: string
+          maxLength: 2048
+          title: Api Url
+          description: https://host[:port] of the Kubernetes API, no path
+        ca_data:
+          anyOf:
+          - type: string
+            maxLength: 262144
+          - type: 'null'
+          title: Ca Data
+          description: 'base64 of the PEM CA certificates, as certificate-authority-data of a kubeconfig;
+            null: the CA of the system'
+        token:
+          anyOf:
+          - type: string
+            maxLength: 16384
+          - type: 'null'
+          title: Token
+          description: ServiceAccount token; stored encrypted, never read back
+      type: object
+      required:
+      - name
+      - api_url
+      title: KubernetesClusterCreate
+    KubernetesClusterTestResult:
+      properties:
+        status:
+          type: string
+          enum:
+          - Pending
+          - Ready
+          - Unreachable
+          - Unauthorized
+          - Forbidden
+          - Mismatch
+          title: Status
+        status_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status Reason
+        kubernetes_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Kubernetes Version
+        cluster_uid:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster Uid
+        missing_permissions:
+          items:
+            type: string
+          type: array
+          title: Missing Permissions
+      type: object
+      required:
+      - status
+      title: KubernetesClusterTestResult
+    KubernetesClusterUpdate:
+      properties:
+        name:
+          anyOf:
+          - type: string
+            maxLength: 128
+            minLength: 1
+          - type: 'null'
+          title: Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        api_url:
+          anyOf:
+          - type: string
+            maxLength: 2048
+          - type: 'null'
+          title: Api Url
+        ca_data:
+          anyOf:
+          - type: string
+            maxLength: 262144
+          - type: 'null'
+          title: Ca Data
+          description: 'base64 of the PEM CA certificates, as certificate-authority-data of a kubeconfig;
+            null: the CA of the system'
+        token:
+          anyOf:
+          - type: string
+            maxLength: 16384
+          - type: 'null'
+          title: Token
+          description: ServiceAccount token; stored encrypted, never read back
+      type: object
+      title: KubernetesClusterUpdate
+      description: 'The fields given change; token: a new one, '''' removes it (Pending), missing keeps
+        it'
     LaunchTemplate:
       properties:
         id:

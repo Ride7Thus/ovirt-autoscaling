@@ -388,6 +388,10 @@ class AutoScalingGroupBase(BaseModel):
     tags: Tags = Field(default_factory=dict)
     soft_scale_down_enabled: bool = True
     kubernetes_node: bool = False
+    kubernetes_cluster_id: Optional[uuid.UUID] = Field(
+        default=None, description="With kubernetes_node: the connection (/v2/kubernetes-clusters) of the cluster "
+                                  "of the nodes; null: the cluster of [KUBERNETES] of the service"
+    )
     termination_notice_seconds: TerminationNotice = 120
     new_instances_protected_from_scale_in: bool = Field(
         default=False, description="New instances are protected from scale in (they can still be removed via the API)"
@@ -435,6 +439,10 @@ class AutoScalingGroupUpdate(BaseModel):
     tags: Optional[Tags] = None
     soft_scale_down_enabled: Optional[bool] = None
     kubernetes_node: Optional[bool] = None
+    kubernetes_cluster_id: Optional[uuid.UUID] = Field(
+        default=None, description="null: the cluster of [KUBERNETES]; on a group with instances, every node of "
+                                  "its instances in service has to be found in the new cluster"
+    )
     termination_notice_seconds: Optional[TerminationNotice] = None
     new_instances_protected_from_scale_in: Optional[bool] = None
     health_check_type: Optional[HealthCheckType] = None
