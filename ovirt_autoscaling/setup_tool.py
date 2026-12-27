@@ -16,6 +16,7 @@ conf.d/20-metrics.conf; `sso` conf.d/30-auth.conf.
 """
 import argparse
 import asyncio
+import logging
 import os
 import subprocess
 import sys
@@ -264,6 +265,20 @@ def sso_setup(args) -> int:
     return 0
 
 
+def _show_log() -> None:
+    """
+    Warnings, and the steps of the migrations, go to stderr. Without a handler they were lost:
+    alembic puts a NullHandler on its logger, so the warnings of a migration (groups renamed,
+    policies deleted) never reached the last-resort handler of Python.
+    """
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+        root.addHandler(handler)
+    logging.getLogger("alembic.runtime.migration").setLevel(logging.INFO)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ovirt-autoscaling-setup", description=__doc__.split("\n")[1])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -309,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
                          help="also encrypt the encrypted ones again with the first key of the file")
 
     args = parser.parse_args(argv)
+    _show_log()
     from ovirt_autoscaling.db.importer import ImportFailed
     from ovirt_autoscaling.db.setup import ENGINE_DB_CONFIG, SetupError
     from ovirt_autoscaling.secret_box import SecretKeyError
