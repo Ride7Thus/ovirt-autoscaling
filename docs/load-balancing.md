@@ -51,7 +51,8 @@ then the attachment is. `GET .../members` lists the members with their `operatin
 The member of an instance has the address of its VM in the subnet: the controller lists the
 vNICs of the VM in the engine and asks the provider for their ports
 (`/v2.0/ports?device_id=<vNIC id>`: the engine creates the provider port of a vNIC with its id
-as `device_id`). Each member is created, changed and deleted on its own
+as `device_id`). A port with several fixed IPs (ovirt-provider-ovn 1.5.0 and later) gives its
+first address in the subnet, the one the VM gets by DHCP. Each member is created, changed and deleted on its own
 (`POST`, `PUT`, `DELETE` of one member: never the `PUT` of all members of a pool), so pools
 shared with other members are safe. The members of the service have the tags
 `ovirt-autoscaling`, `asg:<group id>` and `instance:<VM id>`; the service only ever touches
@@ -100,11 +101,16 @@ defaults to false): with it, open connections are reset already at step 2.
 
 ### Clients in the VIP subnet
 
-With ovirt-provider-ovn versions that do not have the fix yet, a client in the same subnet as
-the VIP of the load balancer does not reach it (on OVN 24.03, after the DNAT the switch sends the
-packet to the unbound VIP port). Clients in another subnet behind the same router and clients
-through a floating IP on the VIP work. Until the provider is updated, put the VIP in a subnet of
-its own when the clients are in the subnet of the members, e.g. other instances of the groups.
+Since ovirt-provider-ovn 1.4.0 clients in the subnet of the VIP reach the load balancer, also
+the members themselves and other instances of the groups: the VIP port gets the address
+`unknown`, so the router of the subnet answers ARP for the VIP. The VIP subnet needs a router for
+that, as for clients elsewhere. The provider gives `unknown` to the VIP ports of existing load
+balancers when it starts.
+
+With earlier versions a client in the subnet of the VIP does not reach it (on OVN 24.03, after
+the DNAT the switch sends the packet to the unbound VIP port); clients in another subnet behind
+the same router and clients through a floating IP on the VIP work. There, put the VIP in a subnet
+of its own when the clients are in the subnet of the members.
 
 ### Security groups of the members
 
