@@ -67,7 +67,7 @@ class OVirtClient:
             conn = sdk.Connection(
                 url=config.OVIRT_URL,
                 username=config.OVIRT_USERNAME,
-                password=config.OVIRT_PASSWORD,
+                password=config.ovirt_password(),
                 ca_file=config.OVIRT_CA_FILE,
                 insecure=False,
                 timeout=config.OVIRT_REQUEST_TIMEOUT

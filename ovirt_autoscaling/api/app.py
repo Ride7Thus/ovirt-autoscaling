@@ -257,6 +257,7 @@ async def get_info():
         metrics_source=controller.metrics.source.name,
         min_evaluation_period=controller.metrics.source.min_evaluation_period,
         auth_plugin=config.AUTH_PLUGIN,
+        engine_user=config.OVIRT_USERNAME,
         controller={"healthy": health["healthy"], "leader": health["leader"]},
     )
 

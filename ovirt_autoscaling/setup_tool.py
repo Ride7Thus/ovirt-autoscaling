@@ -8,11 +8,12 @@
     ovirt-autoscaling-setup metrics --dwh              cpu / ram of the VMs from oVirt DWH
     ovirt-autoscaling-setup metrics --prometheus URL   cpu / ram from Prometheus (libvirt exporter)
     ovirt-autoscaling-setup sso                        register the SSO client of the API (engine host)
-    ovirt-autoscaling-setup secrets key                create the key of the secrets in the database
+    ovirt-autoscaling-setup engine-user [--rotate]     an engine user of its own (engine host)
+    ovirt-autoscaling-setup secrets key               create the key of the secrets in the database
     ovirt-autoscaling-setup secrets encrypt [--rotate] encrypt them now (with the first key)
 
 `db setup` writes conf.d/10-database.conf and applies the migrations; `metrics` writes
-conf.d/20-metrics.conf; `sso` conf.d/30-auth.conf.
+conf.d/20-metrics.conf; `sso` conf.d/30-auth.conf; `engine-user` conf.d/40-ovirt.conf and engine.secret.
 """
 import argparse
 import asyncio
@@ -265,6 +266,87 @@ def sso_setup(args) -> int:
     return 0
 
 
+def _admin_password(args) -> str:
+    import getpass
+
+    if args.admin_password_file:
+        from ovirt_autoscaling import host
+
+        lines = host.path(args.admin_password_file).read_text(encoding="utf-8").splitlines()
+        return lines[0].strip() if lines else ""
+    if sys.stdin.isatty():
+        return getpass.getpass(f"Password of {args.admin_user}: ")
+    return sys.stdin.readline().strip()
+
+
+def engine_user_setup(args) -> int:
+    import ovirtsdk4 as sdk
+
+    from ovirt_autoscaling import engine_user as eu
+    from ovirt_autoscaling import host
+
+    url = args.engine_url or config.OVIRT_URL
+    if not url:
+        raise eu.EngineUserError("[OVIRT] url is not set (ovirt-autoscaling-prepare writes it when the service "
+                                 "starts): give --engine-url https://<engine>/ovirt-engine/api")
+    ca_file = args.ca_file or config.OVIRT_CA_FILE or str(host.path(ENGINE_CA))
+    secret = config.CONF_DIR / eu.SECRET_NAME
+
+    # the administrator is checked before anything changes
+    connection = eu.connect(url, args.admin_user, _admin_password(args), ca_file)
+    try:
+        password = None
+        if not eu.aaa_user_exists():
+            eu.aaa_add_user()
+            print(f"Added the user {eu.USER} to the profile {eu.PROFILE}")
+            password = eu.new_password()
+        elif args.rotate or not secret.exists():
+            password = eu.new_password()
+        if password:
+            # the new password is on disk before the user gets it, and in place right after
+            pending = secret.with_name(secret.name + ".new")
+            eu.write_secret(pending, password)
+            try:
+                valid_to = eu.aaa_set_password(password)
+            except eu.EngineUserError:
+                pending.unlink(missing_ok=True)
+                raise
+            os.replace(pending, secret)
+            print(f"Set a new password of {eu.PRINCIPAL}, valid until {valid_to:%Y-%m-%d} "
+                  f"(--rotate sets another); wrote {secret}")
+        else:
+            print(f"{eu.PRINCIPAL} keeps its password ({secret}); --rotate sets a new one")
+        try:
+            changes = eu.configure_engine(connection)
+        except sdk.Error as e:
+            raise eu.EngineUserError(f"The engine refused: {e}") from None
+    finally:
+        connection.close()
+
+    if changes.user_added:
+        print(f"Added {eu.PRINCIPAL} to the engine")
+    if changes.role_added:
+        print(f"Added the role {eu.ROLE} ({len(eu.PERMITS)} permits)")
+    if changes.permits_added or changes.permits_removed:
+        print(f"Role {eu.ROLE}: added {', '.join(changes.permits_added) or 'no permits'}; "
+              f"removed {', '.join(changes.permits_removed) or 'none'}")
+    if changes.permission_added:
+        print(f"Gave {eu.PRINCIPAL} the role {eu.ROLE} on the system")
+
+    written = eu.write_conf(config.CONF_DIR, secret)
+    if written["backup"]:
+        print(f"Kept the former {written['path'].name} as {written['backup']}")
+    print(f"Wrote {written['path']}")
+    if written["provider_account"]:
+        print(f"ovirt-provider-ovn is still asked as {written['provider_account']} ([LOAD_BALANCING] in "
+              f"{written['path'].name}): only the provider's admin may change OVN, see the README")
+    for other in eu.other_password_settings(config.CONF_DIR, written["path"]):
+        print(f"Warning: {other} sets [OVIRT] password too, which conflicts with password-file: remove it",
+              file=sys.stderr)
+    print("Restart ovirt-autoscaling to use it")
+    return 0
+
+
 def _show_log() -> None:
     """
     Warnings, and the steps of the migrations, go to stderr. Without a handler they were lost:
@@ -316,6 +398,15 @@ def main(argv: list[str] | None = None) -> int:
     sso.add_argument("--callback-prefix-url", help="default https://<host of [OVIRT] url>/ovirt-autoscaling-api/")
     sso.add_argument("--force", action="store_true", help="register again with a new secret")
 
+    user = commands.add_parser("engine-user", help="an engine user of the service's own, "
+                               "ovirt-autoscaling@internal with the role AutoscalingService (on the engine host)")
+    user.add_argument("--admin-user", default="admin@internal", help="the administrator who creates it")
+    user.add_argument("--admin-password-file", help="first line: the administrator's password "
+                      "(default: asked for, or read from stdin)")
+    user.add_argument("--engine-url", help="default [OVIRT] url")
+    user.add_argument("--ca-file", help=f"default [OVIRT] ca-file, else {ENGINE_CA}")
+    user.add_argument("--rotate", action="store_true", help="give the user a new password")
+
     secrets = commands.add_parser("secrets", help="the key of the secrets stored in the database") \
         .add_subparsers(dest="secrets_command", required=True)
     secrets.add_parser("key", help="create the key file ([DATABASE] secret-key-file) if it does not exist")
@@ -327,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     _show_log()
     from ovirt_autoscaling.db.importer import ImportFailed
     from ovirt_autoscaling.db.setup import ENGINE_DB_CONFIG, SetupError
+    from ovirt_autoscaling.engine_user import EngineUserError
     from ovirt_autoscaling.secret_box import SecretKeyError
 
     try:
@@ -336,6 +428,8 @@ def main(argv: list[str] | None = None) -> int:
             return metrics_setup(args)
         if args.command == "sso":
             return sso_setup(args)
+        if args.command == "engine-user":
+            return engine_user_setup(args)
         if args.db_command == "setup" and args.engine:
             args.engine_config = args.engine_config or str(ENGINE_DB_CONFIG)
             return db_setup_engine(args)
@@ -348,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
         migrate.migrate()
         _encrypt_secrets()
         return 0
-    except (SetupError, ImportFailed, SecretKeyError, ValueError) as e:
+    except (SetupError, ImportFailed, SecretKeyError, EngineUserError, ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 

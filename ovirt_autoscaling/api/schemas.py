@@ -431,6 +431,9 @@ class Info(BaseModel):
     metrics_source: Literal["prometheus", "dwh"]
     min_evaluation_period: int = Field(description="Minutes a cpu / ram policy has to cover at least")
     auth_plugin: str
+    engine_user: Optional[str] = Field(
+        description="The engine user the service works as ([OVIRT] username); "
+                    "`ovirt-autoscaling-setup engine-user` makes one of its own")
     controller: ControllerInfo
 
 

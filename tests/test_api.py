@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import httpx
 
+from ovirt_autoscaling import config
 from ovirt_autoscaling.api import app as main
 from ovirt_autoscaling.db import crud
 from ovirt_autoscaling.db.database import get_db
@@ -403,6 +404,7 @@ def test_health_metrics_and_info():
 
         info = (await client.get("/info")).json()
         assert info["metrics_source"] == "prometheus" and info["auth_plugin"] == "role"
+        assert info["engine_user"] == config.OVIRT_USERNAME
         assert info["controller"] == {"healthy": False, "leader": False}
 
     api(scenario)

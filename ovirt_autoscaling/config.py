@@ -92,6 +92,9 @@ def _options() -> dict[str, Option]:
         "OVIRT_URL": o("OVIRT", "url", None),
         "OVIRT_USERNAME": o("OVIRT", "username", None),
         "OVIRT_PASSWORD": o("OVIRT", "password", None),
+        # The password as the first line of a file instead (written by `ovirt-autoscaling-setup
+        # engine-user`); give password or password-file, not both
+        "OVIRT_PASSWORD_FILE": o("OVIRT", "password-file", None),
         "OVIRT_CA_FILE": o("OVIRT", "ca-file", None),
         "OVIRT_VM_READY_TIMEOUT": o("OVIRT", "vm-ready-timeout", 1800, int),
         "OVIRT_VM_READY_INTERVAL": o("OVIRT", "vm-ready-interval", 5, int),
@@ -256,12 +259,42 @@ def lb_settings() -> dict:
     return {
         "keystone_url": keystone.rstrip("/") if keystone else None,
         "username": values["LB_USERNAME"] if own else values["OVIRT_USERNAME"],
-        "password": values["LB_PASSWORD"] if own else values["OVIRT_PASSWORD"],
+        "password": values["LB_PASSWORD"] if own else ovirt_password(),
         "ca_file": values["LB_CA_FILE"] or values["OVIRT_CA_FILE"],
     }
 
 
+def _password_problem() -> str | None:
+    values = globals()
+    if values["OVIRT_PASSWORD"] and values["OVIRT_PASSWORD_FILE"]:
+        return "[OVIRT] password and password-file are both set: keep one"
+    if values["OVIRT_PASSWORD_FILE"]:
+        try:
+            lines = Path(values["OVIRT_PASSWORD_FILE"]).read_text(encoding="utf-8").splitlines()
+        except OSError as e:
+            return f"[OVIRT] password-file cannot be read: {e.strerror} ({values['OVIRT_PASSWORD_FILE']})"
+        if not lines or not lines[0].strip():
+            return f"[OVIRT] password-file is empty ({values['OVIRT_PASSWORD_FILE']})"
+    return None
+
+
+def ovirt_password() -> str | None:
+    """[OVIRT] password, or the first line of [OVIRT] password-file; None while misconfigured"""
+    values = globals()
+    if _password_problem():
+        return None
+    if values["OVIRT_PASSWORD_FILE"]:
+        return Path(values["OVIRT_PASSWORD_FILE"]).read_text(encoding="utf-8").splitlines()[0].strip()
+    return values["OVIRT_PASSWORD"]
+
+
 def missing_required() -> list[str]:
     """Options without which the controller cannot talk to oVirt"""
-    required = ("OVIRT_URL", "OVIRT_USERNAME", "OVIRT_PASSWORD", "OVIRT_CA_FILE")
-    return [f"[{OPTIONS[name].section}] {OPTIONS[name].key}" for name in required if not globals()[name]]
+    required = ("OVIRT_URL", "OVIRT_USERNAME", "OVIRT_CA_FILE")
+    missing = [f"[{OPTIONS[name].section}] {OPTIONS[name].key}" for name in required if not globals()[name]]
+    problem = _password_problem()
+    if problem:
+        missing.append(problem)
+    elif not ovirt_password():
+        missing.append("[OVIRT] password (or password-file)")
+    return missing

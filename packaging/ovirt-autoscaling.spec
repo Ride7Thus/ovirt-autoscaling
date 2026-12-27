@@ -269,6 +269,9 @@ fi
 - Group names are unique (409); the migration renames groups that share one
 - Secrets of notification targets in the database are encrypted with the key
   in /etc/ovirt-autoscaling/secret.key
+- ovirt-autoscaling-setup engine-user: an engine user of the service's own,
+  ovirt-autoscaling@internal with the role AutoscalingService; [OVIRT]
+  password-file; GET /v2/info names the engine user
 
 * Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
 - 2.0.0: API v2 with the SSO of the engine; SQLite, MariaDB and PostgreSQL
