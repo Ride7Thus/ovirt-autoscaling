@@ -259,9 +259,12 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
-* Sat Dec 26 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
-- ovirt-ovn-metadata-agent-autoscaling: the metadata of instances for
-  ovirt-ovn-metadata-agent on the hypervisors
-* Fri Dec 25 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
+* Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
+- 2.0.0: API v2 with the SSO of the engine; SQLite, MariaDB and PostgreSQL
+  (a schema in the engine database); metrics from Prometheus or ovirt-dwh;
+  launch templates, lifecycle hooks and notifications, termination notice,
+  load balancers of ovirt-provider-ovn, instance refresh, instance metadata
 - Packages: the service from a venv, -podman, -docker and -image; -common with
   the configuration, ovirt-autoscaling-setup, the prepare unit and Apache
+- ovirt-ovn-metadata-agent-autoscaling: the metadata of instances for
+  ovirt-ovn-metadata-agent on the hypervisors

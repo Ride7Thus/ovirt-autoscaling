@@ -366,7 +366,23 @@ make image-tar rpm PLATFORM=linux/amd64      # dist/rpmbuild/RPMS: the RPMs for 
 
 The RPMs are built on CentOS Stream 9: `ovirt-autoscaling` (arch) gets a venv built from the
 wheels of `requirements.txt`, and the rest are noarch. CI (`.github/workflows/ci.yml`) runs the
-tests on PostgreSQL, MariaDB and SQLite and builds the RPMs and the image.
+tests on PostgreSQL, MariaDB and SQLite and builds the RPMs and the image; for a tag it
+creates the GitHub release with the RPMs (x86_64, el9) and `SHA256SUMS`.
+
+Releases: [GitHub releases](https://github.com/Ride7Thus/ovirt-autoscaling/releases), rules in
+[Maintainers.md](Maintainers.md). `.github/workflows/image.yml` publishes the image to
+`ghcr.io/ride7thus/ovirt-autoscaling` (linux/amd64 and linux/arm64):
+
+| Tag | Image |
+|---|---|
+| `<version>`, for example `2.0.0` | the release `<version>` |
+| `<major>.<minor>`, for example `2.0` | the latest release of that line |
+| `latest` | the latest release |
+| `master`, `sha-<commit>` | the current `master`, not a release |
+
+The units use the local name `ovirt-autoscaling:<version>`: `podman pull
+ghcr.io/ride7thus/ovirt-autoscaling:<version>` and `podman tag` it with that name (docker: the
+same).
 
 ### Database
 
