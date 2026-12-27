@@ -36,6 +36,7 @@ from ovirt_autoscaling.api.schemas import (
     GroupNotification,
     GroupNotificationPut,
     GroupUpdate,
+    GroupVnicProfile,
     Info,
     Instance,
     InstanceHealth,
@@ -73,7 +74,7 @@ from ovirt_autoscaling.api.schemas import (
 from ovirt_autoscaling.auth import AuthError, Forbidden, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator, make_reader_plugin
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud, lb_crud, metadata_crud, refresh_crud
+from ovirt_autoscaling.db import crud, lb_crud, metadata_crud, network_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
@@ -88,6 +89,7 @@ from ovirt_autoscaling.db.schemas import (
 )
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
+from ovirt_autoscaling.networks import owner, profile_name
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
 from ovirt_autoscaling.secret_box import SecretKeyError, encrypt_stored_at_start
 
@@ -298,17 +300,72 @@ async def check_launch(db: AsyncSession, template_id: uuid.UUID, ref: str, namin
         raise unprocessable(str(e))
 
 
+async def check_networks(db: AsyncSession, interfaces: list, template_id, ref: str, group_name: str,
+                         group_id=None) -> None:
+    """
+    The networks of the NICs of a group (network_interfaces) are attached to the cluster its
+    VMs are launched in; security groups need an external network with port security at
+    ovirt-provider-ovn, which has them; the name asg-<group>-<nic> is free on the network
+    (or the group's own profile has it). 422, 409 for a taken name, 502 / 504 when the engine
+    or the provider cannot be asked.
+    """
+    if not interfaces:
+        return
+    template = await crud.get_launch_template(db, template_id)
+    version = await crud.get_launch_template_version(db, template_id, crud.version_number(template, ref))
+    await db.commit()  # do not hold the connection during the engine calls
+    cluster_id = version.cluster_id or (await engine_check(controller.ovirt.get_template_specs(
+        version.template_id)))["cluster_id"]
+    client = controller.lb.client
+    for interface in interfaces:
+        nic = interface["nic"]
+        info = await engine_check(controller.ovirt.network_info(interface["network_id"], cluster_id))
+        if info is None:
+            raise unprocessable(f"{nic}: network {interface['network_id']} does not exist")
+        if not info["attached"]:
+            raise unprocessable(f"{nic}: network {info['name']} is not attached to the cluster {cluster_id} "
+                                f"the VMs are launched in")
+        name = profile_name(group_name, group_id, nic)
+        taken = await engine_check(controller.ovirt.find_vnic_profile(interface["network_id"], name))
+        if taken is not None and (group_id is None or taken["description"] != owner(group_id)):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail=f"{nic}: network {info['name']} has a vNIC profile {name} that is not the "
+                                       f"group's: rename it, or the group")
+        groups = interface.get("security_group_ids")
+        if not groups:
+            continue
+        if not info["external"]:
+            raise unprocessable(f"{nic}: security groups need an external network of ovirt-provider-ovn, "
+                                f"{info['name']} is not")
+        if not client.configured:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                                detail="Security groups need ovirt-provider-ovn: see [LOAD_BALANCING]")
+        networks = await provider(client.networks_named(info["name"]))
+        if len(networks) != 1:
+            raise unprocessable(f"{nic}: ovirt-provider-ovn has {len(networks)} networks named {info['name']}, "
+                                f"one is needed to check the security groups")
+        if not networks[0].get("port_security_enabled"):
+            raise unprocessable(f"{nic}: network {info['name']} has no port security at ovirt-provider-ovn: "
+                                f"security groups do not apply on it")
+        for security_group_id in groups:
+            await provider(client.get_security_group(security_group_id), f"Security group {security_group_id}")
+
+
 @v2.get("/groups", response_model=list[Group], tags=["groups"])
 async def list_groups(db: AsyncSession = Depends(get_session)):
     return await crud.list_autoscaling_groups(db)
 
 
 @v2.post("/groups", response_model=Group, status_code=status.HTTP_201_CREATED, tags=["groups"],
-         responses={409: error("An autoscaling group has the name (also one being deleted)")})
+         responses={409: error("An autoscaling group has the name (also one being deleted), or a vNIC profile "
+                               "of its name is on a network of the group"),
+                    502: error("The engine or ovirt-provider-ovn could not be asked")})
 async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_session)):
     """The name is unique: a repeated request gets 409 instead of making a second group"""
     await check_profile(db, payload.cluster_configuration_profile_id)
     await check_launch(db, payload.launch_template_id, payload.launch_template_version, payload.naming_template)
+    await check_networks(db, payload.model_dump(mode="json")["network_interfaces"], payload.launch_template_id,
+                         payload.launch_template_version, payload.name)
     try:
         return await crud.create_autoscaling_group(db, payload.model_dump())
     except Conflict as e:
@@ -349,10 +406,35 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
             data.get("launch_template_version", current.launch_template_version),
             data.get("naming_template", current.naming_template),
         )
+    if data.keys() & {"network_interfaces", "name", "launch_template_id", "launch_template_version"}:
+        interfaces = (payload.model_dump(mode="json")["network_interfaces"] if "network_interfaces" in data
+                      else current.network_interfaces)
+        await check_networks(db, interfaces or [], data.get("launch_template_id", current.launch_template_id),
+                             data.get("launch_template_version", current.launch_template_version),
+                             data.get("name", current.name), group_id)
     try:
         return await crud.update_autoscaling_group(db, group_id, data)
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+
+
+@v2.get("/groups/{group_id}/vnic-profiles", response_model=list[GroupVnicProfile], tags=["groups"],
+        responses=NOT_FOUND)
+async def list_group_vnic_profiles(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    The vNIC profiles the service keeps for the NICs of the group (network_interfaces): the
+    current ones, and those of a former network or NIC still used by VMs
+    """
+    group = await crud.get_autoscaling_group(db, group_id, with_instances=True)
+    if group is None:
+        raise not_found("Group")
+    counts: dict[str, int] = {}
+    for inst in group.instances:
+        for profile_id in (inst.vnic_profile_ids or {}).values():
+            counts[str(profile_id)] = counts.get(str(profile_id), 0) + 1
+    return [GroupVnicProfile.model_validate(row).model_copy(
+                update={"instances": counts.get(str(row.vnic_profile_id), 0)})
+            for row in await network_crud.group_profiles(db, group_id)]
 
 
 @v2.delete("/groups/{group_id}", response_model=Group, status_code=status.HTTP_202_ACCEPTED, tags=["groups"],

@@ -81,7 +81,8 @@ async def make_launch_template(db, name=None, **data):
 async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners",
                      vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default",
-                     notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None):
+                     notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None,
+                     network_interfaces=None):
     """
     notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120);
     maintenance: (min_healthy_percentage, max_healthy_percentage) or None
@@ -107,6 +108,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "health_check_grace_period": grace,
         "instance_maintenance_policy": None if maintenance is None else {
             "min_healthy_percentage": maintenance[0], "max_healthy_percentage": maintenance[1]},
+        "network_interfaces": network_interfaces or [],
     })
 
 
@@ -245,6 +247,69 @@ class FakeOVirt:
 
     networks = ("ovn-web",)
 
+    # ---- networks and vNIC profiles (networks.py) ----
+
+    NET_WEB = "0e1d2c3b-0000-4000-8000-0000000000a1"     # external, attached, port security at the provider
+    NET_DB = "0e1d2c3b-0000-4000-8000-0000000000a2"      # external, attached
+    NET_MGMT = "0e1d2c3b-0000-4000-8000-0000000000a3"    # not external
+    NET_OTHER = "0e1d2c3b-0000-4000-8000-0000000000a4"   # not attached to the cluster
+
+    def engine_networks(self) -> dict:
+        nets = getattr(self, "_engine_networks", None)
+        if nets is None:
+            nets = self._engine_networks = {
+                self.NET_WEB: {"id": self.NET_WEB, "name": "ovn-web", "external": True, "attached": True},
+                self.NET_DB: {"id": self.NET_DB, "name": "ovn-db", "external": True, "attached": True},
+                self.NET_MGMT: {"id": self.NET_MGMT, "name": "ovirtmgmt", "external": False, "attached": True},
+                self.NET_OTHER: {"id": self.NET_OTHER, "name": "ovn-far", "external": True, "attached": False},
+            }
+        return nets
+
+    def vnic_profiles(self) -> dict:
+        """profile id -> {id, name, description, network_id, security_groups}"""
+        if not hasattr(self, "_profiles"):
+            self._profiles = {}
+            self.profiles_in_use: set[str] = set()   # the engine refuses to remove these
+            self.profile_calls: list[tuple] = []
+        return self._profiles
+
+    async def network_info(self, network_id, cluster_id):
+        return self.engine_networks().get(str(network_id))
+
+    async def get_vnic_profile(self, profile_id):
+        profile = self.vnic_profiles().get(str(profile_id))
+        return dict(profile) if profile else None
+
+    async def find_vnic_profile(self, network_id, name):
+        return next((dict(p) for p in self.vnic_profiles().values()
+                     if p["network_id"] == str(network_id) and p["name"] == name), None)
+
+    async def add_vnic_profile(self, network_id, name, description, security_groups):
+        profile_id = str(uuid.uuid4())
+        self.vnic_profiles()[profile_id] = {"id": profile_id, "name": name, "description": description,
+                                            "network_id": str(network_id), "security_groups": security_groups}
+        self.profile_calls.append(("add", name, security_groups))
+        return profile_id
+
+    async def update_vnic_profile(self, profile_id, name, description, security_groups):
+        self.vnic_profiles()[str(profile_id)].update(name=name, description=description,
+                                                     security_groups=security_groups)
+        self.profile_calls.append(("update", name, security_groups))
+
+    async def remove_vnic_profile(self, profile_id):
+        import ovirtsdk4 as sdk
+
+        self.vnic_profiles()
+        if str(profile_id) in self.profiles_in_use:
+            raise sdk.Error("Cannot remove VM network interface profile. It is in use by 1 VM")
+        removed = self._profiles.pop(str(profile_id), None)
+        self.profile_calls.append(("remove", removed["name"] if removed else profile_id, None))
+
+    async def get_vm_nics(self, ovirt_id):
+        if str(ovirt_id) not in self.vms:
+            raise VmNotFound(ovirt_id)
+        return {"nic1": f"nic-{ovirt_id}"}
+
     def forget(self, ovirt_id):
         pass
 
@@ -360,7 +425,41 @@ class FakeProvider:
         if vm_id in self.no_port:
             return []
         return [{"id": f"port-{vm_id}", "device_id": device_id,
+                 "security_groups": list(self.port_groups.get(f"port-{vm_id}", [self.SG_DEFAULT])),
                  "fixed_ips": [{"subnet_id": self.SUBNET, "ip_address": self.address_of(vm_id)}]}]
+
+    # ---- security groups (networks.py) ----
+
+    SG_WEB = "5ec0c0de-0000-4000-8000-000000000001"
+    SG_SSH = "5ec0c0de-0000-4000-8000-000000000002"
+    SG_DEFAULT = "5ec0c0de-0000-4000-8000-0000000000df"
+    # the networks of the provider by name: port security on, but on ovn-nosec
+    network_names = {"ovn-web": True, "ovn-db": True, "ovn-nosec": False}
+
+    @property
+    def port_groups(self) -> dict:
+        """port id -> its security groups"""
+        if not hasattr(self, "_port_groups"):
+            self._port_groups = {}
+        return self._port_groups
+
+    async def networks_named(self, name):
+        self._check()
+        if name not in self.network_names:
+            return []
+        return [{"id": f"net-{name}", "name": name, "port_security_enabled": self.network_names[name]}]
+
+    async def get_security_group(self, security_group_id):
+        self._check()
+        if str(security_group_id) not in (self.SG_WEB, self.SG_SSH, self.SG_DEFAULT):
+            raise self._missing(f"Security group {security_group_id}")
+        return {"id": str(security_group_id)}
+
+    async def set_port_security_groups(self, port_id, security_group_ids):
+        self._check()
+        self.port_groups[port_id] = list(security_group_ids)
+        self.calls.append(("security_groups", port_id, ",".join(security_group_ids)))
+        return {"id": port_id, "security_groups": list(security_group_ids)}
 
     async def close(self):
         pass

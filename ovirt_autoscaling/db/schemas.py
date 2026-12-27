@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # cpu / ram come from the metrics source (Prometheus or DWH)
 MetricName = Literal["cpu", "ram"]
@@ -375,6 +375,30 @@ class ScalingRuleResponse(ScalingRuleBase):
     autoscaling_group_id: uuid.UUID
 
 
+class NetworkInterface(BaseModel):
+    """A NIC of the VMs of a group on a network of the group, like the subnets and security groups in AWS"""
+    nic: str = Field(min_length=1, max_length=50, description="NIC name of the template or launch template "
+                                                              "version, e.g. nic1")
+    network_id: uuid.UUID = Field(description="An engine network of the cluster the VMs are launched in")
+    security_group_ids: Optional[list[uuid.UUID]] = Field(
+        default=None, min_length=1,
+        description="Security groups of ovirt-provider-ovn for the ports of the NIC (an external network with "
+                    "port security); null: the default of the provider",
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.security_group_ids is not None and len(set(self.security_group_ids)) != len(self.security_group_ids):
+            raise ValueError("security_group_ids: every security group may be given once")
+        return self
+
+
+def check_network_interfaces(interfaces: list | None) -> None:
+    nics = [interface.nic for interface in interfaces or []]
+    if len(set(nics)) != len(nics):
+        raise ValueError("network_interfaces: every NIC may be given once")
+
+
 class AutoScalingGroupBase(BaseModel):
     name: str
     launch_template_id: uuid.UUID
@@ -402,6 +426,13 @@ class AutoScalingGroupBase(BaseModel):
         default=None, description="null: an unhealthy instance is terminated first, all at once"
     )
     max_instance_lifetime: Optional[InstanceLifetime] = None
+    network_interfaces: list[NetworkInterface] = Field(
+        default_factory=list,
+        description="The service makes a vNIC profile asg-<group>-<nic> per NIC on its network, with its security "
+                    "groups, and new VMs get it instead of the vNIC profile of the launch template. Security "
+                    "groups changed here apply to the running VMs at once; VMs on a former network are replaced "
+                    "by an instance refresh",
+    )
 
 
 class AutoScalingGroupCreate(AutoScalingGroupBase):
@@ -417,6 +448,7 @@ class AutoScalingGroupCreate(AutoScalingGroupBase):
         check_min_max(self.min_size, self.max_size)
         check_termination_notice(self.termination_notice_seconds)
         check_instance_lifetime(self.max_instance_lifetime)
+        check_network_interfaces(self.network_interfaces)
         self.max_instance_lifetime = self.max_instance_lifetime or None
         return self
 
@@ -441,17 +473,26 @@ class AutoScalingGroupUpdate(BaseModel):
         default=None, description="null removes the policy"
     )
     max_instance_lifetime: Optional[InstanceLifetime] = Field(default=None, description="0 or null: no limit")
+    network_interfaces: Optional[list[NetworkInterface]] = Field(
+        default=None, description="All of them ([]: none; the vNIC profiles of the launch template again)"
+    )
 
     @model_validator(mode="after")
     def _check_sizes(self):
         check_min_max(self.min_size, self.max_size)
         check_termination_notice(self.termination_notice_seconds)
         check_instance_lifetime(self.max_instance_lifetime)
+        check_network_interfaces(self.network_interfaces)
         return self
 
 
 class AutoScalingGroupResponse(AutoScalingGroupBase):
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("network_interfaces", mode="before")
+    @classmethod
+    def _none_as_empty(cls, value):
+        return value or []
 
     id: uuid.UUID
     marked_for_deletion: bool = False
@@ -483,6 +524,7 @@ class InstanceBase(BaseModel):
 class InstanceCreate(InstanceBase):
     instance_token: Optional[str] = None
     replacement_of: Optional[uuid.UUID] = None
+    vnic_profile_ids: Optional[dict[str, str]] = None
 
 
 class InstanceUpdate(BaseModel):
@@ -514,6 +556,10 @@ class InstanceResponse(InstanceBase):
     rebalance_recommended_at: Optional[datetime] = Field(
         default=None, description="Since when the instance is scheduled to be replaced (instance refresh, "
                                   "maximum instance lifetime)"
+    )
+    vnic_profile_ids: Optional[dict[str, uuid.UUID]] = Field(
+        default=None, description="NIC name -> the vNIC profile of the group it was launched with (null: the group "
+                                  "named no NICs); a profile no longer current means a former network"
     )
     created_at: datetime
     updated_at: datetime

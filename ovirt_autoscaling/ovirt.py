@@ -23,6 +23,9 @@ TRANSITIONAL_STATES = {
     'image_locked'
 }
 STARTABLE_STATES = {'down', 'paused', 'suspended'}
+# The custom property of vNIC profiles the engine gives the ports of external networks as their
+# security groups (BaseNetworkProviderProxy): comma separated ids
+SECURITY_GROUPS_PROPERTY = "SecurityGroups"
 BROKEN_STATES = {'unknown', 'unassigned'}
 
 
@@ -452,6 +455,106 @@ class OVirtClient:
             return await self._run(read)
         except sdk.NotFoundError:
             raise VmNotFound(ovirt_id)
+
+    async def get_vm_nics(self, ovirt_id: str) -> dict[str, str]:
+        """NIC name -> vNIC id of the VM; raises VmNotFound"""
+        def read(conn):
+            return {nic.name: nic.id for nic in self._vm_service(conn, str(ovirt_id)).nics_service().list()}
+
+        try:
+            return await self._run(read)
+        except sdk.NotFoundError:
+            raise VmNotFound(ovirt_id)
+
+    # ---- networks and vNIC profiles (networks.py) ----
+
+    async def network_info(self, network_id, cluster_id) -> dict | None:
+        """
+        name, external (on an external provider) and attached (to the cluster) of an engine
+        network; None when it does not exist
+        """
+        def read(conn):
+            system = conn.system_service()
+            try:
+                network = system.networks_service().network_service(str(network_id)).get()
+            except sdk.NotFoundError:
+                return None
+            attached = any(n.id == network.id for n in
+                           system.clusters_service().cluster_service(str(cluster_id)).networks_service().list())
+            return {"id": network.id, "name": network.name, "external": network.external_provider is not None,
+                    "attached": attached}
+
+        return await self._run(read)
+
+    async def template_nic_names(self, template_id) -> set[str]:
+        def read(conn):
+            template = conn.system_service().templates_service().template_service(str(template_id))
+            return {nic.name for nic in template.nics_service().list()}
+
+        return await self._run(read)
+
+    @staticmethod
+    def _profile_dict(profile) -> dict:
+        properties = {p.name: p.value for p in profile.custom_properties or []}
+        return {"id": profile.id, "name": profile.name, "description": profile.description or "",
+                "network_id": profile.network.id if profile.network is not None else None,
+                "security_groups": properties.get(SECURITY_GROUPS_PROPERTY)}
+
+    async def get_vnic_profile(self, profile_id) -> dict | None:
+        """id, name, description, network_id and the SecurityGroups property; None when it is gone"""
+        def read(conn):
+            try:
+                return self._profile_dict(
+                    conn.system_service().vnic_profiles_service().profile_service(str(profile_id)).get())
+            except sdk.NotFoundError:
+                return None
+
+        return await self._run(read)
+
+    async def find_vnic_profile(self, network_id, name: str) -> dict | None:
+        """The vNIC profile of the network with the name (names are unique per network)"""
+        def read(conn):
+            network = conn.system_service().networks_service().network_service(str(network_id))
+            for profile in network.vnic_profiles_service().list():
+                if profile.name == name:
+                    return self._profile_dict(profile)
+            return None
+
+        return await self._run(read)
+
+    @staticmethod
+    def _profile_type(name: str, description: str, security_groups: str | None, network_id=None):
+        # without the property the provider gives the port its default security group
+        properties = ([types.CustomProperty(name=SECURITY_GROUPS_PROPERTY, value=security_groups)]
+                      if security_groups is not None else [])
+        return types.VnicProfile(name=name, description=description, custom_properties=properties,
+                                 network=types.Network(id=str(network_id)) if network_id else None)
+
+    async def add_vnic_profile(self, network_id, name: str, description: str, security_groups: str | None) -> str:
+        def add(conn):
+            profile = self._profile_type(name, description, security_groups, network_id)
+            return conn.system_service().vnic_profiles_service().add(profile).id
+
+        # not retried blindly: the first request may have made it (the caller finds it by name)
+        return await self._run(add, retry=False)
+
+    async def update_vnic_profile(self, profile_id, name: str, description: str, security_groups: str | None):
+        """The engine lets a profile in use change its name, description and custom properties"""
+        def update(conn):
+            service = conn.system_service().vnic_profiles_service().profile_service(str(profile_id))
+            service.update(self._profile_type(name, description, security_groups))
+
+        await self._run(update)
+
+    async def remove_vnic_profile(self, profile_id) -> None:
+        """Gone already is fine; a profile VMs still use is refused (sdk.Error)"""
+        def remove(conn):
+            try:
+                conn.system_service().vnic_profiles_service().profile_service(str(profile_id)).remove()
+            except sdk.NotFoundError:
+                pass
+
+        await self._run(remove)
 
     async def nic_networks(self, template_id, vnic_profiles: list[dict]) -> list[str]:
         """

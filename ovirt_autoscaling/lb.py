@@ -1,6 +1,6 @@
 """
-Client of the load balancers of ovirt-provider-ovn: the Octavia v2 API (pools, members) and
-the networking API (ports, subnets, networks), found in the catalog of its Keystone v2.0.
+Client of ovirt-provider-ovn: the Octavia v2 API (pools, members) and the networking API
+(ports, subnets, networks, security groups), found in the catalog of its Keystone v2.0.
 
 The provider takes an engine user and password at POST /v2.0/tokens and answers an engine SSO
 token with the service catalog. Requests with an expired token answer 401: the client then
@@ -226,6 +226,17 @@ class ProviderClient:
 
     async def get_network(self, network_id) -> dict:
         return (await self._call("GET", "network", f"/networks/{network_id}"))["network"]
+
+    async def networks_named(self, name: str) -> list[dict]:
+        """The engine names an external network after the network of the provider it imported"""
+        return (await self._call("GET", "network", "/networks", params={"name": name}))["networks"]
+
+    async def get_security_group(self, security_group_id) -> dict:
+        return (await self._call("GET", "network", f"/security-groups/{security_group_id}"))["security_group"]
+
+    async def set_port_security_groups(self, port_id, security_group_ids: list[str]) -> dict:
+        return (await self._call("PUT", "network", f"/ports/{port_id}",
+                                 {"port": {"security_groups": list(security_group_ids)}}))["port"]
 
 
 def _message(text: str) -> str:

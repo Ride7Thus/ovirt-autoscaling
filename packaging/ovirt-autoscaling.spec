@@ -272,6 +272,10 @@ fi
 - ovirt-autoscaling-setup engine-user: an engine user of the service's own,
   ovirt-autoscaling@internal with the role AutoscalingService; [OVIRT]
   password-file; GET /v2/info names the engine user
+- Networks of groups (network_interfaces): a vNIC profile asg-<group>-<nic> of
+  the service per NIC with the security groups of ovirt-provider-ovn; changed
+  security groups apply to the running VMs at once, VMs on a former network
+  are replaced by an instance refresh; GET /v2/groups/{id}/vnic-profiles
 
 * Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.0.0-1
 - 2.0.0: API v2 with the SSO of the engine; SQLite, MariaDB and PostgreSQL
