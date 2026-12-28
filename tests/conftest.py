@@ -168,6 +168,12 @@ class FakeOVirt:
         self.initializations: dict[str, dict] = {}    # VM name -> initialization it was created with
         self.prepared: list[tuple] = []               # (VM id, LaunchSpec, initialization)
         self.destroyed: list[str] = []
+        self.template_disks = ("disk1",)              # names of the disks a new VM is created with
+        self.disks: dict[str, dict[str, str]] = {}    # VM id -> {disk id: name} attached
+        self.deleted_disks: list[str] = []            # deleted with their VM
+        self.kept_disks: list[str] = []               # detached before their VM was deleted
+        self.owns: dict[str, object] = {}             # VM id -> OwnDisks of its last destroy_vm
+        self.detach_ok = True
         self.events: list[str] = []
         self.ready = True
         self.start_ok = True
@@ -192,7 +198,14 @@ class FakeOVirt:
         self.sizes[name] = (launch.cpu, launch.memory_gb)
         self.launches[name] = launch
         self.initializations[name] = initialization
+        self.disks[vm.id] = {f"{name}-{disk}": disk for disk in self.template_disks}
         return vm
+
+    async def get_vm_disk_ids(self, ovirt_id):
+        return sorted(self.disks.get(str(ovirt_id), {}))
+
+    def attach_disk(self, ovirt_id, disk_id, name):
+        self.disks.setdefault(str(ovirt_id), {})[disk_id] = name
 
     async def prepare_vm(self, ovirt_id, launch, initialization, ctx):
         if str(ovirt_id) not in self.vms:
@@ -228,9 +241,22 @@ class FakeOVirt:
             raise VmNotFound(ovirt_id)
         return vm.name, self.ip
 
-    async def destroy_vm(self, ovirt_id, ctx):
-        self.destroyed.append(str(ovirt_id))
-        self.vms.pop(str(ovirt_id), None)
+    async def destroy_vm(self, ovirt_id, ctx, own=None, detached=None):
+        """Like OVirtClient.destroy_vm with OwnDisks by ids only (no template names here)"""
+        ovirt_id = str(ovirt_id)
+        self.owns[ovirt_id] = own
+        attached = self.disks.get(ovirt_id, {})
+        foreign = [d for d in attached if own is None or own.ids is None or d not in own.ids]
+        if foreign and not self.detach_ok:
+            return False
+        for disk_id in foreign:
+            self.kept_disks.append(disk_id)
+            if detached is not None:
+                detached.append((disk_id, attached[disk_id]))
+        self.deleted_disks.extend(d for d in attached if d not in foreign)
+        self.disks.pop(ovirt_id, None)
+        self.destroyed.append(ovirt_id)
+        self.vms.pop(ovirt_id, None)
         return True
 
     async def add_event(self, event):

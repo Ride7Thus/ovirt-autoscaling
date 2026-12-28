@@ -1,0 +1,232 @@
+"""
+Disks of deleted VMs, like DeleteOnTermination in AWS: only the disks a VM was created with go
+with it; the ones attached later (by hand, by a CSI driver) are detached and stay in oVirt.
+"""
+import asyncio
+from types import SimpleNamespace
+
+import ovirtsdk4 as sdk
+import ovirtsdk4.types as types
+
+from ovirt_autoscaling import lifecycle
+from ovirt_autoscaling.db import crud
+from ovirt_autoscaling.db import lifecycle_crud as lc
+from ovirt_autoscaling.db.database import get_db
+from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks
+from tests.conftest import make_controller, make_group, make_instance, requires_db, run_with_db, settle
+
+
+# ---------------------------------------------------------------------------
+# The controller: the disks recorded at creation, passed to every deletion
+# ---------------------------------------------------------------------------
+
+async def launch_one(controller, group):
+    await controller.evaluate_and_scale(str(group.id))
+    await settle(controller)
+    async with get_db() as db:
+        (inst,) = await crud.get_instances_by_group(db, group.id)
+    return inst
+
+
+async def terminate_activity(group):
+    async with get_db() as db:
+        return [a for a in await lc.list_activities(db, group.id) if a.activity == lifecycle.ACTIVITY_TERMINATE]
+
+
+@requires_db
+def test_a_disk_attached_later_stays_when_the_vm_is_force_deleted():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, scaling_mode="manual")
+        controller = make_controller()
+        controller.is_leader = True
+        inst = await launch_one(controller, group)
+        vm = str(inst.instance_id)
+        (boot,) = inst.disk_ids
+        controller.ovirt.attach_disk(vm, "pvc-disk", "pvc-0a1b")
+
+        async with get_db() as db:
+            await crud.request_instance_termination(db, inst.instance_id, "immediate", False)
+        await controller._schedule_requested_terminations()
+        await settle(controller)
+
+        assert controller.ovirt.destroyed == [vm]
+        assert controller.ovirt.owns[vm] == OwnDisks(ids=frozenset([boot]))
+        assert controller.ovirt.deleted_disks == [boot]
+        assert controller.ovirt.kept_disks == ["pvc-disk"]
+        (activity,) = await terminate_activity(group)
+        assert activity.status == lifecycle.SUCCESSFUL
+        assert "pvc-0a1b (pvc-disk)" in activity.status_message
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_every_disk_of_a_template_with_two_goes_with_the_vm():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, scaling_mode="manual")
+        controller = make_controller()
+        controller.is_leader = True
+        controller.ovirt.template_disks = ("disk1", "disk2")
+        inst = await launch_one(controller, group)
+        assert len(inst.disk_ids) == 2
+
+        async with get_db() as db:
+            await crud.request_instance_termination(db, inst.instance_id, "immediate", False)
+        await controller._schedule_requested_terminations()
+        await settle(controller)
+
+        assert sorted(controller.ovirt.deleted_disks) == sorted(inst.disk_ids)
+        assert controller.ovirt.kept_disks == []
+        (activity,) = await terminate_activity(group)
+        assert activity.status_message is None
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_a_vm_whose_disk_cannot_be_detached_stays_and_the_next_attempt_deletes_it():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, scaling_mode="manual")
+        controller = make_controller()
+        controller.is_leader = True
+        inst = await launch_one(controller, group)
+        vm = str(inst.instance_id)
+        controller.ovirt.attach_disk(vm, "data", "data-disk")
+        async with get_db() as db:
+            await crud.mark_autoscaling_group_for_deletion(db, group.id)
+
+        controller.ovirt.detach_ok = False
+        await controller.delete_group(str(group.id))
+        assert vm in controller.ovirt.vms and controller.ovirt.destroyed == []
+        async with get_db() as db:
+            assert await crud.get_instance(db, vm) is not None
+
+        controller.ovirt.detach_ok = True
+        await controller.delete_group(str(group.id))
+        assert controller.ovirt.destroyed == [vm]
+        assert controller.ovirt.kept_disks == ["data"]
+        async with get_db() as db:
+            assert await crud.get_autoscaling_group(db, group.id) is None
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_an_instance_of_before_the_disk_ids_is_judged_by_its_template():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1)
+            version = await crud.get_launch_template_version(db, group.launch_template_id, 1)
+            old = await make_instance(db, group, launch=(group.launch_template_id, 1))
+            unknown = await make_instance(db, group)
+        controller = make_controller()
+
+        assert await controller._own_disks(str(old.instance_id)) == OwnDisks(template_id=str(version.template_id))
+        assert await controller._own_disks(str(unknown.instance_id)) == OwnDisks()
+        assert await controller._own_disks("2b0c5a9e-0000-4000-8000-000000000000") == OwnDisks()
+
+    run_with_db(scenario)
+
+
+# ---------------------------------------------------------------------------
+# The client: what is detached before remove()
+# ---------------------------------------------------------------------------
+
+def disk(name, shareable=False, storage=types.DiskStorageType.IMAGE):
+    return SimpleNamespace(name=name, alias=None, shareable=shareable, storage_type=storage)
+
+
+class FakeDiskApi:
+    """The services destroy_vm uses on a VM that is down, recording the calls"""
+
+    def __init__(self, disks: dict, template: dict | None = None, fail_detach=None):
+        self.disks = dict(disks)              # disk id -> disk attached to the VM
+        self.template = template              # disk id -> disk of the template; None: no template
+        self.fail_detach = fail_detach
+        self.calls = []
+
+    def _detach(self, disk_id, detach_only):
+        if disk_id == self.fail_detach:
+            raise sdk.Error("Cannot detach Virtual Disk")
+        self.calls.append(("detach", disk_id, detach_only))
+
+    def _template_service(self, template_id):
+        def attachments():
+            if self.template is None:
+                raise sdk.NotFoundError("no template")
+            return [SimpleNamespace(disk=SimpleNamespace(id=d)) for d in self.template]
+        return SimpleNamespace(disk_attachments_service=lambda: SimpleNamespace(list=attachments))
+
+    def system_service(self):
+        everything = {**(self.template or {}), **self.disks}
+        vm_service = SimpleNamespace(
+            get=lambda: SimpleNamespace(id="vm-1", status=types.VmStatus.DOWN),
+            remove=lambda: self.calls.append(("remove",)),
+            disk_attachments_service=lambda: SimpleNamespace(
+                list=lambda: [SimpleNamespace(id=d, disk=SimpleNamespace(id=d)) for d in self.disks],
+                attachment_service=lambda aid: SimpleNamespace(
+                    remove=lambda detach_only=None: self._detach(aid, detach_only))),
+        )
+        return SimpleNamespace(
+            vms_service=lambda: SimpleNamespace(vm_service=lambda vid: vm_service),
+            disks_service=lambda: SimpleNamespace(disk_service=lambda did: SimpleNamespace(
+                get=lambda: everything[did])),
+            templates_service=lambda: SimpleNamespace(template_service=self._template_service),
+        )
+
+
+def destroy(api, own):
+    client = OVirtClient()
+
+    async def run(fn, *args, retry=True):
+        return fn(api, *args)
+
+    client._run = run
+    detached = []
+    removed = asyncio.run(client.destroy_vm("vm-1", "[test]", own, detached))
+    return removed, detached
+
+
+def test_the_disks_the_vm_was_created_with_go_and_the_others_are_detached_first():
+    api = FakeDiskApi({"boot": disk("tmpl_Disk1"), "pvc": disk("pvc-1"), "lun": disk("lun", storage="lun")})
+    removed, detached = destroy(api, OwnDisks(ids=frozenset(["boot"])))
+    assert removed
+    assert api.calls == [("detach", "pvc", True), ("detach", "lun", True), ("remove",)]
+    assert detached == [("pvc", "pvc-1"), ("lun", "lun")]
+
+
+def test_without_a_known_disk_every_disk_is_detached():
+    api = FakeDiskApi({"boot": disk("tmpl_Disk1")})
+    removed, detached = destroy(api, None)
+    assert removed and api.calls == [("detach", "boot", True), ("remove",)]
+
+
+def test_a_failed_detach_leaves_the_vm():
+    api = FakeDiskApi({"boot": disk("tmpl_Disk1"), "a": disk("a"), "b": disk("b")}, fail_detach="b")
+    removed, detached = destroy(api, OwnDisks(ids=frozenset(["boot"])))
+    assert not removed
+    assert ("remove",) not in api.calls
+    assert detached == [("a", "a")]  # reported once the VM is deleted
+
+
+def test_a_vm_of_before_the_disk_ids_keeps_what_is_not_surely_a_template_disk():
+    template = {"t1": disk("tmpl_Disk1"), "t2": disk("tmpl_Disk2"), "t3": disk("tmpl_Disk3")}
+    api = FakeDiskApi({
+        "boot": disk("tmpl_Disk1"),                                       # a clone: goes
+        "dup1": disk("tmpl_Disk2"), "dup2": disk("tmpl_Disk2"),           # two of a name: both stay
+        "shared": disk("tmpl_Disk3", shareable=True),                     # shareable: stays
+        "pvc": disk("pvc-1"),                                             # not a template name: stays
+    }, template=template)
+    removed, detached = destroy(api, OwnDisks(template_id="tmpl"))
+    assert removed
+    assert sorted(d for d, _ in detached) == ["dup1", "dup2", "pvc", "shared"]
+    assert api.calls[-1] == ("remove",)
+
+
+def test_a_vm_of_before_the_disk_ids_whose_template_is_gone_keeps_every_disk():
+    api = FakeDiskApi({"boot": disk("tmpl_Disk1")}, template=None)
+    removed, detached = destroy(api, OwnDisks(template_id="tmpl"))
+    assert removed and detached == [("boot", "tmpl_Disk1")]

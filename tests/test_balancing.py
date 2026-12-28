@@ -50,9 +50,9 @@ def start(instances, provider=None, clock=None):
     # one timeline: the deletions of VMs among the calls of the provider
     destroy = controller.ovirt.destroy_vm
 
-    async def recorded(ovirt_id, ctx):
+    async def recorded(ovirt_id, ctx, *args):
         provider.calls.append(("destroy", None, provider.addresses.get(str(ovirt_id))))
-        return await destroy(ovirt_id, ctx)
+        return await destroy(ovirt_id, ctx, *args)
 
     controller.ovirt.destroy_vm = recorded
     return controller, provider, clock

@@ -525,6 +525,7 @@ class InstanceCreate(InstanceBase):
     instance_token: Optional[str] = None
     replacement_of: Optional[uuid.UUID] = None
     vnic_profile_ids: Optional[dict[str, str]] = None
+    disk_ids: Optional[list[str]] = None
 
 
 class InstanceUpdate(BaseModel):
