@@ -217,7 +217,9 @@ the group included. The detached disks (name and id) are in the log of the servi
 `status_message` of the terminate activity.
 
 When a disk cannot be detached, or the disks of the VM cannot be read, the VM is not deleted:
-`TERMINATE_ERROR` comes and the deletion is retried on the next cycle.
+`TERMINATE_ERROR` comes and the deletion is retried on the next cycle. The engine refuses to
+detach a disk that is in a snapshot of the VM ("The disk is already configured in a snapshot"):
+delete the snapshots of the VM, and the next attempt deletes it.
 
 The service records the disks of a VM when it creates it (since 2.1.1). For a VM created by an
 earlier version a disk goes with it only when it is surely a clone of its template: an image
