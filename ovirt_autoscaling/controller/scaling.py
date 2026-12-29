@@ -788,7 +788,8 @@ class ScalingController:
             self._vm_bad.pop(iid, None)
             name = await self._vm_name(inst, group.naming_template)
             logger.warning(f"[{group.name}:{name}] The instance is unhealthy: {reason}")
-            self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}")
+            self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}",
+                                       vm_id=iid)
             marked = True
         return marked
 
@@ -1219,9 +1220,15 @@ class ScalingController:
                 own = OwnDisks(ids=frozenset(disk_ids) if disk_ids is not None else None,
                                template_id=launch.template_id)
                 try:
-                    await self.ovirt.destroy_vm(ovirt_id, ctx, own)
+                    removed = await self.ovirt.destroy_vm(ovirt_id, ctx, own)
+                    error = self.ovirt.delete_errors.pop(ovirt_id, None)
                 except Exception as destroy_error:
-                    logger.error(f"{ctx} Could not remove VM without DB row, remove it manually: {destroy_error}")
+                    removed, error = False, str(destroy_error)
+                if not removed:
+                    logger.error(f"{ctx} Could not remove VM without DB row, remove it manually: {error}")
+                    self.notifier.send_error(f"[{info.name}] VM {name} failed to launch and could not be deleted, "
+                                             f"the service no longer manages it: delete it by hand ({error})",
+                                             vm_id=ovirt_id)
             await self._record_activity(info.id, info.name, lifecycle.ACTIVITY_LAUNCH, f"Launching a new VM: {name}",
                                         None, name, cause=info.cause, status=lifecycle.FAILED,
                                         status_message=str(e), event=lifecycle.LAUNCH_ERROR)
@@ -1280,7 +1287,7 @@ class ScalingController:
                 return
             logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
             if not resume:
-                self.notifier.send_info(f"[{info.name}] New VM {vm_name} ready at {vm_ip}")
+                self.notifier.send_info(f"[{info.name}] New VM {vm_name} ready at {vm_ip}", vm_id=ovirt_id)
 
         except VmNotFound:
             logger.error(f"{ctx} VM disappeared from oVirt, removing it from DB")
@@ -1890,6 +1897,9 @@ class ScalingController:
             detached = self._detached.setdefault(ovirt_id, [])
             if not await self.ovirt.destroy_vm(ovirt_id, ctx, own, detached):
                 logger.error(f"{ctx} VM deletion failed, will retry later")
+                error = self.ovirt.delete_errors.pop(ovirt_id, None) or "see the log of the service"
+                self.notifier.send_warning(f"[{group_name}] VM {hostname} could not be deleted, the service "
+                                           f"retries: {error}", vm_id=ovirt_id, throttle_key=f"{ovirt_id}:delete")
                 if group_id and ovirt_id not in self._terminate_errors:
                     self._terminate_errors.add(ovirt_id)
                     await self._notify_group(group_id, group_name, lifecycle.TERMINATE_ERROR, ovirt_id, hostname,
@@ -1913,8 +1923,12 @@ class ScalingController:
                                               f"Terminating VM: {hostname}", now, instance_id=ovirt_id,
                                               cause=reason, status=lifecycle.SUCCESSFUL, status_message=kept)
             self._terminate_errors.discard(ovirt_id)
+            self.notifier.reset(f"{ovirt_id}:delete")
             self.actions[(group_name, "instance_deleted")] += 1
             logger.info(f"{ctx} Removed ({reason})")
+            if kept:
+                # the event of the administrator names the disks that are left in oVirt
+                notify = f"{notify or f'[{group_name}] Instance {hostname} deleted'}. {kept}"
             if notify:
                 (self.notifier.send_warning if warn else self.notifier.send_info)(notify)
             if group_id:

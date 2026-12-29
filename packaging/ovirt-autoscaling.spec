@@ -259,6 +259,12 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Tue Dec 29 2026 Ride7Thus <dred924@gmail.com> - 2.1.2-1
+- 2.1.2: oVirt events: the deletion event names the disks that were detached
+  and kept; a VM that cannot be deleted gets a warning with the engine error
+  in its events (throttled), and a VM left over by a failed launch an error;
+  the events of a new VM and of an unhealthy one are linked to the VM
+
 * Mon Dec 28 2026 Ride7Thus <dred924@gmail.com> - 2.1.1-1
 - 2.1.1: a deleted VM takes only the disks it was created with; disks
   attached later (by hand, by a CSI driver) are detached first and stay in

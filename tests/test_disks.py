@@ -57,6 +57,11 @@ def test_a_disk_attached_later_stays_when_the_vm_is_force_deleted():
         (activity,) = await terminate_activity(group)
         assert activity.status == lifecycle.SUCCESSFUL
         assert "pvc-0a1b (pvc-disk)" in activity.status_message
+        # the oVirt event names the kept disk too; it is not linked to the VM, which is gone
+        (deleted,) = [e for e in controller.ovirt.events if "deleted via API" in e]
+        assert "pvc-0a1b (pvc-disk)" in deleted and controller.ovirt.event_vms[deleted] is None
+        (ready,) = [e for e in controller.ovirt.events if "ready at" in e]
+        assert controller.ovirt.event_vms[ready] == vm
 
     run_with_db(scenario)
 
@@ -100,16 +105,49 @@ def test_a_vm_whose_disk_cannot_be_detached_stays_and_the_next_attempt_deletes_i
 
         controller.ovirt.detach_ok = False
         await controller.delete_group(str(group.id))
+        await controller.delete_group(str(group.id))
+        await settle(controller)
         assert vm in controller.ovirt.vms and controller.ovirt.destroyed == []
         async with get_db() as db:
             assert await crud.get_instance(db, vm) is not None
+        # one warning in the oVirt events of the VM with the error, not one each attempt
+        (warning,) = [e for e in controller.ovirt.events if "could not be deleted" in e]
+        assert "409" in warning and controller.ovirt.event_vms[warning] == vm
 
         controller.ovirt.detach_ok = True
         await controller.delete_group(str(group.id))
+        await settle(controller)
         assert controller.ovirt.destroyed == [vm]
         assert controller.ovirt.kept_disks == ["data"]
+        assert any("data-disk (data)" in e for e in controller.ovirt.events)
+        assert f"{vm}:delete" not in controller.notifier._last_sent
         async with get_db() as db:
             assert await crud.get_autoscaling_group(db, group.id) is None
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_a_vm_that_failed_to_launch_and_stays_is_an_error_event_of_the_vm():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, scaling_mode="manual")
+        controller = make_controller()
+        controller.is_leader = True
+
+        async def no_disk_list(ovirt_id):
+            raise RuntimeError("engine unreachable")
+
+        controller.ovirt.get_vm_disk_ids = no_disk_list
+        controller.ovirt.detach_ok = False  # no known disk: every disk is detached, and that fails
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+
+        (vm,) = controller.ovirt.vms
+        assert controller.ovirt.destroyed == []
+        (error,) = [e for e in controller.ovirt.events if "could not be deleted" in e]
+        assert "delete it by hand" in error and "409" in error
+        assert controller.ovirt.event_vms[error] == vm
 
     run_with_db(scenario)
 
@@ -187,6 +225,7 @@ def destroy(api, own):
     client._run = run
     detached = []
     removed = asyncio.run(client.destroy_vm("vm-1", "[test]", own, detached))
+    api.delete_errors = client.delete_errors
     return removed, detached
 
 
@@ -210,6 +249,7 @@ def test_a_failed_detach_leaves_the_vm():
     assert not removed
     assert ("remove",) not in api.calls
     assert detached == [("a", "a")]  # reported once the VM is deleted
+    assert "Cannot detach Virtual Disk" in api.delete_errors["vm-1"]  # for the oVirt event of the caller
 
 
 def test_a_vm_of_before_the_disk_ids_keeps_what_is_not_surely_a_template_disk():

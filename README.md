@@ -246,7 +246,7 @@ url = http://prometheus.example.com:9090
 | `CONTROLLER` | `failed-instance-cleanup-minutes` | `10` | Failed instances older than this are deleted |
 | `CONTROLLER` | `provision-hard-timeout-minutes` | `120` | Instances not in service after this long are deleted |
 | `CONTROLLER` | `watchdog-interval` / `orphan-cleanup-interval` | `60` / `300` | Seconds between failed-instance / orphaned-row cleanups |
-| `CONTROLLER` | `notification-throttle-seconds` | `3600` | Repeated warnings (limit reached, ...) go to oVirt events at most this often |
+| `CONTROLLER` | `notification-throttle-seconds` | `3600` | Repeated warnings (limit reached, a VM that cannot be deleted, ...) go to oVirt events at most this often |
 | `CONTROLLER` | `leader-lease-ttl` | `0` | Seconds the leader lease lasts without renewal; `0`: 3 × `interval` |
 | `CONTROLLER` | `thread-pool-size` | `32` | Threads for other synchronous calls (DNS resolution, ...) |
 | `CONTROLLER` | `activity-retention-days` | `42` | Activities of the groups older than this are deleted |

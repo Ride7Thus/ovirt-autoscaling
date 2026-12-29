@@ -213,11 +213,13 @@ Only the disks a VM was created with (the clones of its template disks, `disk_si
 included) are deleted with it, as `DeleteOnTermination` of the root volume in AWS. Every disk
 attached later, by hand or by a CSI driver, is detached once the VM is down, right before it
 is deleted, and stays in oVirt. This holds for every removal above, `force` and the deletion of
-the group included. The detached disks (name and id) are in the log of the service and in the
-`status_message` of the terminate activity.
+the group included. The detached disks (name and id) are in the log of the service, in the
+`status_message` of the terminate activity and in the oVirt event of the deletion.
 
 When a disk cannot be detached, or the disks of the VM cannot be read, the VM is not deleted:
-`TERMINATE_ERROR` comes and the deletion is retried on the next cycle. The engine refuses to
+`TERMINATE_ERROR` comes, a warning with the error of the engine goes to the oVirt events of the
+VM (again at most every `[CONTROLLER] notification-throttle-seconds` while it fails) and the
+deletion is retried on the next cycle. The engine refuses to
 detach a disk that is in a snapshot of the VM ("The disk is already configured in a snapshot"):
 delete the snapshots of the VM, and the next attempt deletes it.
 

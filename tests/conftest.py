@@ -174,7 +174,9 @@ class FakeOVirt:
         self.kept_disks: list[str] = []               # detached before their VM was deleted
         self.owns: dict[str, object] = {}             # VM id -> OwnDisks of its last destroy_vm
         self.detach_ok = True
+        self.delete_errors: dict[str, str] = {}       # like OVirtClient.delete_errors
         self.events: list[str] = []
+        self.event_vms: dict[str, str | None] = {}    # event description -> VM id it is linked to
         self.ready = True
         self.start_ok = True
         self.ip = "10.0.0.10"
@@ -248,6 +250,7 @@ class FakeOVirt:
         attached = self.disks.get(ovirt_id, {})
         foreign = [d for d in attached if own is None or own.ids is None or d not in own.ids]
         if foreign and not self.detach_ok:
+            self.delete_errors[ovirt_id] = "Could not detach the disks it was not created with, the VM stays: 409"
             return False
         for disk_id in foreign:
             self.kept_disks.append(disk_id)
@@ -261,6 +264,7 @@ class FakeOVirt:
 
     async def add_event(self, event):
         self.events.append(event.description)
+        self.event_vms[event.description] = event.vm.id if event.vm else None
         return SimpleNamespace(id="1")
 
     async def get_vm_nic_ids(self, ovirt_id):
