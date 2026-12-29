@@ -263,7 +263,8 @@ fi
 - 2.1.2: oVirt events: the deletion event names the disks that were detached
   and kept; a VM that cannot be deleted gets a warning with the engine error
   in its events (throttled), and a VM left over by a failed launch an error;
-  the events of a new VM and of an unhealthy one are linked to the VM
+  the events of a new VM and of an unhealthy one are linked to the VM; a new
+  VM is announced also when it is in service after its launching hooks
 
 * Mon Dec 28 2026 Ride7Thus <dred924@gmail.com> - 2.1.1-1
 - 2.1.1: a deleted VM takes only the disks it was created with; disks

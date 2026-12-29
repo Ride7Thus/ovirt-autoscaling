@@ -60,7 +60,7 @@ def test_a_disk_attached_later_stays_when_the_vm_is_force_deleted():
         # the oVirt event names the kept disk too; it is not linked to the VM, which is gone
         (deleted,) = [e for e in controller.ovirt.events if "deleted via API" in e]
         assert "pvc-0a1b (pvc-disk)" in deleted and controller.ovirt.event_vms[deleted] is None
-        (ready,) = [e for e in controller.ovirt.events if "ready at" in e]
+        (ready,) = [e for e in controller.ovirt.events if "is in service at" in e]
         assert controller.ovirt.event_vms[ready] == vm
 
     run_with_db(scenario)

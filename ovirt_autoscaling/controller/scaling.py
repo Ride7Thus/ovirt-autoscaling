@@ -1283,11 +1283,9 @@ class ScalingController:
                 return
             if await self._start_launching_hooks(info, ovirt_id, vm_name, vm_ip, ctx):
                 return
-            if not await self._enter_service(info, ovirt_id, ctx, vm_name):
+            if not await self._enter_service(info, ovirt_id, ctx, vm_name, vm_ip=vm_ip, announce=not resume):
                 return
             logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
-            if not resume:
-                self.notifier.send_info(f"[{info.name}] New VM {vm_name} ready at {vm_ip}", vm_id=ovirt_id)
 
         except VmNotFound:
             logger.error(f"{ctx} VM disappeared from oVirt, removing it from DB")
@@ -1343,7 +1341,8 @@ class ScalingController:
                                                   instance_token=token, api_url=config.public_api_url())
         await self.ovirt.prepare_vm(ovirt_id, launch, initialization, ctx)
 
-    async def _enter_service(self, info: GroupInfo, ovirt_id: str, ctx: str, vm_name: str | None) -> bool:
+    async def _enter_service(self, info: GroupInfo, ovirt_id: str, ctx: str, vm_name: str | None,
+                             vm_ip: str | None = None, announce: bool = True) -> bool:
         """
         The instance is registered in the load balancer pools of its group, then it is in
         service. Registration is retried until [LOAD_BALANCING] register-timeout: the port of a
@@ -1366,7 +1365,7 @@ class ScalingController:
                     return False
                 logger.warning(f"{ctx} Not registered in the load balancer pools yet: {e}")
                 await asyncio.sleep(self.register_retry_delay)
-        return await self._mark_in_service(ovirt_id, ctx, info, vm_name)
+        return await self._mark_in_service(ovirt_id, ctx, info, vm_name, vm_ip=vm_ip, announce=announce)
 
     def _spawn_enter_service(self, group, ovirt_id: str, name: str):
         """Launching hooks completed, or the instance left standby: register it, then in service"""
@@ -1381,11 +1380,14 @@ class ScalingController:
         self._spawn_once(f"enter:{ovirt_id}", run)
 
     async def _mark_in_service(self, ovirt_id: str, ctx: str, info: GroupInfo | None = None,
-                               vm_name: str | None = None, attempts: int = 6) -> bool:
+                               vm_name: str | None = None, attempts: int = 6, vm_ip: str | None = None,
+                               announce: bool = True) -> bool:
         """
         Pending / Pending:Wait -> InService. Retried: if this write is lost, the healthy VM looks
         stuck in provisioning and the watchdog would replace it. A replacement takes the place
-        of the instance it replaces: that one starts its termination.
+        of the instance it replaces: that one starts its termination. A new VM is announced in
+        the oVirt events (after its launching hooks too, not when it leaves standby, and not
+        when `announce` is False: an instance resumed after a restart).
         """
         for attempt in range(1, attempts + 1):
             try:
@@ -1409,6 +1411,9 @@ class ScalingController:
         if not done:
             logger.info(f"{ctx} The instance is no longer pending, it is not put in service")
             return False
+        if info is not None and not exited_standby and announce:
+            where = f" at {vm_ip}" if vm_ip else ""
+            self.notifier.send_info(f"[{info.name}] New VM {vm_name or ovirt_id} is in service{where}", vm_id=ovirt_id)
         if info is not None and not exited_standby:
             await self._notify_group(info.id, info.name, lifecycle.LAUNCH, ovirt_id, vm_name,
                                      f"Launching a new VM: {vm_name}", info.cause, lifecycle.SUCCESSFUL)

@@ -100,6 +100,10 @@ def test_launching_hook_continue_puts_the_instance_in_service():
         assert (inst.lifecycle_state, inst.provisioned) == ("InService", True)
         assert controller.dispatcher.events("hooks")[1:] == [lifecycle.LAUNCH]
         assert await activities_of(group) == [("launch", "Successful")]
+        # the oVirt event of the new VM comes once its hooks complete, linked to the VM
+        (event,) = [e for e in controller.ovirt.events if "is in service" in e]
+        assert vm_named(controller, inst) in event
+        assert controller.ovirt.event_vms[event] == str(inst.instance_id)
 
     run_with_db(scenario)
 
