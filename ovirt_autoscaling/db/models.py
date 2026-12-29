@@ -234,6 +234,9 @@ class Instance(Base):
     # {nic: vNIC profile id}: the profiles of the group the VM was launched with (networks.py);
     # null: the group named no NICs then
     vnic_profile_ids = Column(JSON, nullable=True)
+    # [disk id]: the disks the VM was created with, the ones deleted with it (ovirt.OwnDisks);
+    # null: created before 2.1.1
+    disk_ids = Column(JSON, nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")

@@ -3,7 +3,9 @@ import functools
 import logging
 import threading
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 import ovirtsdk4 as sdk
 import ovirtsdk4.types as types
@@ -33,8 +35,50 @@ class VmNotFound(Exception):
     """The VM no longer exists in oVirt"""
 
 
+@dataclass(frozen=True)
+class OwnDisks:
+    """
+    The disks that go with a VM when it is deleted: the ones it was created with (the clones of
+    the template disks), like DeleteOnTermination in AWS. Every other disk (attached later by
+    hand or by a CSI driver) is detached first and stays in oVirt.
+
+    `ids`: the disk ids recorded when the VM was created. None for a VM created before they
+    were recorded: then a disk goes with it only when it is named like a disk of `template_id`
+    (the engine gives a clone the name of its template disk), is the only one of the VM with that
+    name and is an image disk that is not shareable. Without either nothing goes with the VM.
+    """
+    ids: frozenset[str] | None = None
+    template_id: str | None = None
+
+
 def vm_status(vm) -> str:
     return str(vm.status).lower() if vm is not None and vm.status is not None else ''
+
+
+def _disk_list(disks: list[tuple[str, str]]) -> str:
+    return ", ".join(f"{name} ({disk_id})" for disk_id, name in disks)
+
+
+def _template_named_disks(system, template_id: str | None, disks: dict) -> set[str]:
+    """
+    The disks of a VM created before its disk ids were recorded that go with it (OwnDisks): the
+    ones named like a disk of its template, alone with that name, image disks and not shareable
+    """
+    if not template_id:
+        return set()
+    try:
+        attachments = system.templates_service().template_service(str(template_id)) \
+            .disk_attachments_service().list() or []
+    except sdk.NotFoundError:
+        return set()
+    names = {system.disks_service().disk_service(str(a.disk.id)).get().name for a in attachments}
+    names.discard(None)
+    counts = Counter(disk.name for disk in disks.values())
+    return {
+        disk_id for disk_id, disk in disks.items()
+        if disk.name in names and counts[disk.name] == 1 and not disk.shareable
+        and disk.storage_type == types.DiskStorageType.IMAGE
+    }
 
 
 def _is_transport_error(e: Exception) -> bool:
@@ -189,6 +233,28 @@ class OVirtClient:
         self.remember_name(vm.id, vm.name)
         return vm
 
+    async def get_vm_disk_ids(self, ovirt_id: str) -> list[str]:
+        """The ids of the disks attached to the VM (right after create_vm: the clones of the template disks)"""
+        attachments = await self._run(
+            lambda conn: self._vm_service(conn, ovirt_id).disk_attachments_service().list()
+        )
+        return sorted(str(a.disk.id) for a in attachments or [])
+
+    def _detach_foreign_disks_sync(self, conn, ovirt_id: str, own: OwnDisks, detached: list):
+        """Detach the disks that do not go with the VM (OwnDisks), adding [(disk id, name)] to `detached`"""
+        system = conn.system_service()
+        attachments_service = self._vm_service(conn, ovirt_id).disk_attachments_service()
+        attachments = attachments_service.list() or []
+        disks = {str(a.disk.id): system.disks_service().disk_service(str(a.disk.id)).get() for a in attachments}
+        own_ids = own.ids if own.ids is not None else _template_named_disks(system, own.template_id, disks)
+        for attachment in attachments:
+            disk_id = str(attachment.disk.id)
+            if disk_id in own_ids:
+                continue
+            attachments_service.attachment_service(attachment.id).remove(detach_only=True)
+            disk = disks[disk_id]
+            detached.append((disk_id, disk.name or disk.alias or ""))
+
     def _prepare_sync(self, conn, ovirt_id: str, launch: LaunchSpec, initialization: dict | None):
         """Returns the id of the boot disk when it was grown (it is locked a while), else None"""
         vm_service = self._vm_service(conn, ovirt_id)
@@ -331,10 +397,13 @@ class OVirtClient:
                 return True
         return False
 
-    async def destroy_vm(self, ovirt_id: str, ctx: str) -> bool:
+    async def destroy_vm(self, ovirt_id: str, ctx: str, own: OwnDisks | None = None,
+                         detached: list | None = None) -> bool:
         """
-        Graceful shutdown -> force stop -> remove.
-        Returns True when the VM no longer exists in oVirt.
+        Graceful shutdown -> force stop -> the disks that are not `own` detached -> remove with
+        the own disks. Returns True when the VM no longer exists in oVirt. When a disk cannot be
+        detached (or the disks cannot be read) the VM stays: False, the caller retries. The
+        detached disks [(id, name)] are added to `detached`.
         """
         try:
             vm = await self.get_vm(ovirt_id)
@@ -402,6 +471,25 @@ class OVirtClient:
                 except Exception as e:
                     logger.error(f"{ctx} Failed to force stop: {e}")
                     return False
+
+        # removeDisks of the engine deletes every disk attached to the VM: the ones it was not
+        # created with are detached first
+        found = []
+        try:
+            await self._run(self._detach_foreign_disks_sync, ovirt_id, own or OwnDisks(), found)
+        except sdk.NotFoundError:
+            logger.warning(f"{ctx} VM not found in oVirt (already deleted)")
+            self.forget(ovirt_id)
+            return True
+        except Exception as e:
+            logger.error(f"{ctx} Could not detach the disks it was not created with, the VM stays: {e}")
+            return False
+        finally:
+            if found:
+                logger.info(f"{ctx} Detached the disks it was not created with, they stay in oVirt: "
+                            f"{_disk_list(found)}")
+                if detached is not None:
+                    detached.extend(found)
 
         try:
             await self._run(lambda conn: self._vm_service(conn, ovirt_id).remove())

@@ -207,6 +207,26 @@ A VM that is down is first `Unhealthy`: it is replaced the whole way, hooks incl
 of such a VM can be completed at once. `TERMINATE_ERROR` comes when a deletion fails (it is
 retried).
 
+### Disks of a deleted VM
+
+Only the disks a VM was created with (the clones of its template disks, `disk_size_gb`
+included) are deleted with it, as `DeleteOnTermination` of the root volume in AWS. Every disk
+attached later, by hand or by a CSI driver, is detached once the VM is down, right before it
+is deleted, and stays in oVirt. This holds for every removal above, `force` and the deletion of
+the group included. The detached disks (name and id) are in the log of the service and in the
+`status_message` of the terminate activity.
+
+When a disk cannot be detached, or the disks of the VM cannot be read, the VM is not deleted:
+`TERMINATE_ERROR` comes and the deletion is retried on the next cycle. The engine refuses to
+detach a disk that is in a snapshot of the VM ("The disk is already configured in a snapshot"):
+delete the snapshots of the VM, and the next attempt deletes it.
+
+The service records the disks of a VM when it creates it (since 2.1.1). For a VM created by an
+earlier version a disk goes with it only when it is surely a clone of its template: an image
+disk, not shareable, named like a disk of the template of its launch template version (the
+engine gives a clone that name) and the only disk of the VM with that name. Every other disk
+stays, also the boot disk when the template is gone: delete such disks by hand.
+
 ## Notifications of a group
 
 A group sends the events it is subscribed to, per target, like AWS

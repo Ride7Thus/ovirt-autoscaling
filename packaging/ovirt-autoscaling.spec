@@ -259,6 +259,14 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Mon Dec 28 2026 Ride7Thus <dred924@gmail.com> - 2.1.1-1
+- 2.1.1: a deleted VM takes only the disks it was created with; disks
+  attached later (by hand, by a CSI driver) are detached first and stay in
+  oVirt, they are named in the terminate activity; a VM whose disk cannot be
+  detached is not deleted (retried). Instances record their disks (migration
+  2f8b6d4e1a73); a VM of an earlier version keeps every disk that is not
+  surely a clone of its template disks
+
 * Sun Dec 27 2026 Ride7Thus <dred924@gmail.com> - 2.1.0-1
 - 2.1.0: the service no longer calls Kubernetes: kubernetes_node, the
   cpu_requests / ram_requests policies and [KUBERNETES] are gone (the

@@ -52,7 +52,7 @@ from ovirt_autoscaling.metrics.service import MetricsAnalyzer
 from ovirt_autoscaling.networks import GroupNetworks, NetworkError, networks_current, with_group_profiles
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.notifications import Dispatcher, Target, messages
-from ovirt_autoscaling.ovirt import OVirtClient, VmNotFound, new_instance_name, vm_status
+from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks, VmNotFound, new_instance_name, vm_status
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,14 @@ IMMEDIATE = "immediate"  # delete right away
 
 # A VM seen in one of these states on two health checks in a row is unhealthy
 BAD_VM_STATUSES = ("down", "paused", "suspended", "not_responding", "unknown")
+
+
+def detached_disks_message(disks: list[tuple[str, str]]) -> str | None:
+    """The status message of a terminate activity whose VM left disks in oVirt"""
+    if not disks:
+        return None
+    return "Disks the VM was not created with were detached and kept in oVirt: " + \
+        ", ".join(f"{name} ({disk_id})" for disk_id, name in disks)
 
 
 def _status(inst) -> str:
@@ -159,6 +167,7 @@ class ScalingController:
         # the clock of termination notices, lifecycle actions and activities (tests move it)
         self.clock = lambda: datetime.now(timezone.utc)
         self._terminate_errors: set[str] = set()                   # TERMINATE_ERROR sent once per VM
+        self._detached: dict[str, list] = {}                       # VM -> [(disk id, name)] detached, not yet reported
 
         # members of the instances in the load balancer pools of ovirt-provider-ovn
         self.lb = Balancer(ProviderClient.from_config(), ovirt=lambda: self.ovirt, clock=lambda: self.clock())
@@ -1168,6 +1177,7 @@ class ScalingController:
         """Returns the oVirt id, or None when nothing was created"""
         ctx = f"[{info.name}:{name}]"
         ovirt_id = None
+        disk_ids = None
         launch = info.launch
         try:
             specs = await self.ovirt.get_template_specs(launch.template_id)
@@ -1177,6 +1187,8 @@ class ScalingController:
             logger.info(f"{ctx} Task #{task_num}: creating VM (launch template version {launch.version_number})")
             vm = await self.ovirt.create_vm(name, launch, initialization)
             ovirt_id = str(vm.id)
+            # The disks it was created with: the only ones deleted with it
+            disk_ids = await self.ovirt.get_vm_disk_ids(ovirt_id)
             async with get_db() as db:
                 await create_instance(
                     db,
@@ -1192,6 +1204,7 @@ class ScalingController:
                         "instance_token": token,
                         "replacement_of": replacement_of,
                         "vnic_profile_ids": dict(launch.group_profiles) or None,
+                        "disk_ids": disk_ids,
                     },
                     id=db_id
                 )
@@ -1203,8 +1216,10 @@ class ScalingController:
             logger.exception(f"{ctx} Task #{task_num}: VM creation failed: {e}")
             if ovirt_id is not None:
                 # The VM exists but has no DB row: remove it so it does not leak
+                own = OwnDisks(ids=frozenset(disk_ids) if disk_ids is not None else None,
+                               template_id=launch.template_id)
                 try:
-                    await self.ovirt.destroy_vm(ovirt_id, ctx)
+                    await self.ovirt.destroy_vm(ovirt_id, ctx, own)
                 except Exception as destroy_error:
                     logger.error(f"{ctx} Could not remove VM without DB row, remove it manually: {destroy_error}")
             await self._record_activity(info.id, info.name, lifecycle.ACTIVITY_LAUNCH, f"Launching a new VM: {name}",
@@ -1833,6 +1848,20 @@ class ScalingController:
         self._deleting.add(ovirt_id)
         return True
 
+    async def _own_disks(self, ovirt_id: str) -> OwnDisks:
+        """The disks deleted with the VM of an instance: the ones it was created with (ovirt.OwnDisks)"""
+        async with get_db() as db:
+            inst = await get_instance(db, ovirt_id)
+            if inst is None:
+                return OwnDisks()
+            if inst.disk_ids is not None:
+                return OwnDisks(ids=frozenset(str(d) for d in inst.disk_ids))
+            # created before the disks were recorded: the ones named like the disks of its template
+            version = None
+            if inst.launch_template_id is not None and inst.launch_template_version is not None:
+                version = await get_launch_template_version(db, inst.launch_template_id, inst.launch_template_version)
+            return OwnDisks(template_id=str(version.template_id) if version is not None else None)
+
     def _spawn_delete(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
                       notify: str | None = None, warn: bool = False, group_id: str | None = None) -> bool:
         if not self._claim(ovirt_id):
@@ -1853,7 +1882,13 @@ class ScalingController:
         """
         ctx = f"[{group_name}:{hostname}]"
         try:
-            if not await self.ovirt.destroy_vm(ovirt_id, ctx):
+            try:
+                own = await self._own_disks(ovirt_id)
+            except Exception as e:
+                logger.error(f"{ctx} Could not read the disks the VM was created with, will retry later: {e}")
+                return False
+            detached = self._detached.setdefault(ovirt_id, [])
+            if not await self.ovirt.destroy_vm(ovirt_id, ctx, own, detached):
                 logger.error(f"{ctx} VM deletion failed, will retry later")
                 if group_id and ovirt_id not in self._terminate_errors:
                     self._terminate_errors.add(ovirt_id)
@@ -1867,15 +1902,16 @@ class ScalingController:
                         logger.warning(f"{ctx} Some load balancer members are left, the next cycle deletes them")
                 except Exception as e:
                     logger.warning(f"{ctx} Could not delete the load balancer members, the next cycle does: {e}")
+            kept = detached_disks_message(self._detached.pop(ovirt_id, []))
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
                 if group_id:
                     now = self.clock()
                     if not await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_TERMINATE, lifecycle.SUCCESSFUL,
-                                                    now):
+                                                    now, status_message=kept):
                         await lc.add_activity(db, group_id, lifecycle.ACTIVITY_TERMINATE,
                                               f"Terminating VM: {hostname}", now, instance_id=ovirt_id,
-                                              cause=reason, status=lifecycle.SUCCESSFUL)
+                                              cause=reason, status=lifecycle.SUCCESSFUL, status_message=kept)
             self._terminate_errors.discard(ovirt_id)
             self.actions[(group_name, "instance_deleted")] += 1
             logger.info(f"{ctx} Removed ({reason})")
