@@ -4,7 +4,7 @@ import uuid
 
 from ovirt_autoscaling.db import crud, lb_crud
 from ovirt_autoscaling.db.database import get_db
-from tests.conftest import FakeProvider, make_group, make_instance, requires_db
+from tests.conftest import FakeProvider, make_group, make_instance, requires_db, settle
 from tests.test_api_lifecycle import api, group_with
 
 pytestmark = requires_db
@@ -118,11 +118,18 @@ def test_set_health(monkeypatch):
         url = f"/instances/{fresh.instance_id}/set-health"
         resp = await client.post(url, json={"health_status": "Unhealthy"})
         assert resp.status_code == 409 and "grace period" in resp.json()["detail"]
-        resp = await client.post(url, json={"health_status": "Unhealthy", "should_respect_grace_period": False})
-        assert resp.status_code == 200
+        for _ in range(2):  # the second one changes nothing
+            resp = await client.post(url, json={"health_status": "Unhealthy", "should_respect_grace_period": False})
+            assert resp.status_code == 200
         assert (resp.json()["health_status"], resp.json()["health_status_reason"]) == ("Unhealthy", "Set via the API")
         resp = await client.post(url, json={"health_status": "Healthy"})
         assert resp.json()["health_status"] == "Healthy"
+
+        # one event per change, among the events of the VM
+        await settle(controller)
+        unhealthy, healthy = controller.ovirt.events
+        assert "is unhealthy and is replaced: Set via the API" in unhealthy and "is not replaced" in healthy
+        assert set(controller.ovirt.event_vms.values()) == {str(fresh.instance_id)}
 
         assert (await client.post(f"/instances/{pending.instance_id}/set-health",
                                   json={"health_status": "Unhealthy"})).status_code == 409

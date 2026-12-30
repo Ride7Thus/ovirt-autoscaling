@@ -788,7 +788,8 @@ class ScalingController:
             self._vm_bad.pop(iid, None)
             name = await self._vm_name(inst, group.naming_template)
             logger.warning(f"[{group.name}:{name}] The instance is unhealthy: {reason}")
-            self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}")
+            self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}",
+                                       vm_id=iid)
             marked = True
         return marked
 
@@ -1219,9 +1220,15 @@ class ScalingController:
                 own = OwnDisks(ids=frozenset(disk_ids) if disk_ids is not None else None,
                                template_id=launch.template_id)
                 try:
-                    await self.ovirt.destroy_vm(ovirt_id, ctx, own)
+                    removed = await self.ovirt.destroy_vm(ovirt_id, ctx, own)
+                    error = self.ovirt.delete_errors.pop(ovirt_id, None)
                 except Exception as destroy_error:
-                    logger.error(f"{ctx} Could not remove VM without DB row, remove it manually: {destroy_error}")
+                    removed, error = False, str(destroy_error)
+                if not removed:
+                    logger.error(f"{ctx} Could not remove VM without DB row, remove it manually: {error}")
+                    self.notifier.send_error(f"[{info.name}] VM {name} failed to launch and could not be deleted, "
+                                             f"the service no longer manages it: delete it by hand ({error})",
+                                             vm_id=ovirt_id)
             await self._record_activity(info.id, info.name, lifecycle.ACTIVITY_LAUNCH, f"Launching a new VM: {name}",
                                         None, name, cause=info.cause, status=lifecycle.FAILED,
                                         status_message=str(e), event=lifecycle.LAUNCH_ERROR)
@@ -1276,11 +1283,9 @@ class ScalingController:
                 return
             if await self._start_launching_hooks(info, ovirt_id, vm_name, vm_ip, ctx):
                 return
-            if not await self._enter_service(info, ovirt_id, ctx, vm_name):
+            if not await self._enter_service(info, ovirt_id, ctx, vm_name, vm_ip=vm_ip, announce=not resume):
                 return
             logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
-            if not resume:
-                self.notifier.send_info(f"[{info.name}] New VM {vm_name} ready at {vm_ip}")
 
         except VmNotFound:
             logger.error(f"{ctx} VM disappeared from oVirt, removing it from DB")
@@ -1336,7 +1341,8 @@ class ScalingController:
                                                   instance_token=token, api_url=config.public_api_url())
         await self.ovirt.prepare_vm(ovirt_id, launch, initialization, ctx)
 
-    async def _enter_service(self, info: GroupInfo, ovirt_id: str, ctx: str, vm_name: str | None) -> bool:
+    async def _enter_service(self, info: GroupInfo, ovirt_id: str, ctx: str, vm_name: str | None,
+                             vm_ip: str | None = None, announce: bool = True) -> bool:
         """
         The instance is registered in the load balancer pools of its group, then it is in
         service. Registration is retried until [LOAD_BALANCING] register-timeout: the port of a
@@ -1359,7 +1365,7 @@ class ScalingController:
                     return False
                 logger.warning(f"{ctx} Not registered in the load balancer pools yet: {e}")
                 await asyncio.sleep(self.register_retry_delay)
-        return await self._mark_in_service(ovirt_id, ctx, info, vm_name)
+        return await self._mark_in_service(ovirt_id, ctx, info, vm_name, vm_ip=vm_ip, announce=announce)
 
     def _spawn_enter_service(self, group, ovirt_id: str, name: str):
         """Launching hooks completed, or the instance left standby: register it, then in service"""
@@ -1374,11 +1380,14 @@ class ScalingController:
         self._spawn_once(f"enter:{ovirt_id}", run)
 
     async def _mark_in_service(self, ovirt_id: str, ctx: str, info: GroupInfo | None = None,
-                               vm_name: str | None = None, attempts: int = 6) -> bool:
+                               vm_name: str | None = None, attempts: int = 6, vm_ip: str | None = None,
+                               announce: bool = True) -> bool:
         """
         Pending / Pending:Wait -> InService. Retried: if this write is lost, the healthy VM looks
         stuck in provisioning and the watchdog would replace it. A replacement takes the place
-        of the instance it replaces: that one starts its termination.
+        of the instance it replaces: that one starts its termination. A new VM is announced in
+        the oVirt events (after its launching hooks too, not when it leaves standby, and not
+        when `announce` is False: an instance resumed after a restart).
         """
         for attempt in range(1, attempts + 1):
             try:
@@ -1402,6 +1411,9 @@ class ScalingController:
         if not done:
             logger.info(f"{ctx} The instance is no longer pending, it is not put in service")
             return False
+        if info is not None and not exited_standby and announce:
+            where = f" at {vm_ip}" if vm_ip else ""
+            self.notifier.send_info(f"[{info.name}] New VM {vm_name or ovirt_id} is in service{where}", vm_id=ovirt_id)
         if info is not None and not exited_standby:
             await self._notify_group(info.id, info.name, lifecycle.LAUNCH, ovirt_id, vm_name,
                                      f"Launching a new VM: {vm_name}", info.cause, lifecycle.SUCCESSFUL)
@@ -1723,31 +1735,30 @@ class ScalingController:
         cause = (f"An instance was taken out of service in response to a difference between desired and actual "
                  f"capacity, shrinking the capacity from {state.serving_count} to "
                  f"{state.serving_count - amount}")
-        drained = []
+        drained = 0
         for inst in policy.drain_order(candidates, loads, self._launch.get(str(group.id))):
-            if len(drained) >= amount:
+            if drained >= amount:
                 break
             iid = str(inst.instance_id)
             hostname = names[iid]
             termination_time = self.clock() + timedelta(seconds=notice) if notice else None
             if iid in self._deleting or not await mark_instance_draining(db, iid, termination_time):
                 continue  # removed via API meanwhile (it stays out of service)
-            drained.append(hostname)
+            drained += 1
             logger.info(
                 f"[{group.name}] Instance {hostname} marked as 'terminating' "
                 f"(load={loads.get(iid, 0.0):.1f}%), "
                 + (f"termination notice of {notice}s" if notice else "it is deleted once idle")
             )
+            # an event per instance: each is linked to its VM
+            self.notifier.send_info(f"[{group.name}] Started graceful drain of {hostname}; it is removed once drained",
+                                    vm_id=iid)
             await self._start_termination(group, inst, hostname, cause)
 
         if drained:
             self.notifier.reset(f"{group.id}:busy")
             self.notifier.reset(f"{group.id}:protected")
-            self.notifier.send_info(
-                f"[{group.name}] Started graceful drain of {', '.join(drained)}; "
-                f"instances are removed once drained"
-            )
-        return len(drained)
+        return drained
 
     async def _undrain(self, db, group, draining: list, needed: int) -> int:
         """
@@ -1755,9 +1766,9 @@ class ScalingController:
         instead of creating VMs. Removals requested via API, terminations that have started
         and replacements (unhealthy, instance refresh, maximum lifetime) are never cancelled.
         """
-        restored = []
+        restored = 0
         for inst in draining:
-            if len(restored) >= needed:
+            if restored >= needed:
                 break
             iid = str(inst.instance_id)
             if (iid in self._deleting or inst.termination_requested or inst.health_status == lifecycle.UNHEALTHY
@@ -1767,16 +1778,14 @@ class ScalingController:
             hostname = await self._vm_name(inst, group.naming_template)
             if iid in self._deleting or not await cancel_instance_drain(db, iid):
                 continue  # deleted or removal requested via API meanwhile
-            restored.append(hostname)
+            restored += 1
             logger.info(f"[{group.name}] Termination of {hostname} cancelled, instance is serving again")
+            self.notifier.send_info(f"[{group.name}] Drain cancelled for {hostname}: capacity is needed", vm_id=iid)
             async with get_db() as session:
                 await lc.finish_activity(session, iid, lifecycle.ACTIVITY_TERMINATE, lifecycle.CANCELLED, self.clock(),
                                          "The group needs the capacity again")
             await self._send_warning(str(group.id), group.name, iid, hostname, None, cancelled=True)
-
-        if restored:
-            self.notifier.send_info(f"[{group.name}] Drain cancelled for {', '.join(restored)}: capacity is needed")
-        return len(restored)
+        return restored
 
     async def _advance_termination(self, group, inst, name: str) -> bool:
         """
@@ -1890,6 +1899,9 @@ class ScalingController:
             detached = self._detached.setdefault(ovirt_id, [])
             if not await self.ovirt.destroy_vm(ovirt_id, ctx, own, detached):
                 logger.error(f"{ctx} VM deletion failed, will retry later")
+                error = self.ovirt.delete_errors.pop(ovirt_id, None) or "see the log of the service"
+                self.notifier.send_warning(f"[{group_name}] VM {hostname} could not be deleted, the service "
+                                           f"retries: {error}", vm_id=ovirt_id, throttle_key=f"{ovirt_id}:delete")
                 if group_id and ovirt_id not in self._terminate_errors:
                     self._terminate_errors.add(ovirt_id)
                     await self._notify_group(group_id, group_name, lifecycle.TERMINATE_ERROR, ovirt_id, hostname,
@@ -1913,8 +1925,12 @@ class ScalingController:
                                               f"Terminating VM: {hostname}", now, instance_id=ovirt_id,
                                               cause=reason, status=lifecycle.SUCCESSFUL, status_message=kept)
             self._terminate_errors.discard(ovirt_id)
+            self.notifier.reset(f"{ovirt_id}:delete")
             self.actions[(group_name, "instance_deleted")] += 1
             logger.info(f"{ctx} Removed ({reason})")
+            if kept:
+                # the event of the administrator names the disks that are left in oVirt
+                notify = f"{notify or f'[{group_name}] Instance {hostname} deleted'}. {kept}"
             if notify:
                 (self.notifier.send_warning if warn else self.notifier.send_info)(notify)
             if group_id:

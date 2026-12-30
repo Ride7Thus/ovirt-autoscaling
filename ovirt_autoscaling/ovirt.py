@@ -105,6 +105,8 @@ class OVirtClient:
         # oVirt VM id -> VM name. VMs are never renamed, so entries stay valid until the VM is removed
         self._names: dict[str, str] = {}
         self._template_specs: dict[str, dict] = {}
+        # oVirt VM id -> why its last destroy_vm failed, for the caller to report (it pops it)
+        self.delete_errors: dict[str, str] = {}
 
     # ---- connection ----
 
@@ -402,14 +404,20 @@ class OVirtClient:
         """
         Graceful shutdown -> force stop -> the disks that are not `own` detached -> remove with
         the own disks. Returns True when the VM no longer exists in oVirt. When a disk cannot be
-        detached (or the disks cannot be read) the VM stays: False, the caller retries. The
-        detached disks [(id, name)] are added to `detached`.
+        detached (or the disks cannot be read) the VM stays: False, the caller retries, and
+        delete_errors[ovirt_id] says why. The detached disks [(id, name)] are added to `detached`.
         """
+        self.delete_errors.pop(ovirt_id, None)
+
+        def failed(message: str) -> bool:
+            logger.error(f"{ctx} {message}")
+            self.delete_errors[ovirt_id] = message
+            return False
+
         try:
             vm = await self.get_vm(ovirt_id)
         except Exception as e:
-            logger.error(f"{ctx} Error fetching VM: {e}")
-            return False
+            return failed(f"Error fetching VM: {e}")
 
         if vm is None:
             logger.warning(f"{ctx} VM not found in oVirt (already deleted)")
@@ -425,8 +433,7 @@ class OVirtClient:
             try:
                 vm = await self.get_vm(ovirt_id)
             except Exception as e:
-                logger.error(f"{ctx} Error fetching VM: {e}")
-                return False
+                return failed(f"Error fetching VM: {e}")
             if vm is None:
                 self.forget(ovirt_id)
                 return True
@@ -469,8 +476,7 @@ class OVirtClient:
                     if reached:
                         logger.warning(f"{ctx} Force stopped (expect alerts)")
                 except Exception as e:
-                    logger.error(f"{ctx} Failed to force stop: {e}")
-                    return False
+                    return failed(f"Failed to force stop: {e}")
 
         # removeDisks of the engine deletes every disk attached to the VM: the ones it was not
         # created with are detached first
@@ -482,8 +488,7 @@ class OVirtClient:
             self.forget(ovirt_id)
             return True
         except Exception as e:
-            logger.error(f"{ctx} Could not detach the disks it was not created with, the VM stays: {e}")
-            return False
+            return failed(f"Could not detach the disks it was not created with, the VM stays: {e}")
         finally:
             if found:
                 logger.info(f"{ctx} Detached the disks it was not created with, they stay in oVirt: "
@@ -497,8 +502,7 @@ class OVirtClient:
         except sdk.NotFoundError:
             logger.warning(f"{ctx} Already deleted from oVirt")
         except Exception as e:
-            logger.error(f"{ctx} Failed to delete: {e}")
-            return False
+            return failed(f"Failed to delete: {e}")
 
         self.forget(ovirt_id)
         return True

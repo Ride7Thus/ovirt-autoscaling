@@ -848,6 +848,8 @@ async def set_instance_health(vm_id: uuid.UUID, payload: InstanceHealth, db: Asy
     first, or the instance terminated first). Scale-in protection does not prevent it.
     Healthy takes it back until the replacement has started.
     """
+    before, group, name = await named_instance(db, vm_id)
+    health_before = before.health_status
     try:
         instance = await lb_crud.set_health(db, vm_id, payload.health_status, payload.should_respect_grace_period,
                                             controller.clock())
@@ -855,7 +857,15 @@ async def set_instance_health(vm_id: uuid.UUID, payload: InstanceHealth, db: Asy
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     if not instance:
         raise not_found("Instance")
-    logger.info(f"[api] Instance {vm_id} set {payload.health_status}")
+    logger.info(f"[{group.name if group else 'unassigned'}:{name}] Set {payload.health_status} via the API")
+    if group and instance.health_status != health_before:
+        # a failed health check has its event from the controller
+        if instance.health_status == lifecycle.UNHEALTHY:
+            controller.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: "
+                                             f"{instance.health_status_reason}", vm_id=str(vm_id))
+        else:
+            controller.notifier.send_info(f"[{group.name}] Instance {name} was set healthy via the API, "
+                                          f"it is not replaced", vm_id=str(vm_id))
     return instance
 
 

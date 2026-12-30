@@ -141,6 +141,8 @@ pool without a monitor is logged once. An unhealthy instance gets `health_status
   `"should_respect_grace_period": false`. Scale-in protection does not prevent it.
 - `{"health_status": "Healthy"}` takes it back until the replacement has started (409 after).
 
+Both are among the events of the VM in oVirt, like a failed health check.
+
 ## Instance maintenance policy
 
 `instance_maintenance_policy` of a group decides how instances are replaced (unhealthy ones, and
