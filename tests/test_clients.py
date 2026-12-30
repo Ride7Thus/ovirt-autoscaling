@@ -96,7 +96,37 @@ def test_create_vm_adopts_vm_created_by_failed_request(monkeypatch):
         asyncio.run(client.create_vm("other-name", LAUNCH))
 
 
-LAUNCH = LaunchSpec(launch_template_id="lt", version_number=1, template_id="tmpl", cluster_id="cluster")
+@pytest.mark.parametrize("after_start, up, errors", [
+    ("up", True, 0),
+    ("powering_up", False, 0),   # a slow guest: not an error
+    ("down", False, 1),
+])
+def test_start_vm_reports_an_error_only_when_the_vm_is_not_starting(monkeypatch, caplog, after_start, up, errors):
+    client = OVirtClient()
+    vm = SimpleNamespace(status="down")
+
+    async def get_vm(ovirt_id):
+        return vm
+
+    async def start(fn, *args, retry=True):
+        vm.status = after_start
+
+    async def no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(client, "get_vm", get_vm)
+    monkeypatch.setattr(client, "_run", start)
+    monkeypatch.setattr(ovirt_client.asyncio, "sleep", no_sleep)
+
+    with caplog.at_level("INFO"):
+        assert asyncio.run(client.start_vm("vm-1", "[g:vm]")) is up
+        if after_start == "powering_up":  # the next attempt finds it still starting
+            assert asyncio.run(client.start_vm("vm-1", "[g:vm]")) is False
+    problems = [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert len(problems) == errors
+
+
+LAUNCH = LaunchSpec(launch_template_id="lt",version_number=1, template_id="tmpl", cluster_id="cluster")
 
 
 @pytest.mark.parametrize("initialization, init", [

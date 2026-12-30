@@ -259,6 +259,11 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Thu Dec 31 2026 Ride7Thus <dred924@gmail.com> - 2.1.3-1
+- 2.1.3: created_at and updated_at of the API are in UTC with a time zone, as
+  the contract says, also when the PostgreSQL server is not in UTC; a VM that
+  is slow to start is no longer logged as an error
+
 * Tue Dec 29 2026 Ride7Thus <dred924@gmail.com> - 2.1.2-1
 - 2.1.2: oVirt events: the deletion event names the disks that were detached
   and kept; a VM that cannot be deleted gets a warning with the engine error

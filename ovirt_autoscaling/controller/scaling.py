@@ -1258,9 +1258,10 @@ class ScalingController:
                 if await self.ovirt.start_vm(ovirt_id, ctx):
                     break
                 if attempt < self.start_retries - 1:
-                    logger.warning(
-                        f"{ctx} Failed to start VM, attempt {attempt + 1}/{self.start_retries}, "
-                        f"retrying in {self.start_delay}s..."
+                    # why is logged by start_vm: an error, or only a slow start
+                    logger.info(
+                        f"{ctx} The VM is not up yet, attempt {attempt + 1}/{self.start_retries}, "
+                        f"next one in {self.start_delay}s..."
                     )
                     await asyncio.sleep(self.start_delay)
             else:
