@@ -158,6 +158,8 @@ def test_reconcile_drains_the_excess_instance_and_deletes_it_next_cycle():
         _, current = await load(group.id)
         drained = [i for i in current if i.status == "terminating"]
         assert len(drained) == 1 and controller.ovirt.destroyed == []
+        (event,) = [e for e in controller.ovirt.events if "Started graceful drain" in e]
+        assert controller.ovirt.event_vms[event] == str(drained[0].instance_id)
 
         # the drained instance is not counted: no second drain, it is deleted
         await controller.evaluate_and_scale(str(group.id))
@@ -190,6 +192,8 @@ def test_drained_instance_returns_to_service_when_capacity_is_needed():
         assert statuses(current) == ["terminating", "up", "up", "up"]
         assert [i.lifecycle_state for i in current if i.status == "up"] == ["InService"] * 3
         assert controller.ovirt.created == [] and controller.ovirt.destroyed == []
+        (event,) = [e for e in controller.ovirt.events if "Drain cancelled" in e]
+        assert controller.ovirt.event_vms[event] == str(draining.instance_id)
 
     run_with_db(scenario)
 

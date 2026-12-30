@@ -1735,31 +1735,30 @@ class ScalingController:
         cause = (f"An instance was taken out of service in response to a difference between desired and actual "
                  f"capacity, shrinking the capacity from {state.serving_count} to "
                  f"{state.serving_count - amount}")
-        drained = []
+        drained = 0
         for inst in policy.drain_order(candidates, loads, self._launch.get(str(group.id))):
-            if len(drained) >= amount:
+            if drained >= amount:
                 break
             iid = str(inst.instance_id)
             hostname = names[iid]
             termination_time = self.clock() + timedelta(seconds=notice) if notice else None
             if iid in self._deleting or not await mark_instance_draining(db, iid, termination_time):
                 continue  # removed via API meanwhile (it stays out of service)
-            drained.append(hostname)
+            drained += 1
             logger.info(
                 f"[{group.name}] Instance {hostname} marked as 'terminating' "
                 f"(load={loads.get(iid, 0.0):.1f}%), "
                 + (f"termination notice of {notice}s" if notice else "it is deleted once idle")
             )
+            # an event per instance: each is linked to its VM
+            self.notifier.send_info(f"[{group.name}] Started graceful drain of {hostname}; it is removed once drained",
+                                    vm_id=iid)
             await self._start_termination(group, inst, hostname, cause)
 
         if drained:
             self.notifier.reset(f"{group.id}:busy")
             self.notifier.reset(f"{group.id}:protected")
-            self.notifier.send_info(
-                f"[{group.name}] Started graceful drain of {', '.join(drained)}; "
-                f"instances are removed once drained"
-            )
-        return len(drained)
+        return drained
 
     async def _undrain(self, db, group, draining: list, needed: int) -> int:
         """
@@ -1767,9 +1766,9 @@ class ScalingController:
         instead of creating VMs. Removals requested via API, terminations that have started
         and replacements (unhealthy, instance refresh, maximum lifetime) are never cancelled.
         """
-        restored = []
+        restored = 0
         for inst in draining:
-            if len(restored) >= needed:
+            if restored >= needed:
                 break
             iid = str(inst.instance_id)
             if (iid in self._deleting or inst.termination_requested or inst.health_status == lifecycle.UNHEALTHY
@@ -1779,16 +1778,14 @@ class ScalingController:
             hostname = await self._vm_name(inst, group.naming_template)
             if iid in self._deleting or not await cancel_instance_drain(db, iid):
                 continue  # deleted or removal requested via API meanwhile
-            restored.append(hostname)
+            restored += 1
             logger.info(f"[{group.name}] Termination of {hostname} cancelled, instance is serving again")
+            self.notifier.send_info(f"[{group.name}] Drain cancelled for {hostname}: capacity is needed", vm_id=iid)
             async with get_db() as session:
                 await lc.finish_activity(session, iid, lifecycle.ACTIVITY_TERMINATE, lifecycle.CANCELLED, self.clock(),
                                          "The group needs the capacity again")
             await self._send_warning(str(group.id), group.name, iid, hostname, None, cancelled=True)
-
-        if restored:
-            self.notifier.send_info(f"[{group.name}] Drain cancelled for {', '.join(restored)}: capacity is needed")
-        return len(restored)
+        return restored
 
     async def _advance_termination(self, group, inst, name: str) -> bool:
         """

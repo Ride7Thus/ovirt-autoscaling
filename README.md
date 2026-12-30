@@ -71,13 +71,25 @@ has been in service for the whole period (+ `metrics-maturity-buffer-minutes`).
 
 | Source | Where from | Notes |
 |---|---|---|
-| `prometheus` (default) | libvirt exporter metrics in `[PROMETHEUS] url`, VMs matched by name | |
+| `prometheus` (default) | libvirt exporter metrics in `[PROMETHEUS] url`, VMs matched by name (the label `domain`) | Needs a libvirt exporter with the metrics below on every hypervisor and a `scrape_interval` of at most 15 s |
 | `dwh` | `ovirt_engine_history.vm_samples_history` (`cpu_usage_percent`, `memory_usage_percent`, as WebAdmin shows them), VMs matched by id; per VM averaged, then over the VMs | DWH stores a sample about once a minute: `evaluation_period` is at least 2 (the API refuses less, older rules are read over 2 minutes). Needs ovirt-engine-dwh installed and running |
 
 `ovirt-autoscaling-setup metrics --dwh` reads the DWH database address that engine-setup wrote
 for the engine (`/etc/ovirt-engine/engine.conf.d/10-setup-dwh-database.conf`), tries a query
 and writes `[METRICS]` and `[DWH]` to `conf.d/20-metrics.conf` (mode 0640); `--dwh-url` takes
 another address. `metrics --prometheus URL` switches back. Restart the service afterwards.
+
+**The libvirt exporter.** Exporters name their metrics differently. The service queries
+`libvirt_domain_vcpu_time_seconds_total` for `cpu`, `libvirt_domain_info_maximum_memory_bytes`
+and `libvirt_domain_memory_stats_usable_bytes` for `ram`. Checked with
+[inovex/prometheus-libvirt-exporter](https://github.com/inovex/prometheus-libvirt-exporter)
+2.7.0. The usable memory comes from the balloon driver of the guest: without it a `ram` rule
+has no data.
+
+**`ram` is not the same in both sources**, so review the thresholds of `ram` rules when you
+switch. Prometheus counts as used what the guest could not give to a new program (the memory
+of the VM less `MemAvailable`). DWH takes the value of vdsm, which counts the whole page cache
+as free. On our test the same VM had 29 % in Prometheus and 18 % in DWH; `cpu` was equal.
 
 The same source ranks the instances by their load over the last 3 minutes when the group
 shrinks; an instance without data counts as fully loaded.
