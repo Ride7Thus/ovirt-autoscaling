@@ -3,17 +3,19 @@ The API v2 and the controller in one process.
 
 Every /v2 path but POST /v2/tokens needs an SSO token of the engine, as
 'Authorization: Bearer <token>' or 'X-Auth-Token: <token>', of a user the [AUTH] auth-plugin
-allows. /healthz and /metrics are open (probes, Prometheus).
+allows. /healthz and /metrics are open (probes, Prometheus); /metrics asks for the token of
+[API] metrics-token when it is set.
 """
 import inspect
 import logging
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import urlsplit
 
 import ovirtsdk4 as sdk
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Response, Security, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request, Response, Security, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import PlainTextResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
@@ -246,8 +248,22 @@ async def healthz(response: Response):
     return health
 
 
-@app.get("/metrics", response_class=PlainTextResponse, tags=["service"])
+async def metrics_reader(request: Request) -> None:
+    """Not in the contract as a security scheme: the token is asked for only when it is set"""
+    expected = config.API_METRICS_TOKEN
+    if not expected:
+        return
+    credentials = await bearer(request)
+    if not secrets.compare_digest((credentials.credentials if credentials else "").encode(), expected.encode()):
+        raise http_error(Unauthorized("The metrics need the token of [API] metrics-token"))
+
+
+@app.get("/metrics", response_class=PlainTextResponse, tags=["service"], dependencies=[Depends(metrics_reader)],
+         # spelled out: with a model it would get the text/plain of the metrics
+         responses={401: {"description": "[API] metrics-token is set and the request does not have it",
+                          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}})
 async def metrics():
+    """Metrics of the service for Prometheus (docs/monitoring.md)"""
     return PlainTextResponse(controller.render_metrics(), media_type="text/plain; version=0.0.4")
 
 

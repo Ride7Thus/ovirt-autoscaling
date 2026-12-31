@@ -410,6 +410,23 @@ def test_health_metrics_and_info():
     api(scenario)
 
 
+def test_the_metrics_need_their_token_once_it_is_set(monkeypatch):
+    monkeypatch.setattr(config, "API_METRICS_TOKEN", "s3cret")
+
+    async def scenario(client):
+        url = "http://test/metrics"
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic s3cret"}):
+            resp = await client.get(url, headers=headers)
+            assert resp.status_code == 401 and resp.headers["www-authenticate"] == "Bearer"
+        resp = await client.get(url, headers={"Authorization": "Bearer s3cret"})
+        assert resp.status_code == 200 and "ovirt_autoscaler_build_info" in resp.text
+        assert (await client.get("http://test/healthz")).status_code == 503  # still open
+        # it is the token of the metrics only
+        assert (await client.get("/groups", headers={"Authorization": "Bearer s3cret"})).status_code != 200
+
+    api(scenario, authorized=False)
+
+
 def test_profile_in_use_cannot_be_deleted():
     async def scenario(client):
         profile = await make_profile(client)

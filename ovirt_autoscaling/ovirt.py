@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import ovirtsdk4 as sdk
 import ovirtsdk4.types as types
 
-from ovirt_autoscaling import config
+from ovirt_autoscaling import config, telemetry
 from ovirt_autoscaling.launch import TEMPLATE_INIT_FIELDS, LaunchSpec
 
 logger = logging.getLogger(__name__)
@@ -148,10 +148,16 @@ class OVirtClient:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
 
+    @staticmethod
+    def _measured(fn, conn, *args):
+        """An object that is gone is an answer, not an error of the engine"""
+        with telemetry.request(telemetry.ENGINE, expected=lambda e: isinstance(e, sdk.NotFoundError)):
+            return fn(conn, *args)
+
     def _call(self, fn, *args, retry: bool = True):
         conn = self._connection()
         try:
-            return fn(conn, *args)
+            return self._measured(fn, conn, *args)
         except Exception as e:
             if not _is_transport_error(e):
                 raise
@@ -159,7 +165,7 @@ class OVirtClient:
             if not retry:
                 raise
             logger.warning(f"[ovirt] Connection error, reconnecting: {e}")
-            return fn(self._connection(), *args)
+            return self._measured(fn, self._connection(), *args)
 
     async def _run(self, fn, *args, retry: bool = True):
         if self._executor is None:

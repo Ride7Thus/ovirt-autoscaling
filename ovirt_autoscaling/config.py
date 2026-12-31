@@ -61,6 +61,8 @@ def _options() -> dict[str, Option]:
         # The URL VMs and hook consumers reach the API at ({{ api_url }}, CompleteUrl of lifecycle
         # messages); not set: https://<host of [OVIRT] url>/ovirt-autoscaling-api
         "API_PUBLIC_URL": o("API", "public-url", None),
+        # GET /metrics asks for 'Authorization: Bearer <this token>'; not set: it is open
+        "API_METRICS_TOKEN": o("API", "metrics-token", None),
         "API_RELOAD": o("API", "reload", False, bool),
         "LOG_LEVEL": o("LOGGING", "level", "INFO"),
 

@@ -232,7 +232,7 @@ fi
 
 %files common
 %license LICENSE
-%doc README.md AUTHORS
+%doc README.md AUTHORS docs/monitoring.md docs/monitoring
 %dir %attr(0750,root,%{service}) %{_sysconfdir}/%{service}
 %dir %attr(0750,root,%{service}) %{_sysconfdir}/%{service}/conf.d
 %config(noreplace) %attr(0640,root,%{service}) %{_sysconfdir}/%{service}/%{service}.conf
@@ -263,6 +263,13 @@ fi
 - 2.1.3: created_at and updated_at of the API are in UTC with a time zone, as
   the contract says, also when the PostgreSQL server is not in UTC; a VM that
   is slow to start is no longer logged as an error
+- /metrics: failures by operation, launch duration, the age of the oldest
+  launch, sizes and limit of the groups, unhealthy and standby instances,
+  values of the scaling policies, instance refreshes, notifications, requests
+  to the engine, the provider and the metrics source; [API] metrics-token;
+  docs/monitoring.md with alert rules
+- A VM that disappears after its launching hooks sends LAUNCH_ERROR, like any
+  other failed launch
 
 * Tue Dec 29 2026 Ride7Thus <dred924@gmail.com> - 2.1.2-1
 - 2.1.2: oVirt events: the deletion event names the disks that were detached

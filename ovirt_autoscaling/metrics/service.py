@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import aiohttp
 
-from ovirt_autoscaling import config
+from ovirt_autoscaling import config, telemetry
 from ovirt_autoscaling.controller.policy import RuleEval, is_mature
 
 logger = logging.getLogger(__name__)
@@ -63,6 +63,14 @@ def _sample_value(item: dict) -> float | None:
     return number if math.isfinite(number) else None
 
 
+class PrometheusUnavailable(RuntimeError):
+    """An answer 5xx: the query is tried again"""
+
+    def __init__(self, status: int):
+        super().__init__(f"Prometheus returned HTTP {status}")
+        self.status = status
+
+
 class PrometheusClient:
     """Minimal async client for the instant query API"""
 
@@ -85,21 +93,24 @@ class PrometheusClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
+    async def _query_once(self, promql: str) -> list[dict]:
+        async with self._get_session().get(f"{self.url}/api/v1/query", params={"query": promql}) as resp:
+            if resp.status >= 500:
+                raise PrometheusUnavailable(resp.status)
+            payload = await resp.json(content_type=None)
+            if resp.status != 200 or payload.get("status") != "success":
+                raise ValueError(f"Prometheus query failed (HTTP {resp.status}): {payload.get('error')}")
+            return payload["data"]["result"]
+
     async def query(self, promql: str) -> list[dict]:
         last_error: Exception | None = None
         for attempt in range(self.attempts):
             if attempt:
                 await asyncio.sleep(attempt)
             try:
-                async with self._get_session().get(f"{self.url}/api/v1/query", params={"query": promql}) as resp:
-                    if resp.status >= 500:
-                        last_error = RuntimeError(f"Prometheus returned HTTP {resp.status}")
-                        continue
-                    payload = await resp.json(content_type=None)
-                    if resp.status != 200 or payload.get("status") != "success":
-                        raise ValueError(f"Prometheus query failed (HTTP {resp.status}): {payload.get('error')}")
-                    return payload["data"]["result"]
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                with telemetry.request(PrometheusSource.name):
+                    return await self._query_once(promql)
+            except (aiohttp.ClientError, asyncio.TimeoutError, PrometheusUnavailable) as e:
                 last_error = e
         raise last_error or RuntimeError("Prometheus query failed")
 

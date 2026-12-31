@@ -90,6 +90,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Alert rules
+        run: >-
+          docker run --rm -v "$PWD/docs/monitoring:/rules:ro" --entrypoint promtool
+          prom/prometheus:v2.53.2 check rules /rules/alerts.yml
       - name: Image tarball (x86_64) for the -image RPM
         run: make image-tar ENGINE=docker
       - name: RPMs (in a CentOS Stream 9 container)

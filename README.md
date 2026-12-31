@@ -24,6 +24,8 @@ background controller that keeps every group at the capacity it needs.
   metadata service, through ovirt-ovn-metadata-agent on the hypervisors
   (`ovirt-ovn-metadata-agent-autoscaling`) or the API; a lifecycle helper in the VM runs
   scripts on these events and completes lifecycle hooks.
+- **Monitoring** ([docs/monitoring.md](docs/monitoring.md)): Prometheus metrics of the service
+  and its groups, with alert rules.
 
 ## How a group is scaled
 
@@ -227,6 +229,7 @@ url = http://prometheus.example.com:9090
 | `API` | `host` / `port` | `127.0.0.1` / `8098` | API listen address (behind the engine's Apache) |
 | `API` | `root-path` | — | Path prefix of the proxy, for the links of `/docs`; `auto.conf` sets `/ovirt-autoscaling-api` |
 | `API` | `public-url` | `https://<host of [OVIRT] url>/ovirt-autoscaling-api` | The API as VMs and notification receivers reach it: `CompleteUrl` of lifecycle actions, `{{ api_url }}` |
+| `API` | `metrics-token` | — | When set, `/metrics` needs `Authorization: Bearer <token>`; open otherwise |
 | `API` | `reload` | `false` | uvicorn auto-reload (development only) |
 | `LOGGING` | `level` | `INFO` | |
 | `AUTH` | `auth-plugin` | `role` | Who may use the API: `role`, `group` or `username` (see *Authentication*) |
@@ -494,9 +497,10 @@ new leader resumes it.
 ### Health and metrics
 
 - `GET /healthz`: 200 while the controller loop is alive, 503 otherwise
-- `GET /metrics`: Prometheus metrics (`ovirt_autoscaler_up`, `ovirt_autoscaler_leader`,
-  `ovirt_autoscaler_group_desired_capacity`, `ovirt_autoscaler_group_instances{state}`,
-  `ovirt_autoscaler_actions_total`, ...)
+- `GET /metrics`: Prometheus metrics of the service, its groups and scaling policies, launches,
+  failures, notifications and requests to the engine; open unless `[API] metrics-token` is set
+
+All metrics, the scrape configuration and alert rules: [docs/monitoring.md](docs/monitoring.md).
 
 ## API v2
 
@@ -559,7 +563,8 @@ The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 
 Every `/v2` path but `/v2/tokens` and `/v2/lifecycle-actions/{token}/...` needs an SSO token of the engine, as
 `Authorization: Bearer <token>` or `X-Auth-Token: <token>`; without one the answer is 401, for
-a user `[AUTH] auth-plugin` does not allow 403. `/healthz` and `/metrics` are open.
+a user `[AUTH] auth-plugin` does not allow 403. `/healthz` is open, and so is `/metrics` unless
+`[API] metrics-token` is set.
 `/v2/instances/{vm_id}/metadata` and `.../complete-lifecycle-action` also take the instance
 token of that VM, and the metadata the role `[AUTH] metadata-reader-role-id`.
 
