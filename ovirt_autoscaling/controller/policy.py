@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from ovirt_autoscaling import lifecycle
+
 # '>' rules scale up when the metric is above the threshold (and drive the
 # soft scale-down when it is far below it); '<' rules scale down.
 UP_OPERATORS = (">", ">=")
@@ -321,21 +323,32 @@ def expired_instances(instances: list, lifetime: int | None, now: datetime) -> l
     return sorted(old, key=lambda i: ensure_aware(i.provisioned_at))
 
 
+def is_current(inst, launch) -> bool:
+    """The instance has the launch template version the group launches (`launch`, a LaunchSpec or None: unknown)"""
+    return launch is None or (str(inst.launch_template_id), inst.launch_template_version) == \
+        (str(launch.launch_template_id), launch.version_number)
+
+
+def launching_order(launching: list, launch=None) -> list:
+    """
+    Instances not in service yet, the ones to give up first: of another launch template version
+    than the group launches, then those without an open launching hook, then the newest
+    """
+    return sorted(
+        sorted(launching, key=lambda inst: ensure_aware(inst.created_at), reverse=True),
+        key=lambda inst: (is_current(inst, launch), inst.lifecycle_state == lifecycle.PENDING_WAIT)
+    )
+
+
 def drain_order(idle_instances: list, loads: dict[str, float], launch=None) -> list:
     """
     Candidates for removal: instances of another launch template version than the group
     launches (`launch`, a LaunchSpec) first, then the lowest load, then the oldest
     """
-    def current(inst) -> bool:
-        if launch is None:
-            return True
-        return (str(inst.launch_template_id), inst.launch_template_version) == \
-            (str(launch.launch_template_id), launch.version_number)
-
     return sorted(
         idle_instances,
         key=lambda inst: (
-            current(inst),
+            is_current(inst, launch),
             loads.get(str(inst.instance_id), 0.0),
             ensure_aware(inst.provisioned_at) or EPOCH,
         )

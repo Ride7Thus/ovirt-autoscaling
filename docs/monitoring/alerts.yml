@@ -1,0 +1,122 @@
+# Prometheus alert rules for ovirt-autoscaling, explained in docs/monitoring.md.
+# They expect the scrape job to be named "ovirt-autoscaling". The times suit the default
+# [CONTROLLER] interval of 30 s and VMs that start within half an hour: adjust them to yours.
+groups:
+  - name: ovirt-autoscaling-service
+    rules:
+      - alert: OvirtAutoscalerDown
+        expr: up{job="ovirt-autoscaling"} == 0 or ovirt_autoscaler_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ovirt-autoscaling on {{ $labels.instance }} does not work"
+          description: "The service does not answer, or its main loop has stopped. No group is scaled and no failed VM is replaced."
+
+      - alert: OvirtAutoscalerNoLeader
+        expr: max by (job) (ovirt_autoscaler_leader) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No ovirt-autoscaling controller holds the lease"
+          description: "The services run, but none of them acts on the groups. Check their connection to the database."
+
+      - alert: OvirtAutoscalerRequestErrors
+        expr: >-
+          sum by (job, instance, service)
+          (rate(ovirt_autoscaler_request_errors_total{reason=~"timeout|connection|error|401|403|5.."}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Requests of ovirt-autoscaling to {{ $labels.service }} keep failing"
+          description: "See ovirt_autoscaler_request_errors_total by reason. engine: VMs are not created or deleted. provider: load balancer members are not updated. prometheus, dwh: the scaling rules have no data."
+
+      - alert: OvirtAutoscalerNotificationsFailed
+        expr: increase(ovirt_autoscaler_notifications_total{result="failed"}[30m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Messages to the notification target {{ $labels.target }} are lost"
+          description: "All attempts failed. A lifecycle hook that waits for this target ends with its default result."
+
+  - name: ovirt-autoscaling-groups
+    rules:
+      - alert: OvirtAutoscalerGroupNotEvaluated
+        expr: time() - ovirt_autoscaler_group_last_evaluation_timestamp_seconds > 600
+        labels:
+          severity: critical
+        annotations:
+          summary: "The group {{ $labels.group }} has not been evaluated for 10 minutes"
+          description: "The evaluation hangs or fails: see the log of the service."
+
+      - alert: OvirtAutoscalerEvaluationFailures
+        expr: increase(ovirt_autoscaler_failures_total{operation="evaluate"}[15m]) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "The evaluation of the group {{ $labels.group }} keeps failing"
+          description: "The log of the service has the exception."
+
+      - alert: OvirtAutoscalerLaunchStuck
+        expr: ovirt_autoscaler_group_oldest_launch_age_seconds > 1800
+        labels:
+          severity: warning
+        annotations:
+          summary: "A VM of the group {{ $labels.group }} has not got in service for {{ $value | humanizeDuration }}"
+          description: "The engine does not finish creating or starting it, the guest has no IP address, or a launching hook is waiting."
+
+      - alert: OvirtAutoscalerLaunchFailures
+        expr: sum by (job, instance, group) (increase(ovirt_autoscaler_failures_total{operation=~"create|launch"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "VMs of the group {{ $labels.group }} fail to launch"
+          description: "The activities of the group and the oVirt events name the reason."
+
+      - alert: OvirtAutoscalerDeleteFailures
+        expr: increase(ovirt_autoscaler_failures_total{operation="delete"}[30m]) > 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "A VM of the group {{ $labels.group }} cannot be deleted"
+          description: "The service keeps trying. The VM holds its resources until then; the event of the VM in oVirt has the error of the engine."
+
+      - alert: OvirtAutoscalerGroupBelowDesired
+        expr: ovirt_autoscaler_group_instances{state="provisioned"} < ignoring (state) ovirt_autoscaler_group_desired_capacity
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The group {{ $labels.group }} has fewer instances in service than desired"
+          description: "{{ $value }} in service for 30 minutes."
+
+      - alert: OvirtAutoscalerGroupAtLimit
+        expr: >-
+          ovirt_autoscaler_group_desired_capacity >= ovirt_autoscaler_group_capacity_limit
+          and on (job, instance, group)
+          max by (job, instance, group) (ovirt_autoscaler_policy_triggered{operator=~">=?"}) == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The group {{ $labels.group }} is at its limit and needs more"
+          description: "{{ $value }} instances are all that max_size and the cluster profile allow, and a scale-out policy is still triggered."
+
+      - alert: OvirtAutoscalerPolicyNoData
+        expr: ovirt_autoscaler_policy_has_data == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No {{ $labels.metric }} data for a scaling policy of the group {{ $labels.group }}"
+          description: "The policy does not work, and the group is not scaled in without data. Check the exporters or the DWH."
+
+      - alert: OvirtAutoscalerRefreshFailed
+        expr: increase(ovirt_autoscaler_refreshes_total{status=~"Failed|RollbackFailed"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "An instance refresh of the group {{ $labels.group }} failed"
+          description: "The group may run two launch template versions. The status reason of the refresh names the cause."

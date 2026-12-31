@@ -61,6 +61,8 @@ def _options() -> dict[str, Option]:
         # The URL VMs and hook consumers reach the API at ({{ api_url }}, CompleteUrl of lifecycle
         # messages); not set: https://<host of [OVIRT] url>/ovirt-autoscaling-api
         "API_PUBLIC_URL": o("API", "public-url", None),
+        # GET /metrics asks for 'Authorization: Bearer <this token>'; not set: it is open
+        "API_METRICS_TOKEN": o("API", "metrics-token", None),
         "API_RELOAD": o("API", "reload", False, bool),
         "LOG_LEVEL": o("LOGGING", "level", "INFO"),
 
@@ -142,6 +144,9 @@ def _options() -> dict[str, Option]:
         "ACTIVITY_RETENTION_DAYS": o("CONTROLLER", "activity-retention-days", 42, int),
         # Seconds between two health checks of the instances of a group
         "HEALTH_CHECK_INTERVAL": o("CONTROLLER", "health-check-interval", 30, int),
+        # Seconds a VM may be 'unknown' (the engine lost its host, the VM may well be running)
+        # before it is unhealthy; 0: on two checks in a row, like a VM that is down
+        "UNKNOWN_VM_TIMEOUT": o("CONTROLLER", "unknown-vm-timeout", 600, int),
 
         # --- Load balancers of ovirt-provider-ovn (Octavia API) ---
         # Keystone v2.0 of the provider: its catalog gives the load-balancer and network

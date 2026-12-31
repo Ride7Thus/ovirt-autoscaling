@@ -351,6 +351,78 @@ def test_a_vm_down_on_two_checks_is_replaced_terminate_first_without_a_policy():
     run_with_db(scenario)
 
 
+def test_unknown_vms_get_time_to_come_back(monkeypatch):
+    """The engine lost the host: its VMs may be running, all of them are 'unknown' at once"""
+    monkeypatch.setattr(config, "UNKNOWN_VM_TIMEOUT", 120)
+
+    async def scenario():
+        group, instances = await lb_group(desired=2, grace=0)
+        controller, provider, clock = start(instances)
+        vms = [str(i.instance_id) for i in instances]
+        get_vm = controller.ovirt.get_vm
+
+        async def check(*statuses, times=1):
+            """The health of the instances after so many checks, 40 s apart, with these VM statuses"""
+            for vm, status in zip(vms, statuses):
+                controller.ovirt.vms[vm].status = status
+            for _ in range(times):
+                clock.advance(40)
+                await evaluate(controller, group)
+            found = [await instance(vm) for vm in vms]
+            return [i.health_status if i else None for i in found]
+
+        async def no_answer(ovirt_id):
+            raise RuntimeError("503")
+
+        healthy = ["Healthy", "Healthy"]
+        assert await check("unknown", "unknown", times=3) == healthy      # 80 s
+        assert await check("up", "up") == healthy                         # back: from the start again
+        assert await check("unknown", "unknown", times=3) == healthy
+
+        controller.ovirt.get_vm = no_answer                               # the engine restarts
+        assert await check() == healthy
+        controller.ovirt.get_vm = get_vm
+        assert await check("unknown", "unknown", times=3) == healthy
+
+        controller._vm_unknown.pop(vms[1])                                # seen later than the other one
+        assert await check("unknown", "unknown") == ["Unhealthy", "Healthy"]
+        assert "unknown for 120s" in (await instance(vms[0])).health_status_reason
+        # the host was fenced: the VM is down for certain, two checks are enough
+        assert (await check("unknown", "down", times=2))[1] != "Healthy"
+
+    run_with_db(scenario)
+
+
+def test_unknown_vms_without_a_timeout_are_like_vms_down(monkeypatch):
+    monkeypatch.setattr(config, "UNKNOWN_VM_TIMEOUT", 0)
+
+    async def scenario():
+        group, instances = await lb_group(desired=2, grace=0)
+        controller, provider, clock = start(instances)
+        vm = str(instances[0].instance_id)
+        controller.ovirt.vms[vm].status = "unknown"
+        await evaluate(controller, group)
+        assert (await instance(vm)).health_status == "Healthy"
+        clock.advance(config.HEALTH_CHECK_INTERVAL + 1)
+        await evaluate(controller, group)
+        assert (await instance(vm)).health_status == "Unhealthy"
+
+    run_with_db(scenario)
+
+
+def test_a_new_leader_does_not_count_what_it_saw_before():
+    async def scenario():
+        controller = make_controller()
+        controller._vm_unknown["vm"], controller._vm_bad["vm"] = controller.clock(), 1
+        assert await controller._ensure_leader()
+        assert not controller._vm_unknown and not controller._vm_bad
+        controller._vm_bad["vm"] = 1
+        assert await controller._ensure_leader()              # a renewal keeps them
+        assert controller._vm_bad == {"vm": 1}
+
+    run_with_db(scenario)
+
+
 def test_the_lb_health_check_replaces_a_member_in_error():
     async def scenario():
         group, instances = await lb_group(desired=2, grace=0, health_check="lb")

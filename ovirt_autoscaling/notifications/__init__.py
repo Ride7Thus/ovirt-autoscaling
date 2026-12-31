@@ -11,7 +11,7 @@ import json
 import logging
 from typing import Awaitable, Callable
 
-from ovirt_autoscaling import config
+from ovirt_autoscaling import config, telemetry
 from ovirt_autoscaling.notifications import channels
 from ovirt_autoscaling.notifications.channels import DeliveryError, Target
 from ovirt_autoscaling.notifications.messages import event_of
@@ -63,9 +63,16 @@ class Dispatcher:
 
     async def _send(self, target: Target, message: dict, group: str | None, on_delivered) -> None:
         event = event_of(message)
+
+        def count(result: str):
+            telemetry.NOTIFICATIONS.inc(target=target.name, type=target.type, result=result)
+
+        for result in telemetry.NOTIFICATION_RESULTS:
+            telemetry.NOTIFICATIONS.touch(target=target.name, type=target.type, result=result)
         for attempt in range(self.retries + 1):
             try:
                 await self.deliver(target, message, group)
+                count(telemetry.DELIVERED)
                 logger.info(f"[notify] {event} delivered to {target.type} target {target.name}")
                 if on_delivered is not None:
                     try:
@@ -77,9 +84,11 @@ class Dispatcher:
                 raise
             except Exception as e:
                 if attempt == self.retries:
+                    count(telemetry.NOT_DELIVERED)
                     logger.error(f"[notify] {event} not delivered to {target.name} after {attempt + 1} "
                                  f"attempt(s): {e}")
                     return
+                count(telemetry.RETRIED)
                 pause = self.backoff[min(attempt, len(self.backoff) - 1)]
                 logger.warning(f"[notify] {event} not delivered to {target.name} ({e}), retrying in {pause}s")
                 await asyncio.sleep(pause)

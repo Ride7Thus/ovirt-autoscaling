@@ -40,9 +40,49 @@ def Threshold():  # noqa: N802
     return sa.Numeric(asdecimal=False).with_variant(mysql.DECIMAL(10, 4, asdecimal=False), *_MYSQL)
 
 
-def Timestamp():  # noqa: N802
-    """Timestamp on the DB clock without time zone (created_at, ...); microseconds on MySQL too"""
-    return sa.DateTime().with_variant(mysql.DATETIME(fsp=6), *_MYSQL)
+class _db_clock_to_utc(FunctionElement):  # noqa: N801
+    """A naive timestamp of the DB clock with its time zone (only PostgreSQL sessions have one but UTC)"""
+    inherit_cache = True
+
+    def __init__(self, column, type_):
+        self.type = type_
+        super().__init__(column)
+
+
+@compiles(_db_clock_to_utc)
+def _naive(element, compiler, **kw):
+    return compiler.process(element.clauses, **kw)
+
+
+@compiles(_db_clock_to_utc, "postgresql")
+def _pg_aware(element, compiler, **kw):
+    # reads the value in the time zone of the session, the one now() wrote it in
+    return f"CAST({compiler.process(element.clauses, **kw)} AS TIMESTAMP WITH TIME ZONE)"
+
+
+class Timestamp(sa.TypeDecorator):
+    """
+    Timestamp on the DB clock (created_at, ...), written by db_now(); microseconds on MySQL too.
+
+    The column has no time zone. PostgreSQL writes now() in the time zone of the session, which
+    is the server's; the sessions of MySQL and the clock of SQLite are UTC. Read values are
+    always aware (UTC).
+    """
+    impl = sa.DateTime
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name in _MYSQL:
+            return dialect.type_descriptor(mysql.DATETIME(fsp=6))
+        return dialect.type_descriptor(sa.DateTime())
+
+    def column_expression(self, column):
+        return _db_clock_to_utc(column, self)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 class UtcDateTime(sa.TypeDecorator):

@@ -17,7 +17,7 @@ esac
 dnf -q -y install rpm-build systemd-rpm-macros tar gzip python3.12 python3.12-pip >/dev/null
 mkdir -p "$top/SOURCES"
 tar -czf "$top/SOURCES/$name-$version.tar.gz" --transform "s,^,$name-$version/," \
-    ovirt_autoscaling hypervisor packaging pyproject.toml requirements.txt README.md LICENSE AUTHORS
+    ovirt_autoscaling hypervisor packaging docs/monitoring.md docs/monitoring pyproject.toml requirements.txt README.md LICENSE AUTHORS
 
 rb() {
     rpmbuild --define "_topdir $top" --define "as_version $version" --define "as_release $release" \

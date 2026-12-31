@@ -4,27 +4,32 @@ The migration on every supported database, `db upgrade` refusing 1.x databases, 
 """
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.pool import NullPool
 
 from ovirt_autoscaling import config
+from ovirt_autoscaling.api.schemas import ClusterProfile
 from ovirt_autoscaling.db import migrate
 from ovirt_autoscaling.db.database import async_url, make_engine
 from ovirt_autoscaling.db.importer import ImportFailed, import_database
 from ovirt_autoscaling.db.models import (
     AutoScalingGroup,
     AutoScalingTimer,
+    ClusterConfigurationProfile,
     Instance,
     LaunchTemplate,
     LaunchTemplateVersion,
     ScalingRule,
 )
 from ovirt_autoscaling.db.setup import SetupError
+from ovirt_autoscaling.db.types import db_ago
 from tests.conftest import TEST_DATABASE_URL, requires_db
 
 
@@ -453,6 +458,47 @@ def test_unique_names_migration_renames_namesakes_and_drops_kubernetes(database,
     assert asyncio.run(read_back()) == {False}
     # without the constraint names may repeat again
     asyncio.run(_execute(database, f"UPDATE autoscaling_group SET name = 'web' WHERE id = '{_db_uuid(b)}'"))
+
+
+@requires_db
+@pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Tokyo"])
+def test_created_at_is_read_in_utc_whatever_the_time_zone_of_the_server(database, zone):
+    """PostgreSQL writes now() into created_at in the time zone of the server; the API answers UTC"""
+    if _backend() == "postgresql":
+        name = async_url(database).database
+        asyncio.run(_execute(database, f"ALTER DATABASE \"{name}\" SET timezone = '{zone}'"))
+    elif zone != "UTC":
+        pytest.skip("only PostgreSQL sessions have the time zone of the server")
+    migrate.migrate()
+    before = datetime.now(timezone.utc)
+    summer = "2026-07-01 12:00:00"
+
+    async def scenario():
+        engine = make_engine(database, poolclass=NullPool)
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                row = ClusterConfigurationProfile(cpu_max=1, ram_max=1)
+                db.add(row)
+                await db.commit()
+                await db.refresh(row)
+                read = await db.scalar(select(ClusterConfigurationProfile.created_at))
+                # ages are computed on the DB clock
+                recent = select(ClusterConfigurationProfile.id).where(
+                    ClusterConfigurationProfile.created_at >= db_ago(5),
+                    ClusterConfigurationProfile.created_at <= db_ago(-5))
+                assert (await db.scalars(recent)).all() == [row.id]
+                # a row of an earlier version, in summer time
+                await db.execute(text(f"UPDATE cluster_configuration_profile SET created_at = '{summer}'"))
+                old = await db.scalar(select(ClusterConfigurationProfile.created_at))
+                return row, read, old
+        finally:
+            await engine.dispose()
+
+    row, read, old = asyncio.run(scenario())
+    assert row.created_at == read and read.utcoffset() == timedelta(0)
+    assert abs(read - before) < timedelta(minutes=1) and abs(row.updated_at - before) < timedelta(minutes=1)
+    assert old == datetime.fromisoformat(summer).replace(tzinfo=ZoneInfo(zone))
+    assert ClusterProfile.model_validate(row).model_dump(mode="json")["created_at"].endswith("Z")
 
 
 @requires_postgres

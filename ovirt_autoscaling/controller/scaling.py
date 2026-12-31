@@ -5,12 +5,12 @@ import os
 import socket
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from ovirt_autoscaling import config, lifecycle
+from ovirt_autoscaling import __version__, config, lifecycle, telemetry
 from ovirt_autoscaling.controller import policy
 from ovirt_autoscaling.controller.balancing import Balancer, RegistrationPending
 from ovirt_autoscaling.db import lb_crud, refresh_crud
@@ -18,6 +18,7 @@ from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import (
     acquire_lease,
     cancel_instance_drain,
+    cancel_instance_launch,
     count_instances_created_since,
     create_instance,
     create_or_update_autoscaling_timer,
@@ -52,7 +53,7 @@ from ovirt_autoscaling.metrics.service import MetricsAnalyzer
 from ovirt_autoscaling.networks import GroupNetworks, NetworkError, networks_current, with_group_profiles
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.notifications import Dispatcher, Target, messages
-from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks, VmNotFound, new_instance_name, vm_status
+from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks, VmNotFound, is_outage, new_instance_name, vm_status
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +67,14 @@ DRAIN = "drain"          # delete gracefully: notice, load balancer drain, termi
 IMMEDIATE = "immediate"  # delete right away
 
 
+# A launch goes on after so many outages of the engine; the next error fails it
+MAX_LAUNCH_OUTAGES = 5
+
 # A VM seen in one of these states on two health checks in a row is unhealthy
-BAD_VM_STATUSES = ("down", "paused", "suspended", "not_responding", "unknown")
+BAD_VM_STATUSES = ("down", "paused", "suspended", "not_responding")
+# The engine does not reach the host of the VM: the VM may be running, so it gets
+# [CONTROLLER] unknown-vm-timeout to come back
+UNKNOWN = "unknown"
 
 
 def detached_disks_message(disks: list[tuple[str, str]]) -> str | None:
@@ -108,6 +115,12 @@ class GroupState:
     @property
     def replacements(self) -> list:
         return [i for i in self.instances if _status(i) not in lifecycle.NOT_SERVING and i.replacement_of is not None]
+
+    @property
+    def launching(self) -> list:
+        """The instances that have not been in service yet, replacements included"""
+        return [i for i in (*self.serving, *self.replacements)
+                if not i.provisioned and i.lifecycle_state in lifecycle.LAUNCH_STATES]
 
     @property
     def provisioned(self) -> list:
@@ -172,11 +185,16 @@ class ScalingController:
         # members of the instances in the load balancer pools of ovirt-provider-ovn
         self.lb = Balancer(ProviderClient.from_config(), ovirt=lambda: self.ovirt, clock=lambda: self.clock())
         self.register_retry_delay = 10                             # s between registration attempts
+        # a launch waits so long for an engine that does not answer (a restart), asking so often (s)
+        self.engine_outage_timeout = 600
+        self.engine_outage_delay = 10
+        self._bring_ups: dict[str, asyncio.Task] = {}              # VM id -> the task that brings it up
         # the vNIC profiles of the groups and the security groups of their ports
         self.networks = GroupNetworks(ovirt=lambda: self.ovirt, provider=lambda: self.lb.client)
         self._group_profiles: dict[str, dict] = {}                 # group id -> NIC -> vNIC profile id it launches with
         self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
         self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
+        self._vm_unknown: dict[str, datetime] = {}                 # VM id -> 'unknown' on every health check since
         self._health_checked: dict[str, datetime] = {}             # group id -> last health check
 
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
@@ -196,8 +214,10 @@ class ScalingController:
 
         self.started_at = time.time()
         self.last_loop_at: float | None = None
-        self.group_stats: dict[str, dict] = {}
-        self.actions: Counter = Counter()
+        # What GET /metrics shows of the groups (the active controller only), by group id
+        self.group_stats: dict[str, dict] = {}                     # sizes and instances at the last evaluation
+        self.policy_stats: dict[str, list] = {}                    # RuleEval of the last evaluation of the rules
+        self.refresh_stats: dict[str, tuple[str, int]] = {}        # active instance refresh: status, percentage
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -286,6 +306,9 @@ class ScalingController:
             self._lease_until = started + self.lease_ttl
             if not self.is_leader:
                 logger.info("[leader] Acquired the controller lease, this instance is active")
+                # what it saw when it was active before says nothing about the time in between
+                self._vm_bad.clear()
+                self._vm_unknown.clear()
             self.is_leader = True
             return True
 
@@ -302,6 +325,8 @@ class ScalingController:
         self._lease_until = 0.0
         logger.warning("[leader] Cancelling work in progress, staying on standby")
         await self._cancel_background_work()
+        # the new leader reports the groups from now on
+        self._forget_stats(set())
 
     async def _release_leadership(self):
         """On a clean stop: let a standby controller take over right away"""
@@ -369,10 +394,9 @@ class ScalingController:
             elif not self._spawn_once(f"eval:{gid}", lambda gid=gid: self.evaluate_and_scale(gid)):
                 logger.debug(f"[{g.name}] Scaling task still running, skipping cycle")
 
-        existing = {str(g.id) for g in groups}
-        for gid in list(self.group_stats):
-            if gid not in existing:
-                del self.group_stats[gid]
+        # a group being deleted is not evaluated any more; its counters stay until it is gone
+        self._forget_stats({str(g.id) for g in groups if not g.marked_for_deletion})
+        telemetry.keep_groups({g.name for g in groups})
 
     # ------------------------------------------------------------------
     # Group evaluation
@@ -403,6 +427,9 @@ class ScalingController:
 
     async def _set_desired(self, db, group, desired: int):
         await update_autoscaling_group(db, group.id, {"desired_capacity": desired})
+        # it reads the row again after its commit: on SQLite that transaction would lock out the
+        # other sessions of this evaluation
+        await self._end_read(db)
         group.desired_capacity = desired
 
     async def evaluate_and_scale(self, group_id: str):
@@ -415,6 +442,7 @@ class ScalingController:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                telemetry.FAILURES.inc(group=group.name, operation=telemetry.EVALUATE)
                 logger.exception(f"[{group.name}] Exception in evaluate_and_scale: {e}")
 
     async def _evaluate(self, db, group):
@@ -473,7 +501,7 @@ class ScalingController:
         if await self._replace_expired(db, group, state, profile_limit):
             state = await self._state(db, group)
 
-        self._record_stats(group, state)
+        self._record_stats(group, state, capacity_limit)
         logger.info(
             f"[{group.name}] Instances: serving={state.serving_count} "
             f"(provisioned={len(state.provisioned)}, pending={state.pending_count}), "
@@ -553,17 +581,20 @@ class ScalingController:
         provisioned = state.provisioned
         if not provisioned:
             logger.info(f"[{group.name}] No provisioned instances yet, skipping scaling rules evaluation")
+            self.policy_stats.pop(str(group.id), None)
             return
 
         rules = await get_scaling_rules_by_autoscaling_group(db, group.id)
         await self._end_read(db)
         if not rules:
             logger.debug(f"[{group.name}] No scaling rules")
+            self.policy_stats.pop(str(group.id), None)
             return
 
         now = datetime.now(timezone.utc)
         names = await self._vm_names(provisioned, group.naming_template)
         evals = await self.metrics.analyze(group.name, rules, provisioned, names, now)
+        self.policy_stats[str(group.id)] = evals
         signals = policy.classify(evals, group.soft_scale_down_enabled, self.soft_scale_down_divisor)
 
         if signals.up:
@@ -634,7 +665,7 @@ class ScalingController:
         logger.info(f"[{group.name}] EXECUTING SCALE-UP: desired_capacity {group.desired_capacity} -> {new_desired}")
         await self._set_desired(db, group, new_desired)
         await create_or_update_autoscaling_timer(db, group.id, {"not_before_down": now + cooldown})
-        self.actions[(group.name, "scale_up")] += 1
+        telemetry.ACTIONS.inc(group=group.name, action="scale_up")
         self.notifier.reset(f"{group.id}:limit")
 
         state = await self._state(db, group)
@@ -690,7 +721,7 @@ class ScalingController:
         if drained:
             await self._set_desired(db, group, max(group.min_size, group.desired_capacity - drained))
             await create_or_update_autoscaling_timer(db, group.id, {"not_before_down": now + cooldown})
-            self.actions[(group.name, "scale_down")] += 1
+            telemetry.ACTIONS.inc(group=group.name, action="scale_down")
 
     # ------------------------------------------------------------------
     # Load balancers, standby, health and replacement
@@ -736,9 +767,9 @@ class ScalingController:
     async def _check_health(self, group, state: GroupState) -> bool:
         """
         Every [CONTROLLER] health-check-interval, instances in service past the grace period of
-        the group: a VM down, paused, ... on two checks in a row is unhealthy; with the 'lb'
-        health check also a member the pool's health monitor reports in ERROR. True when an
-        instance was marked unhealthy.
+        the group: a VM down, paused, ... on two checks in a row is unhealthy, one 'unknown' on
+        all checks of [CONTROLLER] unknown-vm-timeout; with the 'lb' health check also a member
+        the pool's health monitor reports in ERROR. True when an instance was marked unhealthy.
         """
         gid = str(group.id)
         now = self.clock()
@@ -753,6 +784,7 @@ class ScalingController:
         for inst in state.instances:
             if str(inst.instance_id) not in checked:
                 self._vm_bad.pop(str(inst.instance_id), None)
+                self._vm_unknown.pop(str(inst.instance_id), None)
         if not candidates:
             return False
 
@@ -769,7 +801,10 @@ class ScalingController:
         for inst, vm in zip(candidates, vms):
             iid = str(inst.instance_id)
             if isinstance(vm, BaseException) or vm is None:
-                continue  # unknown; a VM that is gone is removed by the cleanup
+                # no answer; a VM that is gone is removed by the cleanup. An engine that has just
+                # restarted does not know the VMs of its hosts yet: they get the full time again
+                self._vm_unknown.pop(iid, None)
+                continue
             reason = None
             status = vm_status(vm)
             if status in BAD_VM_STATUSES:
@@ -778,6 +813,17 @@ class ScalingController:
                     reason = f"The VM is {status}"
             else:
                 self._vm_bad.pop(iid, None)
+            if status != UNKNOWN:
+                if self._vm_unknown.pop(iid, None):
+                    logger.info(f"[{group.name}] The engine sees VM {iid} again: {status}")
+            elif iid not in self._vm_unknown:
+                self._vm_unknown[iid] = now
+                logger.warning(f"[{group.name}] The status of VM {iid} is unknown, the engine does not reach its "
+                               f"host; it is replaced if that lasts {config.UNKNOWN_VM_TIMEOUT}s")
+            else:
+                lasted = int((now - self._vm_unknown[iid]).total_seconds())
+                if lasted >= config.UNKNOWN_VM_TIMEOUT:
+                    reason = f"The status of the VM has been unknown for {lasted}s"
             if reason is None and iid in errors:
                 reason = f"The health monitor of load balancer pool {', '.join(errors[iid])} reports an error"
             if reason is None:
@@ -786,6 +832,7 @@ class ScalingController:
                 if not await lb_crud.mark_unhealthy(db, iid, reason):
                     continue
             self._vm_bad.pop(iid, None)
+            self._vm_unknown.pop(iid, None)
             name = await self._vm_name(inst, group.naming_template)
             logger.warning(f"[{group.name}:{name}] The instance is unhealthy: {reason}")
             self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}",
@@ -905,6 +952,7 @@ class ScalingController:
         refresh = await refresh_crud.active_refresh(db, group.id)
         await self._end_read(db)
         if refresh is None:
+            self.refresh_stats.pop(str(group.id), None)
             return False
         now = self.clock()
         rid = refresh.id
@@ -913,11 +961,15 @@ class ScalingController:
             if refresh is None:
                 return False
 
+        if refresh.status != lifecycle.REFRESH_CANCELLING and await self._cancel_outdated_launches(group, state, refresh):
+            return True
+
         ids = list(refresh.instance_ids)
         chosen = set(ids)
         serving = {str(i.instance_id) for i in state.serving}
         remaining = [iid for iid in ids if iid in serving]
         percentage = policy.refresh_percentage(len(ids), len(remaining))
+        self.refresh_stats[str(group.id)] = (refresh.status, percentage)
         rolling_back = refresh.status == lifecycle.REFRESH_ROLLBACK_IN_PROGRESS
         start = policy.ensure_aware(refresh.start_time)
 
@@ -950,12 +1002,14 @@ class ScalingController:
             async with get_db() as session:
                 await refresh_crud.finish_refresh(session, rid, lifecycle.REFRESH_CANCELLED,
                                                   "Cancelled via the API", now)
+            self._refresh_ended(group, lifecycle.REFRESH_CANCELLED)
             logger.info(f"[{group.name}] Instance refresh {rid} cancelled")
             return False
         if not remaining and not busy:
             status = lifecycle.REFRESH_ROLLBACK_SUCCESSFUL if rolling_back else lifecycle.REFRESH_SUCCESSFUL
             async with get_db() as session:
                 await refresh_crud.finish_refresh(session, rid, status, None, now)
+            self._refresh_ended(group, status)
             logger.info(f"[{group.name}] Instance refresh {rid}: {status}")
             self.notifier.send_info(f"[{group.name}] Instance refresh {rid}: {status}")
             return False
@@ -1016,6 +1070,20 @@ class ScalingController:
         await progress(f"Replacing {count} instance(s)" if count else None)
         return started
 
+    async def _cancel_outdated_launches(self, group, state: GroupState, refresh) -> int:
+        """
+        A refresh waits for every instance being launched. One of another version than the group
+        launches now (created just before the refresh, or by the one that failed before) would be
+        replaced as soon as it is in service: it is not waited for but deleted.
+        """
+        launch = self._launch.get(str(group.id))
+        outdated = [i for i in state.launching if not policy.is_current(i, launch)
+                    and (not i.protected_from_scale_in
+                         or refresh.scale_in_protected_instances == lifecycle.PROTECTED_REFRESH)]
+        return await self._cancel_launches(
+            group, outdated, f"An instance that was not in service yet was deleted in response to instance refresh "
+                             f"{refresh.id}: the group launches another launch template version now")
+
     async def _choose_refresh_instances(self, group, state: GroupState, refresh, now: datetime):
         """
         The refresh (or its rollback) starts: the instances serving, but those already of the
@@ -1049,7 +1117,15 @@ class ScalingController:
         if row is not None:
             self._refresh_failed(group.name, row)
 
+    def _refresh_ended(self, group, status: str):
+        self.refresh_stats.pop(str(group.id), None)
+        telemetry.REFRESHES.inc(group=group.name, status=status)
+
     def _refresh_failed(self, group_name: str, row):
+        # with auto_rollback the status is RollbackInProgress already: it failed all the same
+        rollback_failed = row.status == lifecycle.REFRESH_ROLLBACK_FAILED
+        telemetry.REFRESHES.inc(group=group_name, status=row.status if rollback_failed else lifecycle.REFRESH_FAILED)
+        self.refresh_stats.pop(str(row.autoscaling_group_id), None)
         logger.error(f"[{group_name}] Instance refresh {row.id}: {row.status} ({row.status_reason})")
         self.notifier.send_error(f"[{group_name}] Instance refresh {row.id}: {row.status} ({row.status_reason})")
 
@@ -1139,8 +1215,13 @@ class ScalingController:
                 f"[{group.name}] Cannot scale up: launch template version {group.launch_template_version} "
                 f"not found, or the vNIC profiles of the group not ready", throttle_key=f"{group.id}:launch"
             )
+            telemetry.FAILURES.inc(group=group.name, operation=telemetry.CREATE)
             return 0
         self.notifier.reset(f"{group.id}:launch")
+        if not await self._still_launches(group, launch):
+            logger.info(f"[{group.name}] The launch template version of the group has just changed, the next cycle "
+                        f"creates the instances")
+            return 0
 
         serving = state.serving_count
         info = replace(GroupInfo.of(group, launch), cause=(
@@ -1152,6 +1233,17 @@ class ScalingController:
             self._spawn(self._create_instance(info, task_num), name=f"create:{group.name}")
         logger.info(f"[{group.name}] Scheduled {count} instance creation task(s)")
         return count
+
+    @staticmethod
+    async def _still_launches(group, launch: LaunchSpec) -> bool:
+        """False when the group launches another version by now than the one this evaluation read at its start"""
+        async with get_db() as db:
+            fresh = await get_autoscaling_group(db, group.id)
+            if fresh is None:
+                return False
+            version = await resolve_launch_template_version(db, fresh.launch_template_id, fresh.launch_template_version)
+        return version is not None and (str(version.launch_template_id), version.version_number) == \
+            (str(launch.launch_template_id), launch.version_number)
 
     async def _create_instance(self, info: GroupInfo, task_num: int, replacement_of: str | None = None):
         """
@@ -1211,9 +1303,10 @@ class ScalingController:
                 )
                 await lc.add_activity(db, info.id, lifecycle.ACTIVITY_LAUNCH, f"Launching a new VM: {name}",
                                       self.clock(), instance_id=ovirt_id, cause=info.cause)
-            self.actions[(info.name, "instance_created")] += 1
+            telemetry.ACTIONS.inc(group=info.name, action="instance_created")
             return ovirt_id
         except Exception as e:
+            telemetry.FAILURES.inc(group=info.name, operation=telemetry.CREATE)
             logger.exception(f"{ctx} Task #{task_num}: VM creation failed: {e}")
             if ovirt_id is not None:
                 # The VM exists but has no DB row: remove it so it does not leak
@@ -1242,52 +1335,26 @@ class ScalingController:
     async def _bring_up(self, info: GroupInfo, ovirt_id: str, name: str, resume: bool, token: str | None = None):
         """
         Start the VM and wait for its IP, then the launching lifecycle hooks run (Pending:Wait)
-        or the instance is in service. Every failure marks the instance 'failed', so the
-        watchdog replaces it.
+        or the instance is in service. While the engine does not answer (a restart) the launch
+        waits, then goes on. Every other failure marks the instance 'failed', so the watchdog
+        replaces it. The deletion of the instance cancels the launch (_stop_bring_up).
         """
         ctx = f"[{info.name}:{name}]"
+        self._bring_ups[ovirt_id] = asyncio.current_task()
         try:
-            if not await self.ovirt.wait_until_created(ovirt_id, ctx):
-                await self._mark_failed(ovirt_id, ctx, "VM did not become ready", info, name)
-                return
-
-            if info.launch is not None:
-                await self._prepare(info, ovirt_id, name, ctx, token)
-
-            for attempt in range(self.start_retries):
-                if await self.ovirt.start_vm(ovirt_id, ctx):
-                    break
-                if attempt < self.start_retries - 1:
-                    logger.warning(
-                        f"{ctx} Failed to start VM, attempt {attempt + 1}/{self.start_retries}, "
-                        f"retrying in {self.start_delay}s..."
-                    )
-                    await asyncio.sleep(self.start_delay)
-            else:
-                await self._mark_failed(ovirt_id, ctx, f"VM did not start after {self.start_retries} attempts",
-                                        info, name)
-                return
-
-            async with get_db() as db:
-                await set_instance_status(db, ovirt_id, "up")
-
-            logger.info(f"{ctx} Waiting for IP address...")
-            result = await self.ovirt.wait_for_vm_ip(ovirt_id, ctx, timeout=config.OVIRT_VM_IP_TIMEOUT, interval=5)
-            if not result:
-                await self._mark_failed(ovirt_id, ctx, f"no IP within {config.OVIRT_VM_IP_TIMEOUT}s", info, name)
-                return
-
-            vm_name, vm_ip = result
-            if ovirt_id in self._deleting:
-                logger.info(f"{ctx} The instance is being deleted, it is not put in service")
-                return
-            if await self._start_launching_hooks(info, ovirt_id, vm_name, vm_ip, ctx):
-                return
-            if not await self._enter_service(info, ovirt_id, ctx, vm_name, vm_ip=vm_ip, announce=not resume):
-                return
-            logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
-
+            for outages in range(1, MAX_LAUNCH_OUTAGES + 2):
+                try:
+                    await self._launch_steps(info, ovirt_id, name, ctx, resume, token)
+                    return
+                except Exception as e:
+                    if not is_outage(e) or outages > MAX_LAUNCH_OUTAGES:
+                        raise
+                    logger.warning(f"{ctx} The engine does not answer, the launch waits for it: {e}")
+                    if not await self._engine_is_back(ovirt_id):
+                        raise
+                    logger.info(f"{ctx} The engine answers again, the launch goes on")
         except VmNotFound:
+            telemetry.FAILURES.inc(group=info.name, operation=telemetry.LAUNCH)
             logger.error(f"{ctx} VM disappeared from oVirt, removing it from DB")
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
@@ -1298,6 +1365,73 @@ class ScalingController:
         except Exception as e:
             logger.exception(f"{ctx} Bring-up failed: {e}")
             await self._mark_failed(ovirt_id, ctx, str(e), info, name)
+        finally:
+            if self._bring_ups.get(ovirt_id) is asyncio.current_task():
+                del self._bring_ups[ovirt_id]
+
+    async def _launch_steps(self, info: GroupInfo, ovirt_id: str, name: str, ctx: str, resume: bool,
+                            token: str | None):
+        """What _bring_up does, from the start: every step can be repeated"""
+        if not await self.ovirt.wait_until_created(ovirt_id, ctx):
+            await self._mark_failed(ovirt_id, ctx, "VM did not become ready", info, name)
+            return
+
+        if info.launch is not None:
+            await self._prepare(info, ovirt_id, name, ctx, token)
+
+        for attempt in range(self.start_retries):
+            if await self.ovirt.start_vm(ovirt_id, ctx):
+                break
+            if attempt < self.start_retries - 1:
+                # why is logged by start_vm: an error, or only a slow start
+                logger.info(
+                    f"{ctx} The VM is not up yet, attempt {attempt + 1}/{self.start_retries}, "
+                    f"next one in {self.start_delay}s..."
+                )
+                await asyncio.sleep(self.start_delay)
+        else:
+            await self._mark_failed(ovirt_id, ctx, f"VM did not start after {self.start_retries} attempts",
+                                    info, name)
+            return
+
+        async with get_db() as db:
+            await set_instance_status(db, ovirt_id, "up")
+
+        logger.info(f"{ctx} Waiting for IP address...")
+        result = await self.ovirt.wait_for_vm_ip(ovirt_id, ctx, timeout=config.OVIRT_VM_IP_TIMEOUT, interval=5)
+        if not result:
+            await self._mark_failed(ovirt_id, ctx, f"no IP within {config.OVIRT_VM_IP_TIMEOUT}s", info, name)
+            return
+
+        vm_name, vm_ip = result
+        if ovirt_id in self._deleting:
+            logger.info(f"{ctx} The instance is being deleted, it is not put in service")
+            return
+        if await self._start_launching_hooks(info, ovirt_id, vm_name, vm_ip, ctx):
+            return
+        if not await self._enter_service(info, ovirt_id, ctx, vm_name, vm_ip=vm_ip, announce=not resume):
+            return
+        logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
+
+    async def _engine_is_back(self, ovirt_id: str) -> bool:
+        """Wait until the engine answers a request about the VM; False when it does not in time"""
+        deadline = time.monotonic() + self.engine_outage_timeout
+        while time.monotonic() < deadline:
+            await asyncio.sleep(self.engine_outage_delay)
+            try:
+                await self.ovirt.get_vm(ovirt_id)
+                return True
+            except Exception as e:
+                if not is_outage(e):
+                    raise
+        return False
+
+    async def _stop_bring_up(self, ovirt_id: str):
+        """The VM is going to be deleted: its launch must not start it again, nor report a failure"""
+        task = self._bring_ups.get(ovirt_id)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.wait([task])
 
     async def _start_launching_hooks(self, info: GroupInfo, ovirt_id: str, vm_name: str, vm_ip: str | None,
                                      ctx: str) -> bool:
@@ -1371,11 +1505,12 @@ class ScalingController:
         """Launching hooks completed, or the instance left standby: register it, then in service"""
         async def run():
             ctx = f"[{group.name}:{name}]"
+            info = GroupInfo.of(group)
             try:
-                await self._enter_service(GroupInfo.of(group), ovirt_id, ctx, name)
+                await self._enter_service(info, ovirt_id, ctx, name)
             except VmNotFound:
                 logger.error(f"{ctx} VM disappeared from oVirt")
-                await self._mark_failed(ovirt_id, ctx, "The VM disappeared from oVirt")
+                await self._mark_failed(ovirt_id, ctx, "The VM disappeared from oVirt", info, name)
 
         self._spawn_once(f"enter:{ovirt_id}", run)
 
@@ -1393,8 +1528,10 @@ class ScalingController:
             try:
                 async with get_db() as db:
                     done, replaced = await mark_instance_in_service(db, ovirt_id, self.clock())
-                    exited_standby = False
+                    exited_standby, created_at = False, None
                     if done:
+                        inst = await get_instance(db, ovirt_id)
+                        created_at = inst.created_at if inst is not None else None
                         await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.SUCCESSFUL,
                                                  self.clock())
                         exited_standby = await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_EXIT_STANDBY,
@@ -1415,6 +1552,9 @@ class ScalingController:
             where = f" at {vm_ip}" if vm_ip else ""
             self.notifier.send_info(f"[{info.name}] New VM {vm_name or ovirt_id} is in service{where}", vm_id=ovirt_id)
         if info is not None and not exited_standby:
+            if created_at is not None:
+                telemetry.LAUNCH_DURATION.observe(max(0.0, (self.clock() - created_at).total_seconds()),
+                                                  group=info.name)
             await self._notify_group(info.id, info.name, lifecycle.LAUNCH, ovirt_id, vm_name,
                                      f"Launching a new VM: {vm_name}", info.cause, lifecycle.SUCCESSFUL)
         if replaced is not None and info is not None:
@@ -1440,9 +1580,9 @@ class ScalingController:
                 cause = f"An instance was replaced by {new_name}"
         await self._start_termination(info, old, hostname, cause)
 
-    async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str, info: GroupInfo | None = None,
-                           vm_name: str | None = None):
+    async def _mark_failed(self, ovirt_id: str, ctx: str, reason: str, info: GroupInfo, vm_name: str | None = None):
         logger.error(f"{ctx} Marking instance as failed: {reason}")
+        telemetry.FAILURES.inc(group=info.name, operation=telemetry.LAUNCH)
         try:
             async with get_db() as db:
                 await update_instance(db, ovirt_id, {"status": FAILED})
@@ -1458,12 +1598,11 @@ class ScalingController:
                 # a new instance of an instance refresh failed: so does the refresh
                 refresh = await refresh_crud.launch_failed(db, ovirt_id, reason, self.clock())
             if refresh is not None:
-                self._refresh_failed(info.name if info is not None else ctx, refresh)
+                self._refresh_failed(info.name, refresh)
         except Exception as e:
             logger.error(f"{ctx} Could not check the instance refresh of the failed instance: {e}")
-        if info is not None:
-            await self._notify_group(info.id, info.name, lifecycle.LAUNCH_ERROR, ovirt_id, vm_name,
-                                     f"Launching a new VM: {vm_name}", info.cause, lifecycle.FAILED, reason)
+        await self._notify_group(info.id, info.name, lifecycle.LAUNCH_ERROR, ovirt_id, vm_name,
+                                 f"Launching a new VM: {vm_name}", info.cause, lifecycle.FAILED, reason)
 
     async def recover_inflight_instances(self):
         """
@@ -1555,6 +1694,7 @@ class ScalingController:
         """ABANDON of a launching hook: the VM is deleted right away and the group launches another one"""
         ovirt_id = str(inst.instance_id)
         logger.warning(f"[{group.name}:{name}] {reason}: the launch is abandoned, deleting the VM")
+        telemetry.FAILURES.inc(group=group.name, operation=telemetry.LAUNCH)
         async with get_db() as db:
             await request_instance_termination(db, ovirt_id, "immediate", False, now=self.clock())
             await lc.finish_activity(db, ovirt_id, lifecycle.ACTIVITY_LAUNCH, lifecycle.FAILED, self.clock(), reason)
@@ -1705,12 +1845,28 @@ class ScalingController:
 
     async def _start_drain(self, db, group, state: GroupState, amount: int, metric_name: str) -> int:
         """
-        Phase 1: pick removable instances (an older launch template version first, then the
-        lowest load, then the oldest) and mark them 'terminating': the termination notice of
-        the group, or the termination right away. Instances protected from scale in are kept
-        (a client protects what it must not lose, e.g. a node with local volumes). Returns the
-        number of instances taken out of service.
+        Phase 1: instances that are not in service yet go first, and right away: they do no work
+        so far. Then pick removable instances in service (an older launch template version first,
+        then the lowest load, then the oldest) and mark them 'terminating': the termination
+        notice of the group, or the termination right away. Instances protected from scale in
+        are kept (a client protects what it must not lose, e.g. a node with local volumes).
+        Returns the number of instances taken out of service.
         """
+        cause = (f"An instance was taken out of service in response to a difference between desired and actual "
+                 f"capacity, shrinking the capacity from {state.serving_count} to "
+                 f"{state.serving_count - amount}")
+        launching = policy.launching_order(
+            [i for i in state.launching if i.replacement_of is None and not i.protected_from_scale_in],
+            self._launch.get(str(group.id)))
+        cancelled = await self._cancel_launches(group, launching[:amount], cause)
+        amount -= cancelled
+        if amount > 0 and state.in_flight:
+            # VMs being created that have no row yet: the next cycle can cancel them
+            logger.info(f"[{group.name}] {state.in_flight} instance(s) are just being created, they are removed first")
+            amount -= state.in_flight
+        if amount <= 0:
+            return cancelled
+
         candidates = [i for i in state.provisioned if str(i.instance_id) not in self._deleting]
         protected = [i for i in candidates if i.protected_from_scale_in]
         candidates = [i for i in candidates if not i.protected_from_scale_in]
@@ -1724,7 +1880,7 @@ class ScalingController:
                 )
             else:
                 logger.warning(f"[{group.name}] No provisioned instances available to drain")
-            return 0
+            return cancelled
 
         names = await self._vm_names(candidates, group.naming_template)
         loads = await self.metrics.get_instance_loads(
@@ -1732,9 +1888,6 @@ class ScalingController:
         )
 
         notice = getattr(group, "termination_notice_seconds", 0) or 0
-        cause = (f"An instance was taken out of service in response to a difference between desired and actual "
-                 f"capacity, shrinking the capacity from {state.serving_count} to "
-                 f"{state.serving_count - amount}")
         drained = 0
         for inst in policy.drain_order(candidates, loads, self._launch.get(str(group.id))):
             if drained >= amount:
@@ -1758,7 +1911,29 @@ class ScalingController:
         if drained:
             self.notifier.reset(f"{group.id}:busy")
             self.notifier.reset(f"{group.id}:protected")
-        return drained
+        return cancelled + drained
+
+    async def _cancel_launches(self, group, instances: list, cause: str) -> int:
+        """
+        Delete instances that have not been in service yet, right away: no termination notice and
+        no terminating hooks, their open launching actions are abandoned. The number of them.
+        """
+        cancelled = 0
+        for inst in instances:
+            iid = str(inst.instance_id)
+            if iid in self._deleting:
+                continue
+            async with get_db() as db:
+                if not await cancel_instance_launch(db, iid, self.clock()):
+                    continue  # in service, failed or removed via the API meanwhile
+                await lc.finish_activity(db, iid, lifecycle.ACTIVITY_LAUNCH, lifecycle.CANCELLED, self.clock(), cause)
+            cancelled += 1
+            hostname = await self._vm_name(inst, group.naming_template)
+            logger.info(f"[{group.name}:{hostname}] The launch is cancelled, deleting the VM: {cause}")
+            self._spawn_delete(group.name, iid, hostname, reason=cause,
+                               notify=f"[{group.name}] Removed instance {hostname}, which was not in service yet",
+                               group_id=str(group.id))
+        return cancelled
 
     async def _undrain(self, db, group, draining: list, needed: int) -> int:
         """
@@ -1891,13 +2066,16 @@ class ScalingController:
         """
         ctx = f"[{group_name}:{hostname}]"
         try:
+            await self._stop_bring_up(ovirt_id)
             try:
                 own = await self._own_disks(ovirt_id)
             except Exception as e:
+                telemetry.FAILURES.inc(group=group_name, operation=telemetry.DELETE)
                 logger.error(f"{ctx} Could not read the disks the VM was created with, will retry later: {e}")
                 return False
             detached = self._detached.setdefault(ovirt_id, [])
             if not await self.ovirt.destroy_vm(ovirt_id, ctx, own, detached):
+                telemetry.FAILURES.inc(group=group_name, operation=telemetry.DELETE)
                 logger.error(f"{ctx} VM deletion failed, will retry later")
                 error = self.ovirt.delete_errors.pop(ovirt_id, None) or "see the log of the service"
                 self.notifier.send_warning(f"[{group_name}] VM {hostname} could not be deleted, the service "
@@ -1926,7 +2104,7 @@ class ScalingController:
                                               cause=reason, status=lifecycle.SUCCESSFUL, status_message=kept)
             self._terminate_errors.discard(ovirt_id)
             self.notifier.reset(f"{ovirt_id}:delete")
-            self.actions[(group_name, "instance_deleted")] += 1
+            telemetry.ACTIONS.inc(group=group_name, action="instance_deleted")
             logger.info(f"{ctx} Removed ({reason})")
             if kept:
                 # the event of the administrator names the disks that are left in oVirt
@@ -2151,17 +2329,36 @@ class ScalingController:
     # Health and metrics
     # ------------------------------------------------------------------
 
-    def _record_stats(self, group, state: GroupState):
+    def _record_stats(self, group, state: GroupState, capacity_limit: int):
+        launching = [i.created_at for i in state.launching if i.created_at is not None]
         self.group_stats[str(group.id)] = {
             "name": group.name,
             "desired": group.desired_capacity,
-            "serving": state.serving_count,
-            "provisioned": len(state.provisioned),
-            "pending": state.pending_count,
-            "draining": len(state.draining),
-            "failed": len(state.failed),
+            "min": group.min_size,
+            "max": group.max_size,
+            "limit": capacity_limit,
+            "instances": {
+                "serving": state.serving_count,
+                "provisioned": len(state.provisioned),
+                "pending": state.pending_count,
+                "draining": len(state.draining),
+                "failed": len(state.failed),
+                "unhealthy": sum(1 for i in state.provisioned if i.health_status == lifecycle.UNHEALTHY),
+                "standby": sum(1 for i in state.instances if _status(i) == lifecycle.STANDBY_STATUS),
+                "replacing": len(state.replacements) + state.replacing,
+            },
+            "oldest_launch": min(launching, default=None),
             "updated_at": time.time(),
         }
+        if not policy.rules_apply(group.scaling_mode):
+            self.policy_stats.pop(str(group.id), None)
+        telemetry.touch_group(group.name)
+
+    def _forget_stats(self, keep: set[str]):
+        """Drop what /metrics shows of the groups whose ids are not in `keep`"""
+        for stats in (self.group_stats, self.policy_stats, self.refresh_stats):
+            for gid in [gid for gid in stats if gid not in keep]:
+                del stats[gid]
 
     def health(self) -> dict:
         now = time.time()
@@ -2176,44 +2373,55 @@ class ScalingController:
         }
 
     def render_metrics(self) -> str:
-        """Prometheus text exposition format"""
-        def esc(value: str) -> str:
-            return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        """Prometheus text exposition format; every metric is described in docs/monitoring.md"""
+        gauge = telemetry.gauge
+        groups = list(self.group_stats.items())
+        now = self.clock()
+
+        def of_groups(key: str) -> list:
+            return [({"group": stats["name"]}, stats[key]) for _, stats in groups]
+
+        policies = [
+            ({"group": stats["name"], "policy": ev.rule.id, "metric": ev.rule.metric_name,
+              "operator": ev.rule.comparison_operator}, ev)
+            for gid, stats in groups for ev in self.policy_stats.get(gid, ())
+        ]
+        refreshes = [({"group": stats["name"], "status": self.refresh_stats[gid][0]}, self.refresh_stats[gid][1])
+                     for gid, stats in groups if gid in self.refresh_stats]
 
         lines = [
-            "# HELP ovirt_autoscaler_up Controller main loop is alive and recent",
-            "# TYPE ovirt_autoscaler_up gauge",
-            f"ovirt_autoscaler_up {1 if self.health()['healthy'] else 0}",
-            "# HELP ovirt_autoscaler_leader This instance holds the controller lock",
-            "# TYPE ovirt_autoscaler_leader gauge",
-            f"ovirt_autoscaler_leader {1 if self.is_leader else 0}",
-            "# HELP ovirt_autoscaler_last_loop_timestamp_seconds Last completed main loop iteration",
-            "# TYPE ovirt_autoscaler_last_loop_timestamp_seconds gauge",
-            f"ovirt_autoscaler_last_loop_timestamp_seconds {self.last_loop_at or 0}",
-            "# HELP ovirt_autoscaler_background_tasks Running background tasks",
-            "# TYPE ovirt_autoscaler_background_tasks gauge",
-            f"ovirt_autoscaler_background_tasks {len(self._tasks)}",
-            "# HELP ovirt_autoscaler_group_desired_capacity Desired capacity of the group",
-            "# TYPE ovirt_autoscaler_group_desired_capacity gauge",
-        ]
-        for stats in self.group_stats.values():
-            lines.append(f'ovirt_autoscaler_group_desired_capacity{{group="{esc(stats["name"])}"}} {stats["desired"]}')
+            *gauge("build_info", "The version of the service, always 1", [({"version": __version__}, 1)]),
+            *gauge("up", "Controller main loop is alive and recent", [({}, int(self.health()["healthy"]))]),
+            *gauge("leader", "This instance holds the controller lease", [({}, int(self.is_leader))]),
+            *gauge("last_loop_timestamp_seconds", "Last completed main loop iteration",
+                   [({}, self.last_loop_at or 0)]),
+            *gauge("background_tasks", "Running background tasks", [({}, len(self._tasks))]),
 
-        lines += [
-            "# HELP ovirt_autoscaler_group_instances Instances of the group by state",
-            "# TYPE ovirt_autoscaler_group_instances gauge",
-        ]
-        for stats in self.group_stats.values():
-            for state in ("serving", "provisioned", "pending", "draining", "failed"):
-                lines.append(
-                    f'ovirt_autoscaler_group_instances{{group="{esc(stats["name"])}",state="{state}"}} {stats[state]}'
-                )
+            *gauge("group_last_evaluation_timestamp_seconds", "Last evaluation of the group that got to its instances",
+                   of_groups("updated_at")),
+            *gauge("group_desired_capacity", "Desired capacity of the group", of_groups("desired")),
+            *gauge("group_min_size", "min_size of the group", of_groups("min")),
+            *gauge("group_max_size", "max_size of the group", of_groups("max")),
+            *gauge("group_capacity_limit", "Instances the group can have: max_size, or fewer when the cluster "
+                   "profile holds fewer", of_groups("limit")),
+            *gauge("group_instances", "Instances of the group by state; the states overlap",
+                   [({"group": stats["name"], "state": state}, count)
+                    for _, stats in groups for state, count in stats["instances"].items()]),
+            *gauge("group_oldest_launch_age_seconds", "Age of the oldest VM that is not in service yet, 0 without one",
+                   [({"group": stats["name"]},
+                     max(0.0, (now - stats["oldest_launch"]).total_seconds()) if stats["oldest_launch"] else 0)
+                    for _, stats in groups]),
+            *gauge("group_refresh_progress_percent", "Progress of the active instance refresh, none without one",
+                   refreshes),
 
-        lines += [
-            "# HELP ovirt_autoscaler_actions_total Scaling actions since start",
-            "# TYPE ovirt_autoscaler_actions_total counter",
+            *gauge("policy_value", "The metric of the scaling policy at its last evaluation, none without data",
+                   [(labels, ev.value) for labels, ev in policies]),
+            *gauge("policy_threshold", "The threshold of the scaling policy",
+                   [(labels, ev.threshold) for labels, ev in policies]),
+            *gauge("policy_triggered", "The value is past the threshold", [(labels, int(ev.triggered))
+                                                                           for labels, ev in policies]),
+            *gauge("policy_has_data", "The metrics source had data for the policy", [(labels, int(ev.value is not None))
+                                                                                     for labels, ev in policies]),
+            *telemetry.render(),
         ]
-        for (group_name, action), count in sorted(self.actions.items()):
-            lines.append(f'ovirt_autoscaler_actions_total{{group="{esc(group_name)}",action="{action}"}} {count}')
-
         return "\n".join(lines) + "\n"

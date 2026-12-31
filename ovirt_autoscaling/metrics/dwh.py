@@ -17,7 +17,7 @@ from pathlib import Path
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import URL
 
-from ovirt_autoscaling import config
+from ovirt_autoscaling import config, telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +92,9 @@ class DwhSource:
         if not ids:
             return {}
         minutes = max(int(minutes), MIN_WINDOW_MINUTES)
-        async with self._get_engine().connect() as conn:
-            rows = await conn.execute(_samples_query(column), {"vm_ids": list(ids), "minutes": minutes})
+        with telemetry.request(self.name):
+            async with self._get_engine().connect() as conn:
+                rows = await conn.execute(_samples_query(column), {"vm_ids": list(ids), "minutes": minutes})
             return {ids[row.vm_id]: float(row.value) for row in rows if row.value is not None}
 
     async def average(self, metric: str, vms: dict[str, str], minutes: int) -> float:

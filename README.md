@@ -24,6 +24,8 @@ background controller that keeps every group at the capacity it needs.
   metadata service, through ovirt-ovn-metadata-agent on the hypervisors
   (`ovirt-ovn-metadata-agent-autoscaling`) or the API; a lifecycle helper in the VM runs
   scripts on these events and completes lifecycle hooks.
+- **Monitoring** ([docs/monitoring.md](docs/monitoring.md)): Prometheus metrics of the service
+  and its groups, with alert rules.
 
 ## How a group is scaled
 
@@ -96,8 +98,12 @@ shrinks; an instance without data counts as fully loaded.
 
 ### Removing instances
 
-Removing an instance takes several cycles. The candidate (never one protected from scale in;
-an instance of an older launch template version first, then the lowest load) gets the
+When a group shrinks, instances that have not been in service yet go first (never ones
+protected from scale in): their launch is cancelled and the VM is deleted right away, without a
+termination notice or terminating hooks.
+
+Removing an instance in service takes several cycles. The candidate (never one protected from
+scale in; an instance of an older launch template version first, then the lowest load) gets the
 termination notice of the group (`termination_notice_seconds`, default 120): it no longer
 counts, but the VM works until `termination_time`, and the removal is cancelled if the group
 needs the capacity again meanwhile. Then its load balancer members take no new connections for
@@ -125,8 +131,10 @@ disk grown to `disk_size_gb`. Then the VM is started; once the guest agent repor
 address the launching lifecycle hooks run; once they are completed (at once without hooks) the
 instance becomes a member of the load balancer pools of its group, then it is in service. Any
 failure marks it `failed`; the watchdog removes failed
-instances and the group gets a replacement. After a restart, instances that were still starting
-are resumed with the version they were created with.
+instances and the group gets a replacement. An engine that does not answer (it is being
+restarted) is not a failure: the launch waits for it for up to 10 minutes and goes on. After a
+restart of this service, instances that were still starting are resumed with the version they
+were created with.
 
 ## Launch templates
 
@@ -227,6 +235,7 @@ url = http://prometheus.example.com:9090
 | `API` | `host` / `port` | `127.0.0.1` / `8098` | API listen address (behind the engine's Apache) |
 | `API` | `root-path` | — | Path prefix of the proxy, for the links of `/docs`; `auto.conf` sets `/ovirt-autoscaling-api` |
 | `API` | `public-url` | `https://<host of [OVIRT] url>/ovirt-autoscaling-api` | The API as VMs and notification receivers reach it: `CompleteUrl` of lifecycle actions, `{{ api_url }}` |
+| `API` | `metrics-token` | — | When set, `/metrics` needs `Authorization: Bearer <token>`; open otherwise |
 | `API` | `reload` | `false` | uvicorn auto-reload (development only) |
 | `LOGGING` | `level` | `INFO` | |
 | `AUTH` | `auth-plugin` | `role` | Who may use the API: `role`, `group` or `username` (see *Authentication*) |
@@ -263,6 +272,7 @@ url = http://prometheus.example.com:9090
 | `CONTROLLER` | `thread-pool-size` | `32` | Threads for other synchronous calls (DNS resolution, ...) |
 | `CONTROLLER` | `activity-retention-days` | `42` | Activities of the groups older than this are deleted |
 | `CONTROLLER` | `health-check-interval` | `30` | Seconds between the health checks of a group (see [docs/load-balancing.md](docs/load-balancing.md#health-checks)) |
+| `CONTROLLER` | `unknown-vm-timeout` | `600` | Seconds a VM may be `unknown` (the engine does not reach its host) before it is replaced; `0`: on two checks in a row, like a VM that is down |
 | `LOAD_BALANCING` | `keystone-url` | `https://<host of [OVIRT] url>:35357/v2.0` | Keystone of ovirt-provider-ovn; its catalog names the Octavia and networking endpoints |
 | `LOAD_BALANCING` | `username` / `password` | `[OVIRT] username` / `password` | The engine user the provider is asked as |
 | `LOAD_BALANCING` | `ca-file` | `[OVIRT] ca-file` | CA of the provider's certificate |
@@ -494,9 +504,10 @@ new leader resumes it.
 ### Health and metrics
 
 - `GET /healthz`: 200 while the controller loop is alive, 503 otherwise
-- `GET /metrics`: Prometheus metrics (`ovirt_autoscaler_up`, `ovirt_autoscaler_leader`,
-  `ovirt_autoscaler_group_desired_capacity`, `ovirt_autoscaler_group_instances{state}`,
-  `ovirt_autoscaler_actions_total`, ...)
+- `GET /metrics`: Prometheus metrics of the service, its groups and scaling policies, launches,
+  failures, notifications and requests to the engine; open unless `[API] metrics-token` is set
+
+All metrics, the scrape configuration and alert rules: [docs/monitoring.md](docs/monitoring.md).
 
 ## API v2
 
@@ -559,7 +570,8 @@ The 1.x paths (`/autoscaling_groups`, `/scaling_rules`, ...) are gone.
 
 Every `/v2` path but `/v2/tokens` and `/v2/lifecycle-actions/{token}/...` needs an SSO token of the engine, as
 `Authorization: Bearer <token>` or `X-Auth-Token: <token>`; without one the answer is 401, for
-a user `[AUTH] auth-plugin` does not allow 403. `/healthz` and `/metrics` are open.
+a user `[AUTH] auth-plugin` does not allow 403. `/healthz` is open, and so is `/metrics` unless
+`[API] metrics-token` is set.
 `/v2/instances/{vm_id}/metadata` and `.../complete-lifecycle-action` also take the instance
 token of that VM, and the metadata the role `[AUTH] metadata-reader-role-id`.
 

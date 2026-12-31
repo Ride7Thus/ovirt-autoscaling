@@ -74,6 +74,10 @@ The controller works on the refresh after the health checks and replacements of 
      now).
    - The chosen instances get `rebalance_recommended_at`. Their metadata will show it as the
      rebalance recommendation (stage 11).
+   - An instance of another version that is still launching (created just before the refresh, or
+     left by the one before) is deleted right away, and the group launches the target version.
+     Instances protected from scale in are launched to the end, unless the preference is
+     `Refresh`.
 2. **Batches.** A batch starts only when nothing is launching or warming up.
    - **Warming up** means a new instance since the start of the refresh that is not yet:
      - in service (its launching hooks completed: a client waits there for what it needs, e.g.

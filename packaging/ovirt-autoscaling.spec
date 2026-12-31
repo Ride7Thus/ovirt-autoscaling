@@ -232,7 +232,7 @@ fi
 
 %files common
 %license LICENSE
-%doc README.md AUTHORS
+%doc README.md AUTHORS docs/monitoring.md docs/monitoring
 %dir %attr(0750,root,%{service}) %{_sysconfdir}/%{service}
 %dir %attr(0750,root,%{service}) %{_sysconfdir}/%{service}/conf.d
 %config(noreplace) %attr(0640,root,%{service}) %{_sysconfdir}/%{service}/%{service}.conf
@@ -259,6 +259,28 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Thu Dec 31 2026 Ride7Thus <dred924@gmail.com> - 2.1.3-1
+- 2.1.3: created_at and updated_at of the API are in UTC with a time zone, as
+  the contract says, also when the PostgreSQL server is not in UTC; a VM that
+  is slow to start is no longer logged as an error
+- /metrics: failures by operation, launch duration, the age of the oldest
+  launch, sizes and limit of the groups, unhealthy and standby instances,
+  values of the scaling policies, instance refreshes, notifications, requests
+  to the engine, the provider and the metrics source; [API] metrics-token;
+  docs/monitoring.md with alert rules
+- A VM that disappears after its launching hooks sends LAUNCH_ERROR, like any
+  other failed launch
+- A group that shrinks gives up instances still launching before instances in
+  service; an instance refresh no longer waits for launches of an older version;
+  no VM is created from a version the group has just left
+- A launch goes on after a restart of the engine instead of failing; the
+  deletion of an instance ends its launch
+- A VM whose status is unknown (the engine lost its host) is replaced after
+  [CONTROLLER] unknown-vm-timeout, 10 minutes by default, instead of on the
+  second health check
+- SQLite: a group whose desired capacity was adjusted no longer waits 30 s for
+  its own transaction ("database is locked")
+
 * Tue Dec 29 2026 Ride7Thus <dred924@gmail.com> - 2.1.2-1
 - 2.1.2: oVirt events: the deletion event names the disks that were detached
   and kept; a VM that cannot be deleted gets a warning with the engine error

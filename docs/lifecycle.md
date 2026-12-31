@@ -197,6 +197,7 @@ it:
 
 | Removal | Terminating hooks | Notice and drain of the members |
 |---|---|---|
+| scale in or instance refresh, of an instance that has not been in service yet | no | no |
 | scale in, `set-desired-capacity`, `DELETE` without `force`, instance refresh, maximum instance lifetime, an `Unhealthy` instance (the `ovirt` or `lb` health check, `set-health`) | yes | yes |
 | `DELETE /v2/instances/{vm_id}?force=true` | no (open actions are abandoned) | no |
 | the deletion of the group | no | no |

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import ovirtsdk4 as sdk
 import ovirtsdk4.types as types
 
-from ovirt_autoscaling import config
+from ovirt_autoscaling import config, telemetry
 from ovirt_autoscaling.launch import TEMPLATE_INIT_FIELDS, LaunchSpec
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,14 @@ def _is_transport_error(e: Exception) -> bool:
     return isinstance(e, sdk.Error) and getattr(e, 'code', None) is None
 
 
+def is_outage(e: BaseException) -> bool:
+    """
+    The engine did not answer, or not as the engine (it restarts: the 502..504 of Apache, the HTML
+    404 of a server still starting): the request says nothing about the VM and can be repeated
+    """
+    return isinstance(e, sdk.Error) and (_is_transport_error(e) or getattr(e, 'code', None) in (502, 503, 504))
+
+
 class OVirtClient:
     """
     Asynchronous oVirt client: runs synchronous SDK calls in its own small thread pool.
@@ -148,10 +156,16 @@ class OVirtClient:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
 
+    @staticmethod
+    def _measured(fn, conn, *args):
+        """An object that is gone is an answer, not an error of the engine"""
+        with telemetry.request(telemetry.ENGINE, expected=lambda e: isinstance(e, sdk.NotFoundError)):
+            return fn(conn, *args)
+
     def _call(self, fn, *args, retry: bool = True):
         conn = self._connection()
         try:
-            return fn(conn, *args)
+            return self._measured(fn, conn, *args)
         except Exception as e:
             if not _is_transport_error(e):
                 raise
@@ -159,7 +173,7 @@ class OVirtClient:
             if not retry:
                 raise
             logger.warning(f"[ovirt] Connection error, reconnecting: {e}")
-            return fn(self._connection(), *args)
+            return self._measured(fn, self._connection(), *args)
 
     async def _run(self, fn, *args, retry: bool = True):
         if self._executor is None:
@@ -344,7 +358,10 @@ class OVirtClient:
         return False
 
     async def start_vm(self, ovirt_id: str, ctx: str) -> bool:
-        """Bring the VM to 'up'. True when it is up"""
+        """
+        Bring the VM to 'up'. True when it is up; False when it is not yet: it may still be
+        starting (a slow guest), or it could not be started, which is logged here
+        """
         vm = await self.get_vm(ovirt_id)
         if vm is None:
             raise VmNotFound(ovirt_id)
@@ -365,6 +382,10 @@ class OVirtClient:
             logger.info(f"{ctx} VM is up")
             return True
 
+        if status in TRANSITIONAL_STATES:
+            logger.info(f"{ctx} Still in state '{status}'")
+            return False
+
         if status not in STARTABLE_STATES:
             logger.warning(f"{ctx} In non-startable state '{status}'")
             return False
@@ -381,11 +402,15 @@ class OVirtClient:
                 vm = await self.get_vm(ovirt_id)
             except Exception:
                 continue
-            if vm_status(vm) == 'up':
+            status = vm_status(vm)
+            if status == 'up':
                 logger.info(f"{ctx} Started successfully")
                 return True
 
-        logger.error(f"{ctx} Did not reach 'up' state")
+        if status in TRANSITIONAL_STATES:
+            logger.info(f"{ctx} Starting, in state '{status}'")
+        else:
+            logger.error(f"{ctx} Did not reach 'up' state, it is '{status}'")
         return False
 
     async def _wait_for_status(self, ovirt_id: str, wanted: str, attempts: int) -> bool | None:

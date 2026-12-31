@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 
 import aiohttp
 
+from ovirt_autoscaling import telemetry
+
 logger = logging.getLogger(__name__)
 
 TAG = "ovirt-autoscaling"
@@ -144,21 +146,24 @@ class ProviderClient:
     # HTTP
     # ------------------------------------------------------------------
 
-    async def _send(self, method: str, url: str, body: dict | None, token: str | None, params: dict | None = None):
+    async def _send(self, method: str, url: str, body: dict | None, token: str | None, params: dict | None = None,
+                    expected: tuple[int, ...] = (404,)):
+        """`expected`: statuses that are answers, not errors of the provider (telemetry)"""
         headers = dict(HEADERS)
         if token:
             headers["X-Auth-Token"] = token
         try:
-            async with self._get_session().request(method, url, json=body, params=params, headers=headers) as r:
-                text = await r.text()
-                if r.status >= 400:
-                    raise ProviderError(f"{method} {url.split('?')[0]}: HTTP {r.status} {_message(text)}", r.status)
-                if not text:
-                    return None
-                try:
-                    return await r.json(content_type=None)
-                except ValueError:
-                    raise ProviderError(f"{method} {url}: the provider answered no JSON", r.status) from None
+            with telemetry.request(telemetry.PROVIDER, expected=lambda e: getattr(e, "status", None) in expected):
+                async with self._get_session().request(method, url, json=body, params=params, headers=headers) as r:
+                    text = await r.text()
+                    if r.status >= 400:
+                        raise ProviderError(f"{method} {url.split('?')[0]}: HTTP {r.status} {_message(text)}", r.status)
+                    if not text:
+                        return None
+                    try:
+                        return await r.json(content_type=None)
+                    except ValueError:
+                        raise ProviderError(f"{method} {url}: the provider answered no JSON", r.status) from None
         except aiohttp.ClientError as e:
             raise ProviderError(f"Cannot reach ovirt-provider-ovn: {e}") from e
         except asyncio.TimeoutError:
@@ -168,7 +173,8 @@ class ProviderClient:
                     params: dict | None = None):
         token = await self._valid_token()
         try:
-            return await self._send(method, self._url(service, path), body, token, params)
+            # 401: the token expired, a new one is asked for
+            return await self._send(method, self._url(service, path), body, token, params, expected=(401, 404))
         except ProviderError as e:
             if e.status != 401:
                 raise
