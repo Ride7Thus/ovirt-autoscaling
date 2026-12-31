@@ -211,6 +211,7 @@ def touch_group(name: str):
         FAILURES.touch(group=name, operation=operation)
     for status in REFRESH_ENDINGS:
         REFRESHES.touch(group=name, status=status)
+    LAUNCH_DURATION.touch(group=name)
 
 
 def render() -> list[str]:

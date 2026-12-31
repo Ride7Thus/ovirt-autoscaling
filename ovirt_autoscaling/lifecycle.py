@@ -36,6 +36,9 @@ TERMINATING_PROCEED = "Terminating:Proceed"
 ENTERING_STANDBY = "EnteringStandby"
 STANDBY = "Standby"
 DETACHING = "Detaching"
+# of an instance that has not been in service yet (one that leaves standby is Pending again, but
+# provisioned)
+LAUNCH_STATES = (PENDING, PENDING_WAIT)
 STATES = (PENDING, PENDING_WAIT, IN_SERVICE, TERMINATION_NOTICE, TERMINATING, TERMINATING_WAIT,
           TERMINATING_PROCEED, ENTERING_STANDBY, STANDBY, DETACHING)
 

@@ -109,6 +109,9 @@ The `operation` of `failures_total`:
 | `delete` | The VM could not be deleted. It is tried again, and every attempt counts |
 | `evaluate` | The evaluation of the group ended with an exception |
 
+A launch that the group no longer needs and cancels, or that is removed through the API, is not a
+failure.
+
 `launch_duration_seconds` includes the launching hooks and the registration in the load
 balancers, but not the copying of the disks if the engine finishes it before it answers. An
 instance that returns from standby does not count.

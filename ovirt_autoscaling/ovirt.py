@@ -88,6 +88,14 @@ def _is_transport_error(e: Exception) -> bool:
     return isinstance(e, sdk.Error) and getattr(e, 'code', None) is None
 
 
+def is_outage(e: BaseException) -> bool:
+    """
+    The engine did not answer, or not as the engine (it restarts: the 502..504 of Apache, the HTML
+    404 of a server still starting): the request says nothing about the VM and can be repeated
+    """
+    return isinstance(e, sdk.Error) and (_is_transport_error(e) or getattr(e, 'code', None) in (502, 503, 504))
+
+
 class OVirtClient:
     """
     Asynchronous oVirt client: runs synchronous SDK calls in its own small thread pool.

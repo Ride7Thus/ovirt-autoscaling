@@ -299,6 +299,24 @@ async def mark_instance_draining(db: AsyncSession, instance_id, termination_time
         status="terminating", termination_requested=None, lifecycle_state=state, termination_time=termination_time
     )
 
+async def cancel_instance_launch(db: AsyncSession, instance_id, now: datetime) -> bool:
+    """
+    The controller no longer needs an instance that has not been in service yet: it is deleted
+    right away, its open launching actions are abandoned. False when it is in service, failed or
+    being removed meanwhile.
+    """
+    cancelled = await _update_instance_if(
+        db, instance_id,
+        Instance.status.notin_(lifecycle.NOT_SERVING) & Instance.provisioned.is_(False)
+        & Instance.lifecycle_state.in_(lifecycle.LAUNCH_STATES),
+        status="terminating", termination_requested="immediate", termination_time=None,
+        lifecycle_state=lifecycle.TERMINATING_PROCEED
+    )
+    if cancelled:
+        await _complete_open_actions(db, instance_id, lifecycle.ABANDON, "cancelled", now)
+        await db.commit()
+    return cancelled
+
 async def cancel_instance_drain(db: AsyncSession, instance_id) -> bool:
     """
     Return an instance in its termination notice to service; not once the termination has

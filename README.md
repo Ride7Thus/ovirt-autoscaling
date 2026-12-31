@@ -98,8 +98,12 @@ shrinks; an instance without data counts as fully loaded.
 
 ### Removing instances
 
-Removing an instance takes several cycles. The candidate (never one protected from scale in;
-an instance of an older launch template version first, then the lowest load) gets the
+When a group shrinks, instances that have not been in service yet go first (never ones
+protected from scale in): their launch is cancelled and the VM is deleted right away, without a
+termination notice or terminating hooks.
+
+Removing an instance in service takes several cycles. The candidate (never one protected from
+scale in; an instance of an older launch template version first, then the lowest load) gets the
 termination notice of the group (`termination_notice_seconds`, default 120): it no longer
 counts, but the VM works until `termination_time`, and the removal is cancelled if the group
 needs the capacity again meanwhile. Then its load balancer members take no new connections for
@@ -127,8 +131,10 @@ disk grown to `disk_size_gb`. Then the VM is started; once the guest agent repor
 address the launching lifecycle hooks run; once they are completed (at once without hooks) the
 instance becomes a member of the load balancer pools of its group, then it is in service. Any
 failure marks it `failed`; the watchdog removes failed
-instances and the group gets a replacement. After a restart, instances that were still starting
-are resumed with the version they were created with.
+instances and the group gets a replacement. An engine that does not answer (it is being
+restarted) is not a failure: the launch waits for it for up to 10 minutes and goes on. After a
+restart of this service, instances that were still starting are resumed with the version they
+were created with.
 
 ## Launch templates
 

@@ -270,6 +270,11 @@ fi
   docs/monitoring.md with alert rules
 - A VM that disappears after its launching hooks sends LAUNCH_ERROR, like any
   other failed launch
+- A group that shrinks gives up instances still launching before instances in
+  service; an instance refresh no longer waits for launches of an older version;
+  no VM is created from a version the group has just left
+- A launch goes on after a restart of the engine instead of failing; the
+  deletion of an instance ends its launch
 
 * Tue Dec 29 2026 Ride7Thus <dred924@gmail.com> - 2.1.2-1
 - 2.1.2: oVirt events: the deletion event names the disks that were detached
