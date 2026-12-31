@@ -427,6 +427,9 @@ class ScalingController:
 
     async def _set_desired(self, db, group, desired: int):
         await update_autoscaling_group(db, group.id, {"desired_capacity": desired})
+        # it reads the row again after its commit: on SQLite that transaction would lock out the
+        # other sessions of this evaluation
+        await self._end_read(db)
         group.desired_capacity = desired
 
     async def evaluate_and_scale(self, group_id: str):

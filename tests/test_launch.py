@@ -379,6 +379,20 @@ def test_profile_limit_counts_the_vms_of_the_version():
 
 
 @requires_db
+def test_a_changed_desired_capacity_leaves_no_transaction_open():
+    """SQLite: the other sessions of the evaluation would wait 30 s for it and fail"""
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=5, max_size=10)
+        controller = make_controller()
+        async with get_db() as db:
+            await controller._set_desired(db, group, 2)
+            assert not db.in_transaction() and group.desired_capacity == 2
+
+    run_with_db(scenario)
+
+
+@requires_db
 def test_a_resumed_vm_is_prepared_with_the_version_it_was_created_with():
     async def scenario():
         async with get_db() as db:
