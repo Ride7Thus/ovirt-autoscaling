@@ -275,6 +275,9 @@ fi
   no VM is created from a version the group has just left
 - A launch goes on after a restart of the engine instead of failing; the
   deletion of an instance ends its launch
+- A VM whose status is unknown (the engine lost its host) is replaced after
+  [CONTROLLER] unknown-vm-timeout, 10 minutes by default, instead of on the
+  second health check
 
 * Tue Dec 29 2026 Ride7Thus <dred924@gmail.com> - 2.1.2-1
 - 2.1.2: oVirt events: the deletion event names the disks that were detached

@@ -126,8 +126,16 @@ of a group whose `health_check_grace_period` (300 s after they went in service) 
 
 | `health_check_type` | Unhealthy when |
 |---|---|
-| `ovirt` (default) | the VM is `down`, `paused`, `suspended`, `not_responding` or `unknown` on two checks in a row |
+| `ovirt` (default) | the VM is `down`, `paused`, `suspended` or `not_responding` on two checks in a row, or `unknown` for `[CONTROLLER] unknown-vm-timeout` (600 s) |
 | `lb` | as `ovirt`, or the health monitor of one of its pools reports its member in `ERROR` |
+
+`unknown` means that the engine does not reach the host of the VM. The VM may well be running, and
+all VMs of the host get this status at once, so a short loss of the connection must not replace
+them. The time starts again when the VM is seen in another state or the engine does not answer. If
+the host is really lost, its VMs are replaced after this time; with power management the engine
+fences the host, its VMs become `down`, and two checks are enough. `0` treats `unknown` like
+`down`. The `lb` health check does not wait: a member in `ERROR` is unhealthy whatever the engine
+says.
 
 `lb` needs a health monitor on the pool and `ovn-sb-remote` in the provider configuration (the
 member status comes from the OVN southbound database); `NO_MONITOR` counts as healthy, and a

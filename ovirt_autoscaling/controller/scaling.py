@@ -71,7 +71,10 @@ IMMEDIATE = "immediate"  # delete right away
 MAX_LAUNCH_OUTAGES = 5
 
 # A VM seen in one of these states on two health checks in a row is unhealthy
-BAD_VM_STATUSES = ("down", "paused", "suspended", "not_responding", "unknown")
+BAD_VM_STATUSES = ("down", "paused", "suspended", "not_responding")
+# The engine does not reach the host of the VM: the VM may be running, so it gets
+# [CONTROLLER] unknown-vm-timeout to come back
+UNKNOWN = "unknown"
 
 
 def detached_disks_message(disks: list[tuple[str, str]]) -> str | None:
@@ -191,6 +194,7 @@ class ScalingController:
         self._group_profiles: dict[str, dict] = {}                 # group id -> NIC -> vNIC profile id it launches with
         self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
         self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
+        self._vm_unknown: dict[str, datetime] = {}                 # VM id -> 'unknown' on every health check since
         self._health_checked: dict[str, datetime] = {}             # group id -> last health check
 
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
@@ -302,6 +306,9 @@ class ScalingController:
             self._lease_until = started + self.lease_ttl
             if not self.is_leader:
                 logger.info("[leader] Acquired the controller lease, this instance is active")
+                # what it saw when it was active before says nothing about the time in between
+                self._vm_bad.clear()
+                self._vm_unknown.clear()
             self.is_leader = True
             return True
 
@@ -757,9 +764,9 @@ class ScalingController:
     async def _check_health(self, group, state: GroupState) -> bool:
         """
         Every [CONTROLLER] health-check-interval, instances in service past the grace period of
-        the group: a VM down, paused, ... on two checks in a row is unhealthy; with the 'lb'
-        health check also a member the pool's health monitor reports in ERROR. True when an
-        instance was marked unhealthy.
+        the group: a VM down, paused, ... on two checks in a row is unhealthy, one 'unknown' on
+        all checks of [CONTROLLER] unknown-vm-timeout; with the 'lb' health check also a member
+        the pool's health monitor reports in ERROR. True when an instance was marked unhealthy.
         """
         gid = str(group.id)
         now = self.clock()
@@ -774,6 +781,7 @@ class ScalingController:
         for inst in state.instances:
             if str(inst.instance_id) not in checked:
                 self._vm_bad.pop(str(inst.instance_id), None)
+                self._vm_unknown.pop(str(inst.instance_id), None)
         if not candidates:
             return False
 
@@ -790,7 +798,10 @@ class ScalingController:
         for inst, vm in zip(candidates, vms):
             iid = str(inst.instance_id)
             if isinstance(vm, BaseException) or vm is None:
-                continue  # unknown; a VM that is gone is removed by the cleanup
+                # no answer; a VM that is gone is removed by the cleanup. An engine that has just
+                # restarted does not know the VMs of its hosts yet: they get the full time again
+                self._vm_unknown.pop(iid, None)
+                continue
             reason = None
             status = vm_status(vm)
             if status in BAD_VM_STATUSES:
@@ -799,6 +810,17 @@ class ScalingController:
                     reason = f"The VM is {status}"
             else:
                 self._vm_bad.pop(iid, None)
+            if status != UNKNOWN:
+                if self._vm_unknown.pop(iid, None):
+                    logger.info(f"[{group.name}] The engine sees VM {iid} again: {status}")
+            elif iid not in self._vm_unknown:
+                self._vm_unknown[iid] = now
+                logger.warning(f"[{group.name}] The status of VM {iid} is unknown, the engine does not reach its "
+                               f"host; it is replaced if that lasts {config.UNKNOWN_VM_TIMEOUT}s")
+            else:
+                lasted = int((now - self._vm_unknown[iid]).total_seconds())
+                if lasted >= config.UNKNOWN_VM_TIMEOUT:
+                    reason = f"The status of the VM has been unknown for {lasted}s"
             if reason is None and iid in errors:
                 reason = f"The health monitor of load balancer pool {', '.join(errors[iid])} reports an error"
             if reason is None:
@@ -807,6 +829,7 @@ class ScalingController:
                 if not await lb_crud.mark_unhealthy(db, iid, reason):
                     continue
             self._vm_bad.pop(iid, None)
+            self._vm_unknown.pop(iid, None)
             name = await self._vm_name(inst, group.naming_template)
             logger.warning(f"[{group.name}:{name}] The instance is unhealthy: {reason}")
             self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}",

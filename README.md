@@ -272,6 +272,7 @@ url = http://prometheus.example.com:9090
 | `CONTROLLER` | `thread-pool-size` | `32` | Threads for other synchronous calls (DNS resolution, ...) |
 | `CONTROLLER` | `activity-retention-days` | `42` | Activities of the groups older than this are deleted |
 | `CONTROLLER` | `health-check-interval` | `30` | Seconds between the health checks of a group (see [docs/load-balancing.md](docs/load-balancing.md#health-checks)) |
+| `CONTROLLER` | `unknown-vm-timeout` | `600` | Seconds a VM may be `unknown` (the engine does not reach its host) before it is replaced; `0`: on two checks in a row, like a VM that is down |
 | `LOAD_BALANCING` | `keystone-url` | `https://<host of [OVIRT] url>:35357/v2.0` | Keystone of ovirt-provider-ovn; its catalog names the Octavia and networking endpoints |
 | `LOAD_BALANCING` | `username` / `password` | `[OVIRT] username` / `password` | The engine user the provider is asked as |
 | `LOAD_BALANCING` | `ca-file` | `[OVIRT] ca-file` | CA of the provider's certificate |
