@@ -174,6 +174,8 @@ class FakeOVirt:
         self.kept_disks: list[str] = []               # detached before their VM was deleted
         self.owns: dict[str, object] = {}             # VM id -> OwnDisks of its last destroy_vm
         self.detach_ok = True
+        self.storage_ok = True                        # False: a VM is deleted without its disks
+        self.left_disks: set[str] = set()             # illegal: their VM is deleted, they are not
         self.delete_errors: dict[str, str] = {}       # like OVirtClient.delete_errors
         self.events: list[str] = []
         self.event_vms: dict[str, str | None] = {}    # event description -> VM id it is linked to
@@ -256,10 +258,26 @@ class FakeOVirt:
             self.kept_disks.append(disk_id)
             if detached is not None:
                 detached.append((disk_id, attached[disk_id]))
-        self.deleted_disks.extend(d for d in attached if d not in foreign)
+        mine = [d for d in attached if d not in foreign]
+        if self.storage_ok:
+            self.deleted_disks.extend(mine)
+        else:
+            self.left_disks.update(mine)
         self.disks.pop(ovirt_id, None)
+        existed = self.vms.pop(ovirt_id, None) is not None
+        if existed and mine and not self.storage_ok:
+            self.delete_errors[ovirt_id] = 'Failed to delete: Fault detail is "[]". HTTP response code is 400.'
+            return False
         self.destroyed.append(ovirt_id)
-        self.vms.pop(ovirt_id, None)
+        return True
+
+    async def delete_own_disks(self, ovirt_id, ctx, own):
+        left = self.left_disks & (own.ids or set())
+        if left and not self.storage_ok:
+            self.delete_errors[str(ovirt_id)] = "The Storage Domain is not active"
+            return False
+        self.left_disks -= left
+        self.deleted_disks.extend(sorted(left))
         return True
 
     async def add_event(self, event):
@@ -548,7 +566,7 @@ class FakeDispatcher:
 
     async def drain(self, timeout=5):
         while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            await asyncio.wait(list(self._tasks))
 
     async def close(self):
         pass
@@ -590,6 +608,8 @@ def make_controller(ovirt=None, metrics=None, clock=None, provider=None):
 async def settle(controller):
     """Wait for the background tasks the controller started (and the ones they start)"""
     while controller._tasks:
-        await asyncio.gather(*list(controller._tasks), return_exceptions=True)
+        # not gather(): with every task done already it does not yield to the loop, and the
+        # callbacks that take them out of _tasks would never run
+        await asyncio.wait(list(controller._tasks))
     await controller.notifier.drain()
     await controller.dispatcher.drain()

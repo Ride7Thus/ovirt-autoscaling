@@ -317,6 +317,21 @@ async def cancel_instance_launch(db: AsyncSession, instance_id, now: datetime) -
         await db.commit()
     return cancelled
 
+async def mark_instance_gone(db: AsyncSession, instance_id, now: datetime) -> bool:
+    """
+    The VM of a serving instance was deleted outside the service: the instance serves no longer,
+    its open actions are abandoned. False when it was not serving.
+    """
+    marked = await _update_instance_if(
+        db, instance_id, Instance.status.notin_(lifecycle.NOT_SERVING),
+        status="terminating", termination_requested=None, termination_time=None,
+        lifecycle_state=lifecycle.TERMINATING_PROCEED
+    )
+    if marked:
+        await _complete_open_actions(db, instance_id, lifecycle.ABANDON, "cancelled", now)
+        await db.commit()
+    return marked
+
 async def cancel_instance_drain(db: AsyncSession, instance_id) -> bool:
     """
     Return an instance in its termination notice to service; not once the termination has

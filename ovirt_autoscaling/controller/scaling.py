@@ -37,6 +37,7 @@ from ovirt_autoscaling.db.crud import (
     list_autoscaling_groups,
     list_instances,
     mark_instance_draining,
+    mark_instance_gone,
     mark_instance_in_service,
     release_lease,
     request_instance_termination,
@@ -99,6 +100,8 @@ class GroupState:
     instances: list
     in_flight: int = 0   # creations scheduled whose DB row does not exist yet
     replacing: int = 0   # replacement creations whose DB row does not exist yet
+    # ids of the deleted VMs whose instance stays until their disks are deleted too
+    gone: frozenset[str] = frozenset()
 
     @property
     def failed(self) -> list:
@@ -138,7 +141,8 @@ class GroupState:
     @property
     def occupying_count(self) -> int:
         """VMs that use the resources of the cluster profile"""
-        return len([i for i in self.instances if _status(i) != FAILED]) + self.in_flight + self.replacing
+        return len([i for i in self.instances if _status(i) != FAILED and str(i.instance_id) not in self.gone]) \
+            + self.in_flight + self.replacing
 
 
 @dataclass(frozen=True)
@@ -181,6 +185,8 @@ class ScalingController:
         self.clock = lambda: datetime.now(timezone.utc)
         self._terminate_errors: set[str] = set()                   # TERMINATE_ERROR sent once per VM
         self._detached: dict[str, list] = {}                       # VM -> [(disk id, name)] detached, not yet reported
+        # deleted VMs whose instance stays until their disks are deleted too -> why they were deleted
+        self._vm_gone: dict[str, str] = {}
 
         # members of the instances in the load balancer pools of ovirt-provider-ovn
         self.lb = Balancer(ProviderClient.from_config(), ovirt=lambda: self.ovirt, clock=lambda: self.clock())
@@ -423,7 +429,7 @@ class ScalingController:
         instances = sorted(fresh.instances, key=lambda i: i.created_at)
         gid = str(group.id)
         return GroupState(instances, self._creating.get(gid, 0),
-                          sum(1 for g in self._replacing.values() if g == gid))
+                          sum(1 for g in self._replacing.values() if g == gid), frozenset(self._vm_gone))
 
     async def _set_desired(self, db, group, desired: int):
         await update_autoscaling_group(db, group.id, {"desired_capacity": desired})
@@ -860,7 +866,8 @@ class ScalingController:
             list(by_id), desired=group.desired_capacity, in_service=len(state.provisioned),
             pending=state.pending_count, total=state.serving_count + len(state.replacements) + state.replacing,
             replacing=len(replaced), terminating_unhealthy=sum(
-                1 for i in state.draining if i.health_status == lifecycle.UNHEALTHY),
+                1 for i in state.draining
+                if i.health_status == lifecycle.UNHEALTHY and str(i.instance_id) not in state.gone),
             min_pct=group.min_healthy_percentage, max_pct=group.max_healthy_percentage,
             room=None if profile_limit is None else profile_limit - state.occupying_count,
         )
@@ -1313,7 +1320,8 @@ class ScalingController:
                 own = OwnDisks(ids=frozenset(disk_ids) if disk_ids is not None else None,
                                template_id=launch.template_id)
                 try:
-                    removed = await self.ovirt.destroy_vm(ovirt_id, ctx, own)
+                    removed = (await self.ovirt.destroy_vm(ovirt_id, ctx, own)
+                               and await self.ovirt.delete_own_disks(ovirt_id, ctx, own))
                     error = self.ovirt.delete_errors.pop(ovirt_id, None)
                 except Exception as destroy_error:
                     removed, error = False, str(destroy_error)
@@ -1354,6 +1362,15 @@ class ScalingController:
                         raise
                     logger.info(f"{ctx} The engine answers again, the launch goes on")
         except VmNotFound:
+            try:
+                clean = await self.ovirt.delete_own_disks(ovirt_id, ctx, await self._own_disks(ovirt_id))
+            except Exception as e:
+                logger.error(f"{ctx} Could not read the disks the VM was created with: {e}")
+                clean = False
+            if not clean:
+                # its row names the disks: the deletion of the failed instance tries again
+                await self._mark_failed(ovirt_id, ctx, "The VM disappeared from oVirt", info, name)
+                return
             telemetry.FAILURES.inc(group=info.name, operation=telemetry.LAUNCH)
             logger.error(f"{ctx} VM disappeared from oVirt, removing it from DB")
             async with get_db() as db:
@@ -2047,22 +2064,25 @@ class ScalingController:
             return OwnDisks(template_id=str(version.template_id) if version is not None else None)
 
     def _spawn_delete(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                      notify: str | None = None, warn: bool = False, group_id: str | None = None) -> bool:
+                      notify: str | None = None, warn: bool = False, group_id: str | None = None,
+                      gone: bool = False) -> bool:
         if not self._claim(ovirt_id):
             return False
         self._spawn(
-            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, group_id=group_id),
+            self._delete_claimed(group_name, ovirt_id, hostname, reason, notify, warn, group_id=group_id, gone=gone),
             name=f"delete:{hostname}"
         )
         return True
 
     async def _delete_claimed(self, group_name: str, ovirt_id: str, hostname: str, reason: str,
-                              notify: str | None = None, warn: bool = False, group_id: str | None = None) -> bool:
+                              notify: str | None = None, warn: bool = False, group_id: str | None = None,
+                              gone: bool = False) -> bool:
         """
-        Delete a claimed instance: VM in oVirt, then its DB row. Releases the claim. The terminate
-        activity ends (or is recorded), and the group's targets get TERMINATE / TERMINATE_ERROR:
-        also after a removal that skipped the terminating hooks (force, unhealthy, gone VM), so a
-        client can clean up after the instance (a Kubernetes Node object, ...).
+        Delete a claimed instance: VM in oVirt, what the engine left of its disks, then its DB
+        row, which names them. Releases the claim. The terminate activity ends (or is recorded),
+        and the group's targets get TERMINATE / TERMINATE_ERROR: also after a removal that skipped
+        the terminating hooks (force, unhealthy, gone VM), so a client can clean up after the
+        instance (a Kubernetes Node object, ...). `gone`: the VM was not found, no VM is deleted.
         """
         ctx = f"[{group_name}:{hostname}]"
         try:
@@ -2074,24 +2094,37 @@ class ScalingController:
                 logger.error(f"{ctx} Could not read the disks the VM was created with, will retry later: {e}")
                 return False
             detached = self._detached.setdefault(ovirt_id, [])
-            if not await self.ovirt.destroy_vm(ovirt_id, ctx, own, detached):
-                telemetry.FAILURES.inc(group=group_name, operation=telemetry.DELETE)
-                logger.error(f"{ctx} VM deletion failed, will retry later")
-                error = self.ovirt.delete_errors.pop(ovirt_id, None) or "see the log of the service"
-                self.notifier.send_warning(f"[{group_name}] VM {hostname} could not be deleted, the service "
-                                           f"retries: {error}", vm_id=ovirt_id, throttle_key=f"{ovirt_id}:delete")
-                if group_id and ovirt_id not in self._terminate_errors:
-                    self._terminate_errors.add(ovirt_id)
-                    await self._notify_group(group_id, group_name, lifecycle.TERMINATE_ERROR, ovirt_id, hostname,
-                                             f"Terminating VM: {hostname}", reason, lifecycle.FAILED,
-                                             "The VM could not be deleted, retrying")
-                return False
-            if group_id:
+            if gone:
+                async with get_db() as db:
+                    await mark_instance_gone(db, ovirt_id, self.clock())
+            vm_deleted = gone or await self.ovirt.destroy_vm(ovirt_id, ctx, own, detached)
+            if vm_deleted:
+                # its replacement does not wait for the disks; the next attempts keep the reason
+                reason = self._vm_gone.setdefault(ovirt_id, reason)
+            if vm_deleted and group_id:
                 try:
                     if not await self.lb.deregister(group_id, ovirt_id):
                         logger.warning(f"{ctx} Some load balancer members are left, the next cycle deletes them")
                 except Exception as e:
                     logger.warning(f"{ctx} Could not delete the load balancer members, the next cycle does: {e}")
+            if not vm_deleted or not await self.ovirt.delete_own_disks(ovirt_id, ctx, own):
+                telemetry.FAILURES.inc(group=group_name, operation=telemetry.DELETE)
+                logger.error(f"{ctx} {'Disk' if vm_deleted else 'VM'} deletion failed, will retry later")
+                error = self.ovirt.delete_errors.pop(ovirt_id, None) or "see the log of the service"
+                if vm_deleted:
+                    # not linked to the VM, which is gone
+                    self.notifier.send_warning(f"[{group_name}] VM {hostname} is deleted, but not its disks, the "
+                                               f"service retries: {error}", throttle_key=f"{ovirt_id}:disks")
+                else:
+                    self.notifier.send_warning(f"[{group_name}] VM {hostname} could not be deleted, the service "
+                                               f"retries: {error}", vm_id=ovirt_id, throttle_key=f"{ovirt_id}:delete")
+                if group_id and ovirt_id not in self._terminate_errors:
+                    self._terminate_errors.add(ovirt_id)
+                    what = "The disks of the VM" if vm_deleted else "The VM"
+                    await self._notify_group(group_id, group_name, lifecycle.TERMINATE_ERROR, ovirt_id, hostname,
+                                             f"Terminating VM: {hostname}", reason, lifecycle.FAILED,
+                                             f"{what} could not be deleted, retrying")
+                return False
             kept = detached_disks_message(self._detached.pop(ovirt_id, []))
             async with get_db() as db:
                 await delete_instance(db, ovirt_id)
@@ -2102,9 +2135,13 @@ class ScalingController:
                         await lc.add_activity(db, group_id, lifecycle.ACTIVITY_TERMINATE,
                                               f"Terminating VM: {hostname}", now, instance_id=ovirt_id,
                                               cause=reason, status=lifecycle.SUCCESSFUL, status_message=kept)
+            self._vm_gone.pop(ovirt_id, None)
             self._terminate_errors.discard(ovirt_id)
             self.notifier.reset(f"{ovirt_id}:delete")
-            telemetry.ACTIONS.inc(group=group_name, action="instance_deleted")
+            self.notifier.reset(f"{ovirt_id}:disks")
+            self.ovirt.forget(ovirt_id)
+            if not gone:
+                telemetry.ACTIONS.inc(group=group_name, action="instance_deleted")
             logger.info(f"{ctx} Removed ({reason})")
             if kept:
                 # the event of the administrator names the disks that are left in oVirt
@@ -2299,26 +2336,10 @@ class ScalingController:
             hostname = new_instance_name(group.naming_template, inst.id) if group else None
             display = f"{hostname} ({group.name})" if group else iid
             logger.warning(f"[cleanup] Instance {display} not found in oVirt, removing from DB")
-            reason = "The VM is gone from oVirt"
-            try:
-                async with get_db() as db:
-                    await delete_instance(db, iid)
-                    if group is not None:
-                        now = self.clock()
-                        if not await lc.finish_activity(db, iid, lifecycle.ACTIVITY_TERMINATE, lifecycle.SUCCESSFUL,
-                                                        now):
-                            await lc.add_activity(db, str(group.id), lifecycle.ACTIVITY_TERMINATE,
-                                                  f"Terminating VM: {hostname}", now, instance_id=iid,
-                                                  cause=reason, status=lifecycle.SUCCESSFUL)
-                self.ovirt.forget(iid)
+            # the terminating hooks are skipped: the client cleans up after the instance on TERMINATE
+            if self._spawn_delete(group.name if group else "unknown", iid, hostname or iid, "The VM is gone from oVirt",
+                                  group_id=str(group.id) if group else None, gone=True):
                 orphaned += 1
-            except Exception as e:
-                logger.error(f"[cleanup] Failed to remove orphaned instance {display}: {e}")
-                continue
-            if group is not None:
-                # the terminating hooks are skipped: the client cleans up after the instance on this event
-                await self._notify_group(str(group.id), group.name, lifecycle.TERMINATE, iid, hostname,
-                                         f"Terminating VM: {hostname}", reason, lifecycle.SUCCESSFUL)
 
         if orphaned:
             logger.info(f"[cleanup] Cleaned up {orphaned} orphaned instances")

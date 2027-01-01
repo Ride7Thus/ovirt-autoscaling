@@ -8,11 +8,11 @@ from types import SimpleNamespace
 import ovirtsdk4 as sdk
 import ovirtsdk4.types as types
 
-from ovirt_autoscaling import lifecycle
+from ovirt_autoscaling import config, lifecycle
 from ovirt_autoscaling.db import crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.database import get_db
-from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks
+from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks, VmNotFound
 from tests.conftest import make_controller, make_group, make_instance, requires_db, run_with_db, settle
 
 
@@ -153,6 +153,123 @@ def test_a_vm_that_failed_to_launch_and_stays_is_an_error_event_of_the_vm():
 
 
 @requires_db
+def test_disks_left_by_the_engine_are_deleted_once_the_storage_is_back():
+    """The engine deletes a VM whose storage domain is down without its disks and answers 400"""
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, scaling_mode="manual")
+        controller = make_controller()
+        controller.is_leader = True
+        inst = await launch_one(controller, group)
+        vm = str(inst.instance_id)
+        (boot,) = inst.disk_ids
+        controller.ovirt.attach_disk(vm, "pvc-disk", "pvc-0a1b")
+        async with get_db() as db:
+            await crud.request_instance_termination(db, inst.instance_id, "immediate", False)
+
+        async def attempt():
+            await controller._schedule_requested_terminations()
+            await settle(controller)
+            async with get_db() as db:
+                return await crud.get_instance(db, vm)
+
+        controller.ovirt.storage_ok = False
+        assert await attempt() is not None and vm not in controller.ovirt.vms
+        # the VM is gone, its row stays: it names the disk. Neither does the search for gone VMs drop it
+        assert await attempt() is not None
+        await controller.cleanup_orphaned_instances()
+        await settle(controller)
+        assert await attempt() is not None
+        assert controller.ovirt.left_disks == {boot}
+        (warning,) = [e for e in controller.ovirt.events if "but not its disks" in e]
+        assert "not active" in warning and controller.ovirt.event_vms[warning] is None
+
+        controller.ovirt.storage_ok = True
+        assert await attempt() is None
+        assert controller.ovirt.deleted_disks == [boot] and controller.ovirt.kept_disks == ["pvc-disk"]
+        (activity,) = await terminate_activity(group)
+        assert activity.status == lifecycle.SUCCESSFUL and "pvc-0a1b (pvc-disk)" in activity.status_message
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_the_replacement_does_not_wait_for_the_disks_of_the_deleted_vm():
+    """Neither after a deletion by the service nor after one outside it, in a profile of one VM"""
+    async def scenario(outside):
+        async with get_db() as db:
+            group = await make_group(db, desired=1, max_size=1, scaling_mode="manual", vm_cpu=2, vm_ram=4,
+                                     cpu_max=2, ram_max=4)
+        controller = make_controller()
+        controller.is_leader = True
+        ovirt = controller.ovirt
+        old = await launch_one(controller, group)
+        vm = str(old.instance_id)
+        ovirt.storage_ok = False
+        if outside:
+            ovirt.left_disks.update(ovirt.disks.pop(vm))
+            ovirt.vms.pop(vm)
+            await controller.cleanup_orphaned_instances()
+        else:
+            async with get_db() as db:
+                await crud.mark_instance_draining(db, vm)
+        # the first deletion is answered with an error, the next one finds the VM gone
+        for _ in range(3):
+            await settle(controller)
+            await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        async with get_db() as db:
+            rows = {str(i.instance_id): i for i in await crud.get_instances_by_group(db, group.id)}
+        assert len(rows) == 2 and rows.pop(vm).status == "terminating"
+        (new,) = rows
+        assert set(ovirt.vms) == {new} and ovirt.left_disks == set(old.disk_ids)
+
+        ovirt.storage_ok = True
+        await controller.evaluate_and_scale(str(group.id))
+        await settle(controller)
+        async with get_db() as db:
+            assert [str(i.instance_id) for i in await crud.get_instances_by_group(db, group.id)] == [new]
+        assert ovirt.deleted_disks == old.disk_ids and not controller._vm_gone
+        (activity,) = await terminate_activity(group)
+        assert activity.status == lifecycle.SUCCESSFUL
+        if outside:
+            assert activity.cause == "The VM is gone from oVirt"
+
+    run_with_db(lambda: scenario(False))
+    run_with_db(lambda: scenario(True))
+
+
+@requires_db
+def test_a_vm_gone_during_its_launch_leaves_no_disk():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=1, scaling_mode="manual")
+        controller = make_controller()
+        controller.is_leader = True
+        ovirt = controller.ovirt
+        ovirt.storage_ok = False
+
+        async def gone(ovirt_id, ctx):
+            ovirt.left_disks.update(ovirt.disks.pop(str(ovirt_id), {}))
+            ovirt.vms.pop(str(ovirt_id), None)
+            raise VmNotFound(ovirt_id)
+
+        ovirt.wait_until_created = gone
+        inst = await launch_one(controller, group)
+        assert inst.status == "failed" and ovirt.left_disks == set(inst.disk_ids)
+
+        ovirt.storage_ok = True
+        controller._spawn_delete(group.name, str(inst.instance_id), "vm", reason="failed provisioning",
+                                 group_id=str(group.id))
+        await settle(controller)
+        assert ovirt.left_disks == set() and ovirt.deleted_disks == inst.disk_ids
+        async with get_db() as db:
+            assert await crud.get_instance(db, str(inst.instance_id)) is None
+
+    run_with_db(scenario)
+
+
+@requires_db
 def test_an_instance_of_before_the_disk_ids_is_judged_by_its_template():
     async def scenario():
         async with get_db() as db:
@@ -264,6 +381,80 @@ def test_a_vm_of_before_the_disk_ids_keeps_what_is_not_surely_a_template_disk():
     assert removed
     assert sorted(d for d, _ in detached) == ["dup1", "dup2", "pvc", "shared"]
     assert api.calls[-1] == ("remove",)
+
+
+# ---------------------------------------------------------------------------
+# The client: what is left of the disks once the VM is deleted
+# ---------------------------------------------------------------------------
+
+ILLEGAL, LOCKED, OK = types.DiskStatus.ILLEGAL, types.DiskStatus.LOCKED, types.DiskStatus.OK
+
+
+class FakeLeftDisks:
+    """Disks of a deleted VM: id -> the statuses it has one read after another, then it is gone"""
+
+    def __init__(self, disks: dict, remove=None):
+        self.disks = {d: list(statuses) for d, statuses in disks.items()}
+        self.remove = remove or (lambda disk_id: None)
+        self.removed = []
+
+    def _get(self, disk_id):
+        if not self.disks.get(disk_id):
+            raise sdk.NotFoundError("")
+        return SimpleNamespace(status=self.disks[disk_id].pop(0))
+
+    def _remove(self, disk_id):
+        self.removed.append(disk_id)
+        self.remove(disk_id)
+
+    def system_service(self):
+        return SimpleNamespace(disks_service=lambda: SimpleNamespace(disk_service=lambda d: SimpleNamespace(
+            get=lambda: self._get(d), remove=lambda: self._remove(d))))
+
+
+def delete_left(api, monkeypatch, ids=("boot", "data"), client=None):
+    monkeypatch.setattr(config, "OVIRT_VM_READY_INTERVAL", 0.001)
+    client = client or OVirtClient()
+
+    async def run(fn, *args, retry=True):
+        return fn(api, *args)
+
+    client._run = run
+    own = OwnDisks(ids=frozenset(ids) if ids is not None else None)
+    return asyncio.run(client.delete_own_disks("vm-1", "[test]", own)), client.delete_errors.get("vm-1")
+
+
+def test_a_disk_the_engine_left_is_deleted_and_waited_for(monkeypatch):
+    api = FakeLeftDisks({"boot": [ILLEGAL, LOCKED, LOCKED], "data": [LOCKED]})
+    assert delete_left(api, monkeypatch) == (True, None)
+    assert api.removed == ["boot"] and api.disks == {"boot": [], "data": []}
+
+
+def test_a_disk_detached_by_hand_before_stays(monkeypatch):
+    api = FakeLeftDisks({"boot": [OK]})
+    assert delete_left(api, monkeypatch) == (True, None)
+    assert api.removed == []
+
+
+def test_a_disk_that_cannot_be_deleted_is_tried_again_later(monkeypatch):
+    def refuse(disk_id):
+        raise sdk.Error("The relevant Storage Domain is inaccessible")
+
+    done, error = delete_left(FakeLeftDisks({"boot": [ILLEGAL]}, refuse), monkeypatch)
+    assert not done and "boot" in error and "inaccessible" in error
+    # accepted, but the task of the engine failed: not asked again at once
+    api = FakeLeftDisks({"boot": [ILLEGAL, LOCKED, ILLEGAL]})
+    done, error = delete_left(api, monkeypatch)
+    assert not done and "could not delete disk boot" in error and api.removed == ["boot"]
+
+
+def test_the_disks_found_by_the_template_are_remembered_for_the_next_attempt(monkeypatch):
+    client = OVirtClient()
+    api = FakeDiskApi({"boot": disk("tmpl_Disk1"), "pvc": disk("pvc-1")}, template={"t1": disk("tmpl_Disk1")})
+    client._detach_foreign_disks_sync(api, "vm-1", OwnDisks(template_id="tmpl"), [])
+    left = FakeLeftDisks({"boot": [ILLEGAL], "pvc": [ILLEGAL]})
+    assert delete_left(left, monkeypatch, ids=None, client=client) == (True, None)
+    assert left.removed == ["boot"] and client._own_found == {}
 
 
 def test_a_vm_of_before_the_disk_ids_whose_template_is_gone_keeps_every_disk():
