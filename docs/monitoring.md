@@ -79,6 +79,7 @@ the provider reports an expired token (the service gets a new one).
 | `group_max_size` | gauge | `group` | Maximum size |
 | `group_capacity_limit` | gauge | `group` | How many instances the group can really have: `max_size`, or fewer when the cluster profile holds fewer |
 | `group_instances` | gauge | `group`, `state` | Instances by state, see below |
+| `group_suspended_processes` | gauge | `group`, `process` | 1 while `HealthCheck` or `ReplaceUnhealthy` of the group is suspended ([load-balancing.md](load-balancing.md#suspended-processes)), else 0 |
 | `group_oldest_launch_age_seconds` | gauge | `group` | Age of the oldest VM that is not in service yet, not counting those that wait for a host; 0 when there is none |
 | `group_last_evaluation_timestamp_seconds` | gauge | `group` | When the group was last evaluated |
 | `group_refresh_progress_percent` | gauge | `group`, `status` | Progress of the active instance refresh; absent without one |
@@ -96,10 +97,10 @@ The `state` of `group_instances`. The states overlap, so do not add them up:
 | `pending` | serving and still launching |
 | `draining` | on their way out: termination notice, drain, terminating hooks |
 | `failed` | whose launch failed |
-| `unhealthy` | provisioned, but marked unhealthy; they are going to be replaced |
+| `unhealthy` | provisioned, but marked unhealthy; they are going to be replaced, unless `ReplaceUnhealthy` is suspended |
 | `standby` | in standby |
 | `replacing` | launched to replace another instance that is still there |
-| `waiting_for_host` | whose VM no host is suitable for under a hard affinity rule ([affinity.md](affinity.md#a-vm-no-host-is-suitable-for)) |
+| `waiting_for_host` | whose VM no host is suitable for: a hard affinity rule, full hosts, or no host up ([affinity.md](affinity.md#a-vm-no-host-is-suitable-for)) |
 
 The `operation` of `failures_total`:
 
@@ -157,7 +158,7 @@ rules directory of Prometheus and adjust the times to your VMs.
 | `OvirtAutoscalerGroupNotEvaluated` | critical | A group is not looked after for 10 minutes | The log lines with the name of the group |
 | `OvirtAutoscalerEvaluationFailures` | warning | The evaluation of a group keeps raising | The exception in the log |
 | `OvirtAutoscalerLaunchStuck` | warning | A VM has been launching for more than 30 minutes | The VM and its tasks in the engine, an open launching hook |
-| `OvirtAutoscalerWaitingForHost` | warning | For 15 minutes no host has been suitable for a VM under a hard affinity rule | `placement_reason` of the instances, the hosts of the cluster |
+| `OvirtAutoscalerWaitingForHost` | warning | For 15 minutes no host has been suitable for a VM: a hard affinity rule, full hosts, or no host up | `placement_reason` of the instances, the hosts of the cluster |
 | `OvirtAutoscalerLaunchFailures` | warning | VMs are not created or do not get in service | The activities of the group, the oVirt events |
 | `OvirtAutoscalerDeleteFailures` | warning | A VM cannot be deleted | The event of the VM |
 | `OvirtAutoscalerGroupBelowDesired` | warning | Fewer instances in service than desired for 30 minutes | The two alerts on launches |

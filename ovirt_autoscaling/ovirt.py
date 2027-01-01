@@ -48,7 +48,8 @@ class NoSuitableHost(Exception):
 
 # SCHEDULING_ALL_HOSTS_FILTERED_OUT and SCHEDULING_NO_HOSTS of the engine; a fault has no code,
 # its text is all that tells this refusal from others
-NO_HOST_MESSAGES = ("no host that satisfies current scheduling constraints", "There are no hosts to use")
+NO_HOSTS = "There are no hosts to use"
+NO_HOST_MESSAGES = ("no host that satisfies current scheduling constraints", NO_HOSTS)
 # The policy unit of the scheduler that applies the hard rules of affinity groups
 AFFINITY_FILTER = "VmAffinityGroups"
 

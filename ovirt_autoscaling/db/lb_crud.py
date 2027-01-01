@@ -159,6 +159,10 @@ def _in_service(inst: Instance) -> bool:
     return inst.lifecycle_state == lifecycle.IN_SERVICE and inst.status not in lifecycle.NOT_SERVING
 
 
+def _set_healthy(inst: Instance) -> None:
+    inst.health_status, inst.health_status_reason, inst.health_status_source = lifecycle.HEALTHY, None, None
+
+
 async def set_health(db: AsyncSession, vm_id, health_status: str, respect_grace_period: bool, now: datetime,
                      reason: str = "Set via the API") -> Instance | None:
     """
@@ -182,10 +186,12 @@ async def set_health(db: AsyncSession, vm_id, health_status: str, respect_grace_
                                f"{until.isoformat()}: set should_respect_grace_period to false")
         if inst.health_status != lifecycle.UNHEALTHY:
             inst.health_status, inst.health_status_reason = lifecycle.UNHEALTHY, reason
+        # also when a health check marked it before: now it was asked for
+        inst.health_status_source = lifecycle.SOURCE_API
     elif inst.health_status == lifecycle.UNHEALTHY:
         if not _in_service(inst) or await _replacement_of(db, vm_id) is not None:
             raise Conflict("The replacement of the instance has started")
-        inst.health_status, inst.health_status_reason = lifecycle.HEALTHY, None
+        _set_healthy(inst)
     await db.commit()
     await db.refresh(inst)
     return inst
@@ -197,11 +203,28 @@ async def mark_unhealthy(db: AsyncSession, vm_id, reason: str) -> bool:
         update(Instance)
         .where(Instance.instance_id == vm_id, Instance.lifecycle_state == lifecycle.IN_SERVICE,
                Instance.status.notin_(lifecycle.NOT_SERVING), Instance.health_status == lifecycle.HEALTHY)
-        .values(health_status=lifecycle.UNHEALTHY, health_status_reason=reason)
+        .values(health_status=lifecycle.UNHEALTHY, health_status_reason=reason,
+                health_status_source=lifecycle.SOURCE_HEALTH_CHECK)
         .execution_options(synchronize_session=False)
     )
     await db.commit()
     return result.rowcount > 0
+
+
+async def mark_healthy(db: AsyncSession, vm_id) -> bool:
+    """
+    Good health checks again: takes back the mark of a health check on an instance in service,
+    not the one of set-health, and not once its replacement has started
+    """
+    inst = await _locked(db, vm_id)
+    if (inst is None or not _in_service(inst) or inst.health_status != lifecycle.UNHEALTHY
+            or inst.health_status_source != lifecycle.SOURCE_HEALTH_CHECK
+            or await _replacement_of(db, vm_id) is not None):
+        await db.rollback()
+        return False
+    _set_healthy(inst)
+    await db.commit()
+    return True
 
 
 async def _change_desired(db: AsyncSession, group_id, delta: int, refusal: str) -> None:
@@ -288,7 +311,7 @@ async def exit_standby(db: AsyncSession, vm_id, now: datetime, description: str)
     await _change_desired(db, inst.autoscaling_group_id, +1,
                           "The group is at max_size: raise max_size to return the instance to service")
     inst.status, inst.lifecycle_state = "up", lifecycle.PENDING
-    inst.health_status, inst.health_status_reason = lifecycle.HEALTHY, None
+    _set_healthy(inst)
     db.add(_activity(inst, lifecycle.ACTIVITY_EXIT_STANDBY, description,
                      "Moved out of standby via the API; the desired capacity was raised by one", now,
                      lifecycle.IN_PROGRESS))

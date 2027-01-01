@@ -53,23 +53,29 @@ would run without their rule. An error in the oVirt events says so.
 ## A VM no host is suitable for
 
 oVirt lets any VM join an affinity group. Only the start is refused: `There is no host that
-satisfies current scheduling constraints`. A new VM would be refused too, so under a hard rule
-the controller does not delete the VM and try another one:
+satisfies current scheduling constraints`. The engine refuses it in the same way when the hosts
+have no memory or CPUs left, and when no host of the cluster is up (`There are no hosts to use`).
+A new VM would be refused too, so the controller does not delete the VM and try another one:
 
 - The instance stays `Pending`, and `placement_reason` has the answer of the engine.
 - The start is tried again without a limit. The engine logs `Failed to run VM` for every start it
   refuses, so the pause grows from 30 seconds to 10 minutes. When another instance of the group has
   left, a host has come up or the setting has changed, the next cycle of the controller tries at
-  once. A change outside the group, like another VM of an existing affinity group that leaves, is
-  noticed after 10 minutes at most.
+  once. A change outside the group, like another VM of an existing affinity group that leaves or
+  memory that is free again, is noticed after 10 minutes at most.
 - The oVirt events get one warning, and the metric `group_instances{state="waiting_for_host"}`
   counts such instances (see [monitoring.md](monitoring.md)).
 - `desired_capacity` stays as it is. No other VMs are created while one waits, and the policies do
   not scale out.
 - A scale in removes the waiting instance first.
+- When the group launches another launch template version, a smaller one for example, the waiting
+  instance is deleted and one of that version is launched.
 
 This also holds for hard rules of existing affinity groups and of those of the launch template.
-A VM no host has room for, without such a rule, fails to launch after `vm-start-retries`, as before.
+
+During an instance refresh only a hard affinity rule makes a new instance wait. Without one its
+launch fails after `vm-start-retries`, and the refresh with it: the new version may be too big for
+the hosts.
 
 ### Replacing instances
 
@@ -81,6 +87,9 @@ new one boots.
 
 This applies to unhealthy instances, an instance refresh and the maximum instance lifetime, also
 when `min_healthy_percentage` is 100. Healthy instances leave one at a time.
+
+Without a hard rule, when the hosts are full, only an unhealthy instance leaves before its
+replacement runs. When no host is up none does, because that would not help.
 
 An instance refresh starts no other batch while an instance waits for a host.
 
@@ -99,6 +108,8 @@ the same: hosts can be added later.
   start elsewhere either.
 - When instances make way for their replacements, three nodes are two for a while. etcd keeps its
   quorum with two of three, but not if another one fails in that time.
+- Create the group with `ReplaceUnhealthy` suspended, so that a storage outage does not delete the
+  nodes with their etcd data ([load-balancing.md](load-balancing.md#suspended-processes)).
 
 ## Checks when a group is saved
 

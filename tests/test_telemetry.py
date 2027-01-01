@@ -445,7 +445,7 @@ def test_the_age_of_a_launch_grows_between_evaluations():
     now = datetime.now(timezone.utc)
     controller.clock = lambda: now
     controller.group_stats["g"] = {
-        "name": "web", "desired": 1, "min": 0, "max": 1, "limit": 1, "instances": {}, "updated_at": 1.0,
+        "name": "web", "desired": 1, "min": 0, "max": 1, "limit": 1, "instances": {}, "suspended": {}, "updated_at": 1.0,
         "oldest_launch": now - timedelta(seconds=100)}
     assert value(parse(controller.render_metrics()), "group_oldest_launch_age_seconds", group="web") == 100
     now += timedelta(seconds=50)

@@ -59,6 +59,15 @@ HEALTH_STATUSES = (HEALTHY, UNHEALTHY)
 HEALTH_CHECK_OVIRT = "ovirt"
 HEALTH_CHECK_LB = "lb"
 HEALTH_CHECK_TYPES = (HEALTH_CHECK_OVIRT, HEALTH_CHECK_LB)
+# Who marked an instance unhealthy: only the mark of a health check goes away by itself, when
+# the checks are good again while the replacement is suspended
+SOURCE_HEALTH_CHECK = "health_check"
+SOURCE_API = "api"
+
+# Processes of a group that can be suspended (AWS SuspendProcesses, the names of AWS)
+REPLACE_UNHEALTHY = "ReplaceUnhealthy"
+HEALTH_CHECK = "HealthCheck"
+PROCESSES = (HEALTH_CHECK, REPLACE_UNHEALTHY)
 
 # Transitions of lifecycle hooks
 LAUNCHING = "autoscaling:EC2_INSTANCE_LAUNCHING"
@@ -130,6 +139,11 @@ def initial_state(status: str | None, provisioned: bool) -> str:
     if (status or "").lower() == "terminating":
         return TERMINATING_PROCEED
     return IN_SERVICE if provisioned else PENDING
+
+
+def suspension(group, process: str) -> dict | None:
+    """{process, reason, suspended_at} while the process of the group is suspended"""
+    return next((p for p in group.suspended_processes or () if p["process"] == process), None)
 
 
 def global_timeout(heartbeat_timeout: int) -> int:
