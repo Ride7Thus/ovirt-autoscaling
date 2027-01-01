@@ -459,10 +459,11 @@ async def activity_in_progress(db: AsyncSession, instance_id, activity: str) -> 
 
 
 async def list_activities(db: AsyncSession, group_id, limit: int = 100):
-    result = await db.execute(
-        select(ScalingActivity).where(ScalingActivity.autoscaling_group_id == group_id)
-        .order_by(ScalingActivity.started_at.desc(), ScalingActivity.id).limit(limit)
-    )
+    """The newest first; of all groups when group_id is None"""
+    query = select(ScalingActivity)
+    if group_id is not None:
+        query = query.where(ScalingActivity.autoscaling_group_id == group_id)
+    result = await db.execute(query.order_by(ScalingActivity.started_at.desc(), ScalingActivity.id).limit(limit))
     return result.scalars().all()
 
 

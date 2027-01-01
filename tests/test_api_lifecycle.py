@@ -1,14 +1,16 @@
 """API v2 of stage 8: lifecycle hooks and actions, notification targets, group notifications,
 activities, detach and scale-in protection"""
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
+from sqlalchemy import delete
 
 from ovirt_autoscaling import lifecycle
 from ovirt_autoscaling.api import app as main
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.database import get_db
+from ovirt_autoscaling.db.models import AutoScalingGroup
 from tests.conftest import FakeClock, make_controller, make_group, make_instance, requires_db, run_with_db, settle
 
 pytestmark = requires_db
@@ -242,6 +244,37 @@ def test_detach_keeps_the_vm_and_the_group_replaces_it(monkeypatch):
         assert [(a["activity"], a["status"]) for a in activities] == [("detach", "Successful")]
         assert "replacement" in activities[0]["cause"]
         assert (await client.post(f"/instances/{uuid.uuid4()}/detach", json={})).status_code == 404
+
+    api(scenario, monkeypatch)
+
+
+def test_activities_of_all_groups(monkeypatch):
+    async def scenario(client, controller):
+        async with get_db() as db:
+            groups = [await make_group(db, name=name) for name in ("web", "api", "gone")]
+            now = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+            for i, group in enumerate([*groups, *groups]):
+                await lc.add_activity(db, group.id, lifecycle.ACTIVITY_LAUNCH, f"Launching {i}",
+                                      now + timedelta(minutes=i))
+
+        async def listed(**params):
+            resp = await client.get("/activities", params=params)
+            assert resp.status_code == 200
+            return [a["description"] for a in resp.json()]
+
+        assert await listed() == [f"Launching {i}" for i in (5, 4, 3, 2, 1, 0)]
+        assert await listed(limit=2) == ["Launching 5", "Launching 4"]
+        newest = (await client.get("/activities", params={"limit": 1})).json()[0]
+        assert newest["autoscaling_group_id"] == str(groups[2].id)
+        of_one = (await client.get(f"/groups/{groups[0].id}/activities")).json()
+        assert [a["description"] for a in of_one] == ["Launching 3", "Launching 0"]
+
+        async with get_db() as db:
+            await db.execute(delete(AutoScalingGroup).where(AutoScalingGroup.id == groups[2].id))
+            await db.commit()
+        assert await listed() == [f"Launching {i}" for i in (4, 3, 1, 0)]
+        for limit in (0, 1001):
+            assert (await client.get("/activities", params={"limit": limit})).status_code == 422
 
     api(scenario, monkeypatch)
 
