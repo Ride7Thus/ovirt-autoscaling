@@ -1701,6 +1701,8 @@ class ScalingController:
                 return False
             first = inst.placement_reason is None
             replacement = inst.replacement_of is not None
+            if first:
+                await set_instance_status(db, ovirt_id, "down")  # created, and off for as long as it waits
             await set_placement_reason(db, ovirt_id, str(refusal))
         if first:
             logger.warning(f"{ctx} No host is suitable for the VM, it waits for one: {refusal}")

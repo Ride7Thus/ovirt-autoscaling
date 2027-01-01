@@ -529,6 +529,7 @@ def test_a_cluster_without_room_or_hosts_makes_a_vm_wait(refusal):
         waiting = await instances_of(group)
         assert len(waiting) == len(ovirt.created) == 3 and ovirt.destroyed == []
         assert all(i.placement_reason in refusal and i.lifecycle_state == lifecycle.PENDING for i in waiting)
+        assert {i.status for i in waiting} == {"down"}  # the status stored at the creation is 'image_locked'
         await one_waiting_event(controller)
 
         ovirt.refusal = None
