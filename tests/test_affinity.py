@@ -105,6 +105,16 @@ async def cycles_until(controller, group, serving, waiting=0, created=None):
     await until(done, timeout=20)
 
 
+async def one_waiting_event(controller):
+    """Wait for the oVirt event of the group whose VMs wait; it is sent after placement_reason is stored"""
+    async def sent():
+        await controller.notifier.drain()
+        return any("waits for one" in e for e in controller.ovirt.events)
+
+    await until(sent)
+    assert sum("waits for one" in e for e in controller.ovirt.events) == 1
+
+
 async def stop(controller):
     await controller._cancel_background_work()
 
@@ -406,7 +416,7 @@ def test_a_vm_without_a_host_waits_for_one():
         assert len(ovirt.created) == 4 and len(waiting) == 2
         assert all("VmAffinityGroups" in i.placement_reason and i.lifecycle_state == lifecycle.PENDING for i in waiting)
         # one event for the group, not one per VM and attempt
-        assert sum("waits for one" in e for e in ovirt.events) == 1
+        await one_waiting_event(controller)
         await controller.evaluate_and_scale(str(group.id))
         assert controller.group_stats[str(group.id)]["instances"]["waiting_for_host"] == 2
         assert controller.group_stats[str(group.id)]["oldest_launch"] is None
@@ -519,7 +529,7 @@ def test_a_cluster_without_room_or_hosts_makes_a_vm_wait(refusal):
         waiting = await instances_of(group)
         assert len(waiting) == len(ovirt.created) == 3 and ovirt.destroyed == []
         assert all(i.placement_reason in refusal and i.lifecycle_state == lifecycle.PENDING for i in waiting)
-        assert sum("waits for one" in e for e in ovirt.events) == 1
+        await one_waiting_event(controller)
 
         ovirt.refusal = None
         await settle(controller)
@@ -585,7 +595,7 @@ def test_an_unhealthy_instance_leaves_first_only_when_that_makes_room(refusal, l
             await run_cycle(controller, group)
         assert controller.ovirt.destroyed == ([str(sick.instance_id)] if leaves else [])
         assert len(controller.ovirt.created) == 3
-        assert sum("waits for one" in e for e in controller.ovirt.events) == 1
+        await one_waiting_event(controller)
         await stop(controller)
 
     run_with_db(scenario)
