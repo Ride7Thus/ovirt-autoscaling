@@ -102,6 +102,7 @@ the same: hosts can be added later.
 |---|---|
 | Either `rule` or `affinity_group_ids` | 422 |
 | The existing affinity groups are in the cluster of the launch template version | 422 |
+| None of them is one the service keeps for an autoscaling group: it takes all other VMs out of it | 422 |
 | No other affinity group of the engine is named `asg-<group>` (also when the group is renamed) | 409 |
 | The engine cannot be asked | 502 / 504 |
 

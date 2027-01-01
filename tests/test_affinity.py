@@ -599,6 +599,8 @@ def test_the_api_checks_the_affinity_of_a_group(monkeypatch):
         await refused(422, {"affinity_group_ids": [mine, mine]}, "given once")
         await refused(422, {"rule": "apart"}, "spread")
         await refused(422, {"affinity_group_ids": [far]}, "has no affinity group")
+        kept = ovirt.add_group("asg-other", CLUSTER, description=owner(uuid.uuid4()))
+        await refused(422, {"affinity_group_ids": [kept]}, "asg-other is the one the service keeps")
         ovirt.add_group("asg-web", CLUSTER2, description="made by hand")
         await refused(409, SPREAD, "not the group's")
 

@@ -94,7 +94,7 @@ from ovirt_autoscaling.db.schemas import (
 )
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
-from ovirt_autoscaling.networks import owner, profile_name
+from ovirt_autoscaling.networks import MARKER, owner, profile_name
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
 from ovirt_autoscaling.secret_box import SecretKeyError, encrypt_stored_at_start
 
@@ -400,6 +400,10 @@ async def check_affinity(db: AsyncSession, affinity: dict | None, template_id, r
         if found is None:
             raise unprocessable(f"The cluster {cluster_id} the VMs are launched in has no affinity group "
                                 f"{affinity_group_id}")
+        if found["description"].startswith(MARKER):
+            # the service takes every other VM out of it
+            raise unprocessable(f"Affinity group {found['name']} is the one the service keeps for an autoscaling "
+                                f"group: only the VMs of that group may be in it")
         if found["positive"] is False and found["enforcing"]:
             spread.append(found["name"])
     if not spread:
