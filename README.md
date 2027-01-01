@@ -182,8 +182,8 @@ replaced by an instance refresh. See [docs/networks.md](docs/networks.md).
 
 A group may keep its VMs on different hosts, or on one (`affinity`), like a placement group of
 AWS. The service makes the affinity group `asg-<group>` for that and removes it with the group,
-or it puts the VMs in existing affinity groups of the cluster. With a hard rule a VM no host is
-suitable for waits for one and is not replaced. See [docs/affinity.md](docs/affinity.md).
+or it puts the VMs in existing affinity groups of the cluster. A VM no host is suitable for, under
+a hard rule or because the hosts are full or down, waits for one and is not replaced. See [docs/affinity.md](docs/affinity.md).
 
 ## Clients that look after their instances
 
@@ -265,7 +265,7 @@ url = http://prometheus.example.com:9090
 | `DWH` | `url` | — | PostgreSQL URL of the DWH database `ovirt_engine_history`; written by `setup metrics --dwh` |
 | `DWH` | `timeout` | `10` | Seconds per query and per connection attempt |
 | `CONTROLLER` | `interval` | `30` | Seconds between controller cycles |
-| `CONTROLLER` | `vm-start-retries` / `vm-start-delay` | `30` / `15` | VM start attempts / seconds between them |
+| `CONTROLLER` | `vm-start-retries` / `vm-start-delay` | `30` / `15` | VM start attempts / seconds between them; a VM that waits for a host has no limit |
 | `CONTROLLER` | `scale-down-cooldown-factor` | `3` | Scale-down cooldown = `evaluation_period` × factor |
 | `CONTROLLER` | `soft-scale-down-divisor` | `10` | Soft scale-down below `threshold / divisor` |
 | `CONTROLLER` | `critical-threshold-multiplier` | `1.5` | Scale up despite starting instances above `threshold × multiplier` |

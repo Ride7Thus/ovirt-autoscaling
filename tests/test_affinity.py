@@ -14,6 +14,7 @@ from sqlalchemy import update
 from ovirt_autoscaling import lifecycle
 from ovirt_autoscaling.affinity import affinity_name, former_name, with_group_affinity
 from ovirt_autoscaling.controller import policy
+from ovirt_autoscaling.controller.scaling import gives_room
 from ovirt_autoscaling.db import affinity_crud, crud, lb_crud, refresh_crud
 from ovirt_autoscaling.db.database import get_db
 from ovirt_autoscaling.db.models import Instance
@@ -36,12 +37,15 @@ from tests.conftest import (
 )
 from tests.test_api_lifecycle import api
 from tests.test_networks import api_group, evaluate, instances_of, patch
-from tests.test_refresh import begin
+from tests.test_refresh import begin, refresh_of
 
 CLUSTER = "c1000000-0000-4000-8000-000000000001"
 CLUSTER2 = "c1000000-0000-4000-8000-000000000002"
 SPREAD = {"rule": "spread"}
 HARD = {"rule": "spread", "enforcing": True}
+NO_MEMORY = ("There is no host that satisfies current scheduling constraints. See below for details:, The host h1 did "
+             "not satisfy internal filter Memory because its available memory is too low (100 MB) to run the VM.")
+NO_HOST_UP = "There are no hosts to use. Check that the cluster contains at least one host in Up state."
 
 
 def controller_with(hosts=100, **kwargs):
@@ -489,7 +493,7 @@ def test_a_waiting_vm_is_started_at_once_when_something_changes(change):
 
 
 @requires_db
-def test_a_soft_rule_and_a_cluster_without_memory_do_not_make_a_vm_wait():
+def test_a_soft_rule_does_not_make_a_vm_wait():
     async def scenario():
         async with get_db() as db:
             soft = await make_group(db, desired=3, name="soft", affinity=SPREAD)
@@ -497,20 +501,101 @@ def test_a_soft_rule_and_a_cluster_without_memory_do_not_make_a_vm_wait():
         await evaluate(controller, soft)
         assert len(in_service(await instances_of(soft))) == 3
 
+    run_with_db(scenario)
+
+
+@requires_db
+@pytest.mark.parametrize("refusal", [NO_MEMORY, NO_HOST_UP])
+def test_a_cluster_without_room_or_hosts_makes_a_vm_wait(refusal):
+    async def scenario():
         async with get_db() as db:
-            full = await make_group(db, desired=1, name="full")
+            group = await make_group(db, desired=3, name="full")
+        controller = controller_with()
         controller.start_retries, controller.start_delay = 2, 0
+        ovirt = controller.ovirt
+        ovirt.refusal = refusal
+        for _ in range(3):
+            await run_cycle(controller, group)
+        waiting = await instances_of(group)
+        assert len(waiting) == len(ovirt.created) == 3 and ovirt.destroyed == []
+        assert all(i.placement_reason in refusal and i.lifecycle_state == lifecycle.PENDING for i in waiting)
+        assert sum("waits for one" in e for e in ovirt.events) == 1
 
-        async def no_memory(ovirt_id, ctx):
-            raise no_suitable_host(sdk.Error("[There is no host that satisfies current scheduling constraints. The "
-                                             "host h1 did not satisfy internal filter Memory]", 409))
-
-        controller.ovirt.start_vm = no_memory
-        await evaluate(controller, full)
-        [inst] = await instances_of(full)
-        assert inst.status == "failed" and inst.placement_reason is None
+        ovirt.refusal = None
+        await settle(controller)
+        assert len(in_service(await instances_of(group))) == len(ovirt.created) == 3
 
     run_with_db(scenario)
+
+
+@requires_db
+def test_a_waiting_vm_goes_when_the_group_launches_another_version():
+    async def scenario():
+        async with get_db() as db:
+            template = await make_launch_template(db, "big")
+            group = await make_group(db, desired=1, name="full", launch_template=template)
+        controller = controller_with()
+        controller.ovirt.refusal = NO_MEMORY
+        await run_cycle(controller, group)
+        [big] = await instances_of(group)
+        async with get_db() as db:
+            await crud.create_launch_template_version(db, template.id, {"template_id": uuid.uuid4(), "memory_gb": 1}, None)
+        await patch(group, launch_template_version="2")
+        await cycles_until(controller, group, serving=0, waiting=1, created=2)
+        [small] = await instances_of(group)
+        assert small.launch_template_version == 2 and controller.ovirt.destroyed == [str(big.instance_id)]
+        await stop(controller)
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_a_version_too_big_for_the_hosts_fails_the_refresh():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=2, name="web", grace=0)
+        controller = controller_with()
+        controller.start_retries, controller.start_delay = 2, 0
+        await run_cycle(controller, group)
+        controller.ovirt.refusal = NO_MEMORY
+        refresh = await begin(group, min_healthy_percentage=100, max_healthy_percentage=150, instance_warmup=0)
+        for _ in range(4):
+            controller.clock.advance(60)
+            await run_cycle(controller, group)
+        assert (await refresh_of(refresh)).status == lifecycle.REFRESH_FAILED
+        assert len(in_service(await instances_of(group))) == 2
+        await stop(controller)
+
+    run_with_db(scenario)
+
+
+@requires_db
+@pytest.mark.parametrize("refusal, leaves", [(NO_MEMORY, True), (NO_HOST_UP, False)])
+def test_an_unhealthy_instance_leaves_first_only_when_that_makes_room(refusal, leaves):
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=2, name="web", grace=0, maintenance=(100, 200))
+        controller = controller_with()
+        await run_cycle(controller, group)
+        sick = (await instances_of(group))[0]
+        async with get_db() as db:
+            await lb_crud.mark_unhealthy(db, sick.instance_id, "test")
+        controller.ovirt.refusal = refusal
+        for _ in range(4):
+            await run_cycle(controller, group)
+        assert controller.ovirt.destroyed == ([str(sick.instance_id)] if leaves else [])
+        assert len(controller.ovirt.created) == 3
+        assert sum("waits for one" in e for e in controller.ovirt.events) == 1
+        await stop(controller)
+
+    run_with_db(scenario)
+
+
+def test_a_healthy_instance_is_given_up_for_an_affinity_rule_only():
+    healthy, sick = (SimpleNamespace(health_status=s) for s in (lifecycle.HEALTHY, lifecycle.UNHEALTHY))
+    assert gives_room(healthy, AFFINITY_REFUSAL) and gives_room(sick, AFFINITY_REFUSAL)
+    assert gives_room(sick, NO_MEMORY) and not gives_room(healthy, NO_MEMORY)
+    assert not gives_room(sick, NO_HOST_UP) and not gives_room(healthy, NO_HOST_UP)
 
 
 @requires_db

@@ -193,6 +193,7 @@ class FakeOVirt:
         self.affinity_groups: dict[str, dict] = {}    # id -> like OVirtClient.get_affinity_group
         self.affinity_calls: list[tuple] = []         # (operation, affinity group name, VM id or rule)
         self.hosts = 100                              # of the cluster, all up
+        self.refusal = None                           # what the scheduler says to every start
 
     def add_vm(self, ovirt_id, name, status="up"):
         self.vms[str(ovirt_id)] = SimpleNamespace(id=str(ovirt_id), name=name, status=status)
@@ -244,6 +245,10 @@ class FakeOVirt:
     async def start_vm(self, ovirt_id, ctx):
         if str(ovirt_id) not in self.vms:
             raise VmNotFound(ovirt_id)
+        if self.refusal:
+            import ovirtsdk4 as sdk
+
+            raise no_suitable_host(sdk.Error(self.refusal, 409))
         for group in self.affinity_groups.values():
             # every VM of a hard "on different hosts" rule takes a host
             running = [i for i in group["members"] if i != str(ovirt_id) and i in self.vms

@@ -58,6 +58,8 @@ from ovirt_autoscaling.networks import GroupNetworks, NetworkError, networks_cur
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.notifications import Dispatcher, Target, messages
 from ovirt_autoscaling.ovirt import (
+    AFFINITY_FILTER,
+    NO_HOSTS,
     NoSuitableHost,
     OVirtClient,
     OwnDisks,
@@ -104,6 +106,15 @@ def _status(inst) -> str:
 def replaced_for_health(inst) -> bool:
     """Its replacement is that of an unhealthy instance, not one of an instance refresh or the maximum lifetime"""
     return inst.health_status == lifecycle.UNHEALTHY and inst.rebalance_recommended_at is None
+
+
+def gives_room(old, reason: str) -> bool:
+    """
+    May a VM that no host is suitable for (`reason`, the answer of the engine) start once the
+    instance `old` has left? Under a hard affinity rule yes. When the hosts are full a healthy
+    instance is not given up for that chance, an unhealthy one is; without a host nothing helps.
+    """
+    return AFFINITY_FILTER in reason or (old.health_status == lifecycle.UNHEALTHY and NO_HOSTS not in reason)
 
 
 def unhealthy_event(group, name: str, reason: str | None) -> str:
@@ -549,6 +560,8 @@ class ScalingController:
         if await self._replace_expired(db, group, state, profile_limit):
             state = await self._state(db, group)
 
+        if await self._cancel_outdated_waiting(group, state):
+            state = await self._state(db, group)
         await self._wake_waiting(group, state)
         self._record_stats(group, state, capacity_limit)
         logger.info(
@@ -1032,7 +1045,9 @@ class ScalingController:
         by_id = {str(i.instance_id): i for i in todo}
         # an instance that waits for a host takes the one an unhealthy instance leaves: a
         # replacement launched first would only wait too
-        waiting = sum(1 for i in state.waiting if i.replacement_of is None)
+        waits = [i for i in state.waiting if i.replacement_of is None]
+        waiting = len(waits)
+        makes_room = any(gives_room(unhealthy[0], i.placement_reason) for i in waits)
         room = None if profile_limit is None else profile_limit - state.occupying_count
         plan = policy.plan_replacement(
             list(by_id), desired=group.desired_capacity, in_service=len(state.provisioned),
@@ -1042,9 +1057,9 @@ class ScalingController:
                 1 for i in state.draining
                 if i.health_status == lifecycle.UNHEALTHY and str(i.instance_id) not in state.gone),
             min_pct=group.min_healthy_percentage, max_pct=group.max_healthy_percentage,
-            room=0 if waiting else room,
+            room=0 if makes_room else room,
         )
-        if not waiting:
+        if not makes_room:
             self._warn_no_room(group, plan, "unhealthy instances")
         return await self._replace_instances(
             db, group, by_id, plan,
@@ -1058,8 +1073,9 @@ class ScalingController:
         """
         A replacement launched first that finds no host (a hard affinity rule, every host has a
         VM of the group) would wait forever for the instance that waits for it: that one is
-        terminated first, and the replacement starts on the host it leaves. Healthy instances
-        leave one at a time, each once nothing else waits or leaves. True when one started to.
+        terminated first, and the replacement starts on the host it leaves, if that may help
+        (gives_room). Healthy instances leave one at a time, each once nothing else waits or
+        leaves. True when one started to.
         """
         waiting = [i for i in state.waiting if i.replacement_of is not None]
         if not waiting:
@@ -1073,6 +1089,8 @@ class ScalingController:
             if old is None or str(old.instance_id) in self._deleting:
                 continue
             if busy and old.health_status != lifecycle.UNHEALTHY:
+                continue
+            if not gives_room(old, new.placement_reason):
                 continue
             if replaced_for_health(old) and lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY) is not None:
                 continue
@@ -1670,22 +1688,25 @@ class ScalingController:
 
     async def _waits_for_host(self, info: GroupInfo, ovirt_id: str, name: str, ctx: str, refusal: NoSuitableHost) -> bool:
         """
-        The engine found no host for the VM. Under a hard affinity rule the instance keeps its VM
-        and waits (another VM would find none either), and goes on waiting while the engine finds
-        none for whatever reason. False: an ordinary failed start, like a cluster without memory.
+        The engine found no host for the VM: a hard affinity rule, the hosts are full, or none is
+        up. The instance keeps its VM and waits, another VM would find none either. False: a
+        failed start. That is the answer during an instance refresh without an affinity rule
+        behind it, so that a version too big for the hosts fails the refresh (and is rolled back).
         """
         async with get_db() as db:
             inst = await get_instance(db, ovirt_id)
-            if inst is None or not (refusal.affinity or inst.placement_reason):
+            if inst is None:
+                return False
+            if not (refusal.affinity or inst.placement_reason) and await refresh_crud.active_refresh(db, info.id):
                 return False
             first = inst.placement_reason is None
             replacement = inst.replacement_of is not None
             await set_placement_reason(db, ovirt_id, str(refusal))
         if first:
             logger.warning(f"{ctx} No host is suitable for the VM, it waits for one: {refusal}")
-            if not replacement:  # the instance a replacement is for makes way (_make_way)
+            if not (replacement and refusal.affinity):  # the instance to replace makes way then (_make_way)
                 self.notifier.send_warning(
-                    f"[{info.name}] No host is suitable for {name} under the affinity rules, it waits for one: {refusal}",
+                    f"[{info.name}] No host is suitable for {name}, it waits for one: {refusal}",
                     vm_id=ovirt_id, throttle_key=f"{info.id}:placement")
         return True
 
@@ -1701,6 +1722,17 @@ class ScalingController:
             return True
         except TimeoutError:
             return False
+
+    async def _cancel_outdated_waiting(self, group, state: GroupState) -> int:
+        """
+        The group launches another launch template version now, maybe a smaller one that fits: an
+        instance of the former one does not go on waiting, its VM has never run
+        """
+        launch = self._launch.get(str(group.id))
+        return await self._cancel_launches(
+            group, [i for i in state.waiting if not policy.is_current(i, launch)],
+            "An instance that waited for a suitable host was deleted: the group launches another launch template "
+            "version now")
 
     async def _wake_waiting(self, group, state: GroupState):
         """
