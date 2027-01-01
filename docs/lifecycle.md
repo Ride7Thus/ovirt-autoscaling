@@ -337,6 +337,9 @@ newest first: `launch`, `terminate` and `detach`, with `status` `InProgress`, `S
 `Failed` or `Cancelled` (a termination notice that was cancelled), `cause`, `started_at` and
 `ended_at`. Activities older than `[CONTROLLER] activity-retention-days` (42) are deleted.
 
+`GET /v2/activities?limit=100` lists those of all groups, also newest first. The activities of a
+deleted group are deleted with it.
+
 ## Configuration
 
 | Section | Key | Default | |

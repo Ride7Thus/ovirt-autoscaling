@@ -138,6 +138,9 @@ fi
 %{_unitdir}/%{service}.service
 
 %changelog
+* Fri Jan 01 2027 Ride7Thus <dred924@gmail.com> - 2.2.0-1
+- 2.2.0
+
 * Thu Dec 31 2026 Ride7Thus <dred924@gmail.com> - 2.1.3-1
 - 2.1.3
 

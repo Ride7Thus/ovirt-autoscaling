@@ -536,7 +536,7 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/lifecycle-actions/{token}/complete`, `.../heartbeat` | `POST`, with the token of the action instead of an SSO token |
 | `/v2/notification-targets`, `/v2/notification-targets/{id}`, `.../test` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while used); `POST` |
 | `/v2/groups/{id}/notifications`, `.../notifications/{target_id}` | `GET`; `PUT`, `DELETE` |
-| `/v2/groups/{id}/activities?limit=` | `GET`, newest first |
+| `/v2/groups/{id}/activities?limit=`, `/v2/activities?limit=` | `GET`, newest first: of the group, of all groups |
 | `/v2/groups/{id}/instance-refreshes`, `/v2/instance-refreshes/{id}`, `.../cancel`, `.../rollback` | `GET` (newest first), `POST` (201; 409 while one is active); `GET`; `POST`; `POST` |
 
 Lifecycle hooks, notifications and activities: [docs/lifecycle.md](docs/lifecycle.md). Load

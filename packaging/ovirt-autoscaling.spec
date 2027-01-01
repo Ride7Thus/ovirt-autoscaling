@@ -259,6 +259,11 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Fri Jan 01 2027 Ride7Thus <dred924@gmail.com> - 2.2.0-1
+- 2.2.0: GET /v2/activities, the scaling activities of all groups
+- The disks of a deleted VM that the engine left, marked illegal (their storage
+  domain was not active), are deleted too; the instance stays until they are
+
 * Thu Dec 31 2026 Ride7Thus <dred924@gmail.com> - 2.1.3-1
 - 2.1.3: created_at and updated_at of the API are in UTC with a time zone, as
   the contract says, also when the PostgreSQL server is not in UTC; a VM that

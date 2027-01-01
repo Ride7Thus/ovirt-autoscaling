@@ -1511,6 +1511,12 @@ async def list_activities(group_id: uuid.UUID, limit: int = Query(default=100, g
     return await lc.list_activities(db, group_id, limit)
 
 
+@v2.get("/activities", response_model=list[Activity], tags=["groups"])
+async def list_all_activities(limit: int = Query(default=100, ge=1, le=1000), db: AsyncSession = Depends(get_session)):
+    """Activities of all groups, the newest first; those of a deleted group are gone with it"""
+    return await lc.list_activities(db, None, limit)
+
+
 app.include_router(public)
 app.include_router(lifecycle_public)
 app.include_router(instance_public)
