@@ -224,6 +224,14 @@ deletion is retried on the next cycle. The engine refuses to
 detach a disk that is in a snapshot of the VM ("The disk is already configured in a snapshot"):
 delete the snapshots of the VM, and the next attempt deletes it.
 
+The engine deletes a VM also when it cannot delete its disks (their storage domain is not
+active): the disks stay, attached to nothing and `illegal`. The service deletes them then, and
+the instance stays in the database until they are gone: `TERMINATE_ERROR` comes, a warning with
+the error goes to the oVirt events, the deletion is retried on every cycle. Such an instance
+takes no place in the group nor in the cluster profile: its replacement is launched at once. A
+disk of the VM in another status was detached from it by hand and stays. This also holds for a
+VM deleted outside the service.
+
 The service records the disks of a VM when it creates it (since 2.1.1). For a VM created by an
 earlier version a disk goes with it only when it is surely a clone of its template: an image
 disk, not shareable, named like a disk of the template of its launch template version (the

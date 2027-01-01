@@ -113,8 +113,10 @@ class OVirtClient:
         # oVirt VM id -> VM name. VMs are never renamed, so entries stay valid until the VM is removed
         self._names: dict[str, str] = {}
         self._template_specs: dict[str, dict] = {}
-        # oVirt VM id -> why its last destroy_vm failed, for the caller to report (it pops it)
+        # oVirt VM id -> why its last destroy_vm or delete_own_disks failed, for the caller to report (it pops it)
         self.delete_errors: dict[str, str] = {}
+        # oVirt VM id -> its own disks as found by destroy_vm, when they were not recorded (OwnDisks.ids None)
+        self._own_found: dict[str, frozenset[str]] = {}
 
     # ---- connection ----
 
@@ -262,7 +264,9 @@ class OVirtClient:
         attachments_service = self._vm_service(conn, ovirt_id).disk_attachments_service()
         attachments = attachments_service.list() or []
         disks = {str(a.disk.id): system.disks_service().disk_service(str(a.disk.id)).get() for a in attachments}
-        own_ids = own.ids if own.ids is not None else _template_named_disks(system, own.template_id, disks)
+        own_ids = own.ids
+        if own_ids is None:
+            own_ids = self._own_found[ovirt_id] = frozenset(_template_named_disks(system, own.template_id, disks))
         for attachment in attachments:
             disk_id = str(attachment.disk.id)
             if disk_id in own_ids:
@@ -431,6 +435,7 @@ class OVirtClient:
         the own disks. Returns True when the VM no longer exists in oVirt. When a disk cannot be
         detached (or the disks cannot be read) the VM stays: False, the caller retries, and
         delete_errors[ovirt_id] says why. The detached disks [(id, name)] are added to `detached`.
+        The own disks can outlive the VM: delete_own_disks comes next.
         """
         self.delete_errors.pop(ovirt_id, None)
 
@@ -531,6 +536,64 @@ class OVirtClient:
 
         self.forget(ovirt_id)
         return True
+
+    @staticmethod
+    def _disk_statuses_sync(conn, disk_ids) -> dict[str, types.DiskStatus]:
+        """Disk id -> status of the ones that exist"""
+        service = conn.system_service().disks_service()
+        statuses = {}
+        for disk_id in disk_ids:
+            try:
+                statuses[disk_id] = service.disk_service(disk_id).get().status
+            except sdk.NotFoundError:
+                pass
+        return statuses
+
+    async def delete_own_disks(self, ovirt_id: str, ctx: str, own: OwnDisks) -> bool:
+        """
+        Delete what is left of the own disks of a deleted VM. The engine deletes a VM also when it
+        cannot delete a disk of it (the storage domain is not active): the disk stays, attached to
+        nothing and marked illegal. Returns True when no such disk is left, else False with the
+        reason in delete_errors[ovirt_id]; the caller retries. A disk the engine is still deleting
+        is locked: waited for. One in another status was detached from the VM by hand: it stays.
+        """
+        ovirt_id = str(ovirt_id)
+        self.delete_errors.pop(ovirt_id, None)
+        left = own.ids if own.ids is not None else self._own_found.get(ovirt_id, frozenset())
+        asked = set()
+        elapsed = 0
+
+        def failed(message: str) -> bool:
+            logger.error(f"{ctx} {message}")
+            self.delete_errors[ovirt_id] = message
+            return False
+
+        while True:
+            try:
+                statuses = await self._run(self._disk_statuses_sync, left)
+            except Exception as e:
+                return failed(f"Could not read the disks of the deleted VM: {e}")
+            left = sorted(d for d, s in statuses.items() if s in (types.DiskStatus.ILLEGAL, types.DiskStatus.LOCKED))
+            if not left:
+                self._own_found.pop(ovirt_id, None)
+                return True
+            for disk_id in left:
+                if statuses[disk_id] != types.DiskStatus.ILLEGAL:
+                    continue
+                if disk_id in asked:
+                    return failed(f"The engine could not delete disk {disk_id} of the deleted VM")
+                asked.add(disk_id)
+                logger.warning(f"{ctx} The engine deleted the VM without its disk {disk_id}, deleting the disk")
+                try:
+                    await self._run(lambda conn: conn.system_service().disks_service().disk_service(disk_id).remove())
+                except sdk.NotFoundError:
+                    pass
+                except Exception as e:
+                    return failed(f"Could not delete disk {disk_id} of the deleted VM: {e}")
+            if elapsed >= config.OVIRT_VM_READY_TIMEOUT:
+                return failed(f"The engine is still deleting disks of the deleted VM: {', '.join(left)}")
+            await asyncio.sleep(config.OVIRT_VM_READY_INTERVAL)
+            elapsed += config.OVIRT_VM_READY_INTERVAL
 
     # ---- network ----
 
