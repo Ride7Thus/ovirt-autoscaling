@@ -638,8 +638,8 @@ class InstanceResponse(InstanceBase):
                                   "of its launch template)"
     )
     placement_reason: Optional[str] = Field(
-        default=None, description="Why no host is suitable for the VM under its hard affinity rule: the instance "
-                                  "stays Pending and starts once a host is"
+        default=None, description="Why no host is suitable for the VM, like a hard affinity rule, or hosts that "
+                                  "are full or not up: the instance stays Pending and starts once one is"
     )
     created_at: datetime
     updated_at: datetime
