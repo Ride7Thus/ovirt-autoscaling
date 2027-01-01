@@ -3,6 +3,7 @@ The migration on every supported database, `db upgrade` refusing 1.x databases, 
 `db import` copying their data (1.x ran on PostgreSQL only)
 """
 import asyncio
+import gc
 import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -502,6 +503,38 @@ def test_created_at_is_read_in_utc_whatever_the_time_zone_of_the_server(database
     assert abs(read - before) < timedelta(minutes=1) and abs(row.updated_at - before) < timedelta(minutes=1)
     assert old == datetime.fromisoformat(summer).replace(tzinfo=ZoneInfo(zone))
     assert ClusterProfile.model_validate(row).model_dump(mode="json")["created_at"].endswith("Z")
+
+
+def test_a_cancelled_task_leaves_no_lock_in_sqlite(tmp_path):
+    async def scenario():
+        engine = make_engine(f"sqlite:///{tmp_path}/lock.db", schema="", poolclass=NullPool)
+
+        async def read():
+            async with engine.connect() as conn:
+                for _ in range(1000):
+                    await conn.execute(text("SELECT * FROM t"))
+
+        async def write():
+            async with engine.begin() as conn:
+                await conn.execute(text("INSERT INTO t VALUES (1)"))
+
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TABLE t (a INTEGER)"))
+        await write()
+        for n in range(40):  # cancelled at various points, some of them in the middle of a query
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.005 + n * 0.0002)
+            reader.cancel()
+            await asyncio.wait([reader])
+            del reader
+            await asyncio.wait_for(write(), timeout=5)
+        await engine.dispose()
+
+    gc.disable()  # it would take the cursor left open away, and the lock with it
+    try:
+        asyncio.run(scenario())
+    finally:
+        gc.enable()
 
 
 @requires_postgres

@@ -7,6 +7,7 @@ Database engine for PostgreSQL (asyncpg), MariaDB/MySQL (asyncmy) and SQLite (ai
 - MariaDB/MySQL: sessions run in UTC, like the SQLite clock, and READ COMMITTED, like PostgreSQL.
 - SQLite: WAL, a busy timeout and BEGIN IMMEDIATE, so concurrent writers wait instead of failing.
 """
+import sqlite3
 from contextlib import asynccontextmanager
 
 from sqlalchemy import event
@@ -24,6 +25,21 @@ ASYNC_DRIVERS = {
     "sqlite": "sqlite+aiosqlite",
 }
 SQLITE_BUSY_TIMEOUT_MS = 30_000
+
+
+class SqliteConnection(sqlite3.Connection):
+    """
+    A task cancelled in the middle of a query leaves its cursor open, and SQLite closes such a
+    connection only once the cursor is garbage collected: until then its transaction would keep
+    the write lock, and every other session would wait for it
+    """
+
+    def close(self):
+        try:
+            if self.in_transaction:
+                self.rollback()
+        finally:
+            super().close()
 
 
 def async_url(url: str | URL) -> URL:
@@ -57,6 +73,7 @@ def make_engine(url: str | URL | None = None, schema: str | None = None, **kwarg
         kwargs.setdefault("isolation_level", "READ COMMITTED")
     if backend == "sqlite":
         connect_args.setdefault("timeout", SQLITE_BUSY_TIMEOUT_MS / 1000)
+        connect_args.setdefault("factory", SqliteConnection)
 
     engine = create_async_engine(url, connect_args=connect_args, **kwargs)
     if backend in ("mysql", "mariadb"):
