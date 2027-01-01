@@ -681,8 +681,9 @@ def test_an_unhealthy_instance_makes_way_for_its_replacement():
         async with get_db() as db:
             await lb_crud.mark_unhealthy(db, sick.instance_id, "test")
         await run_cycle(controller, group)
-        [new] = [i for i in await instances_of(group) if i.placement_reason]
-        assert new.replacement_of == sick.instance_id and controller.ovirt.destroyed == []
+        # its replacement was launched first and found no host. The instance makes way in this cycle
+        # already if the refusal came before the state was read again, in the next one otherwise
+        assert len(controller.ovirt.created) == 4
 
         await cycles_until(controller, group, serving=3, created=4)
         assert controller.ovirt.destroyed == [str(sick.instance_id)]

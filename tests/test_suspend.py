@@ -4,6 +4,7 @@ case they are for: the storage hangs, oVirt pauses every control plane node at o
 group must not delete them with their etcd data.
 """
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -249,7 +250,10 @@ def test_a_hard_rule_does_not_make_it_leave(started):
         controller = controller_with()
         group = await group_on_all_hosts(controller, maintenance=(100, 200))
         sick = (await instances_of(group))[0]
-        if not started:
+        make_way = controller._make_way
+        if started:  # not yet: it may leave in the cycle that launches its replacement, before the suspension
+            controller._make_way = AsyncMock(return_value=False)
+        else:
             await change(group, REPLACE)
         set_status(controller, [sick], "paused")
         for _ in range(2):
@@ -260,6 +264,7 @@ def test_a_hard_rule_does_not_make_it_leave(started):
         assert len(waiting) == started
         if started:
             await change(group, REPLACE)
+            controller._make_way = make_way
         for _ in range(4):
             controller.clock.advance(config.HEALTH_CHECK_INTERVAL + 1)
             await run_cycle(controller, group)
