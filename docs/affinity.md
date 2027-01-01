@@ -99,6 +99,8 @@ the same: hosts can be added later.
   start elsewhere either.
 - When instances make way for their replacements, three nodes are two for a while. etcd keeps its
   quorum with two of three, but not if another one fails in that time.
+- Create the group with `ReplaceUnhealthy` suspended, so that a storage outage does not delete the
+  nodes with their etcd data ([load-balancing.md](load-balancing.md#suspended-processes)).
 
 ## Checks when a group is saved
 

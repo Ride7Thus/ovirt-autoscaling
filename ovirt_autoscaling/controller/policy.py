@@ -302,16 +302,18 @@ def next_checkpoint(checkpoints: list[int] | None, last: int, percentage: int) -
     return max(reached) if reached else None
 
 
-def refresh_candidates(instances: list, ids: list[str], protected_mode: str) -> list:
+def refresh_candidates(instances: list, ids: list[str], protected_mode: str, unhealthy: bool = False) -> list:
     """
     The instances of an instance refresh to replace now, oldest first: still serving, healthy
     (an unhealthy one is replaced by its health check), not protected from scale in unless the
-    refresh replaces those too
+    refresh replaces those too. `unhealthy`: nothing else replaces those (ReplaceUnhealthy is
+    suspended), so they are replaced too, before the healthy ones.
     """
     wanted = set(ids)
-    chosen = [i for i in instances if str(i.instance_id) in wanted and i.health_status != "Unhealthy"
+    chosen = [i for i in instances if str(i.instance_id) in wanted and (unhealthy or i.health_status != "Unhealthy")
               and (protected_mode == "Refresh" or not i.protected_from_scale_in)]
-    return sorted(chosen, key=lambda i: (ensure_aware(i.provisioned_at) or FAR_FUTURE, str(i.instance_id)))
+    return sorted(chosen, key=lambda i: (i.health_status != "Unhealthy",
+                                         ensure_aware(i.provisioned_at) or FAR_FUTURE, str(i.instance_id)))
 
 
 def expired_instances(instances: list, lifetime: int | None, now: datetime) -> list:

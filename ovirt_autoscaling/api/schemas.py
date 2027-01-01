@@ -24,7 +24,9 @@ from ovirt_autoscaling.db.schemas import (
     LaunchTemplateResponse,
     LaunchTemplateVersionResponse,
     MetricName,
+    ProcessName,
     SetDesiredCapacity,
+    SuspensionReason,
 )
 from ovirt_autoscaling.db.schemas import InstanceRefreshCreate as InstanceRefreshCreateBase
 
@@ -105,6 +107,15 @@ class LaunchTemplateVersionCreate(LaunchTemplateData):
 
 class DesiredCapacity(SetDesiredCapacity):
     pass
+
+
+class ResumeProcesses(BaseModel):
+    processes: list[ProcessName] = Field(default_factory=list, description="None given: all of them")
+
+
+class SuspendProcesses(ResumeProcesses):
+    reason: Optional[SuspensionReason] = Field(
+        default=None, description="Shown with the group and in the oVirt events")
 
 
 class PolicyCreate(BaseModel):

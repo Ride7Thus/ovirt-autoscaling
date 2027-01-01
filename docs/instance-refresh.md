@@ -171,7 +171,9 @@ How the controller applies it each cycle:
   one), oldest first. A batch starts only when nothing is launching and no instance is in its
   health check grace period.
 - **Skipped instances.** Unhealthy instances are left to their health check, protected ones are
-  not replaced, and nothing happens while an instance refresh is active.
+  not replaced, and nothing happens while an instance refresh is active, or while an unhealthy
+  instance is kept because `ReplaceUnhealthy` is suspended
+  ([load-balancing.md](load-balancing.md#suspended-processes)).
 
 The activities of the group say why an instance left: "…because it reached its maximum
 instance lifetime" or "…in response to instance refresh <id>".

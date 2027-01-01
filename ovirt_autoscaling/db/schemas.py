@@ -428,6 +428,21 @@ class GroupAffinity(BaseModel):
         return self
 
 
+ProcessName = Literal["HealthCheck", "ReplaceUnhealthy"]
+SuspensionReason = Annotated[str, Field(max_length=255)]
+
+
+class SuspendProcess(BaseModel):
+    """A process of a group that is suspended from its creation on"""
+    process: ProcessName
+    reason: Optional[SuspensionReason] = None
+
+
+class SuspendedProcess(SuspendProcess):
+    """A process of a group the controller does not run (AWS SuspendedProcess)"""
+    suspended_at: datetime
+
+
 class AutoScalingGroupBase(BaseModel):
     name: str
     launch_template_id: uuid.UUID
@@ -475,6 +490,17 @@ class AutoScalingGroupCreate(AutoScalingGroupBase):
     max_size: int = Field(ge=0)
     # Clamped into [min_size, max_size] by the controller
     desired_capacity: int = Field(ge=0)
+    suspended_processes: list[SuspendProcess] = Field(
+        default_factory=list, description="Processes suspended from the start, like suspend-processes right after "
+                                          "the creation but without a moment in between"
+    )
+
+    @field_validator("suspended_processes")
+    @classmethod
+    def _each_process_once(cls, value):
+        if len({p.process for p in value}) != len(value):
+            raise ValueError("every process may be given once")
+        return value
 
     @model_validator(mode="after")
     def _check_sizes(self):
@@ -526,11 +552,14 @@ class AutoScalingGroupUpdate(BaseModel):
 class AutoScalingGroupResponse(AutoScalingGroupBase):
     model_config = ConfigDict(from_attributes=True)
 
-    @field_validator("network_interfaces", mode="before")
+    @field_validator("network_interfaces", "suspended_processes", mode="before")
     @classmethod
     def _none_as_empty(cls, value):
         return value or []
 
+    suspended_processes: list[SuspendedProcess] = Field(
+        default_factory=list, description="The processes that are suspended (suspend-processes)"
+    )
     id: uuid.UUID
     marked_for_deletion: bool = False
     created_at: datetime
@@ -589,6 +618,10 @@ class InstanceResponse(InstanceBase):
         default=None, description="InService:TerminationNotice: when the termination starts"
     )
     health_status_reason: Optional[str] = Field(default=None, description="Why the instance is unhealthy")
+    health_status_source: Optional[Literal["health_check", "api"]] = Field(
+        default=None, description="Who marked it unhealthy. While ReplaceUnhealthy is suspended, the mark of a health "
+                                  "check goes away once the instance is healthy again, the one of set-health stays"
+    )
     replacement_of: Optional[uuid.UUID] = Field(
         default=None, description="The VM this instance replaces, until it is in service"
     )

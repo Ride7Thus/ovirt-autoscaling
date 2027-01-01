@@ -156,6 +156,9 @@ class AutoScalingGroup(Base):
     # {rule, enforcing}: an affinity group the service makes, or {affinity_group_ids}: existing
     # ones (affinity.py); null: none
     affinity = Column(JSON(none_as_null=True), nullable=True)
+    # [{process, reason, suspended_at}]: what the controller does not do for the group
+    # (lifecycle.PROCESSES); null as []
+    suspended_processes = Column(JSON(none_as_null=True), nullable=True)
     created_at = created_at()
     updated_at = updated_at()
 
@@ -227,6 +230,8 @@ class Instance(Base):
     # Healthy / Unhealthy (an unhealthy instance in service is replaced), and why
     health_status = Column(Str(), nullable=False, default="Healthy", server_default="Healthy")
     health_status_reason = Column(Text, nullable=True)
+    # Who marked it unhealthy: 'health_check' or 'api'; null while healthy and for marks of before 2.3
+    health_status_source = Column(Str(), nullable=True)
     # The oVirt id of the unhealthy instance this one replaces (launched before it is
     # terminated); cleared once this one is in service. Such an instance does not count
     # towards the desired capacity until then.

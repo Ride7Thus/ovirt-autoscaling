@@ -149,7 +149,48 @@ pool without a monitor is logged once. An unhealthy instance gets `health_status
   `"should_respect_grace_period": false`. Scale-in protection does not prevent it.
 - `{"health_status": "Healthy"}` takes it back until the replacement has started (409 after).
 
-Both are among the events of the VM in oVirt, like a failed health check.
+Both are among the events of the VM in oVirt, like a failed health check. `health_status_source`
+says who marked the instance: `health_check` or `api`.
+
+## Suspended processes
+
+Replacing an unhealthy VM is wrong when its data matters more than its health. Say the storage
+hangs for two minutes: oVirt pauses every VM on it, and a group of three Kubernetes control plane
+nodes deletes all of them, with their etcd data, although they would have run on. Such a group is
+created with the replacement suspended, like AWS SuspendProcesses:
+
+```json
+{"name": "masters", "suspended_processes": [{"process": "ReplaceUnhealthy", "reason": "etcd"}]}
+```
+
+Later, `POST /v2/groups/{id}/suspend-processes` `{"processes": ["ReplaceUnhealthy"], "reason": "..."}`
+and `POST /v2/groups/{id}/resume-processes` `{"processes": ["ReplaceUnhealthy"]}`. Without
+`processes` they mean all of them, and a repeated request is no error. The group shows them in
+`suspended_processes`, each with its `reason` and `suspended_at`.
+
+| Process | While it is suspended |
+|---|---|
+| `ReplaceUnhealthy` | an unhealthy instance stays `InService` with `health_status: Unhealthy` |
+| `HealthCheck` | the instances are not checked; only `set-health` changes their health, and one it marks is replaced |
+
+The other processes of AWS are not supported (422).
+
+While `ReplaceUnhealthy` is suspended:
+
+- The health checks go on. An instance that a check marked is `Healthy` again after two good checks
+  in a row. The mark of `set-health` stays until `set-health` takes it back.
+- A replacement that has started goes on. One that waits for a host (a hard affinity rule,
+  [affinity.md](affinity.md)) is cancelled: it would get a host only once the unhealthy
+  instance has left.
+- The removal of an instance via the API and the launch of another one for it, the scaling and the
+  removal of the group work as always.
+- An instance refresh replaces the unhealthy instances too, before the healthy ones.
+- The maximum instance lifetime takes no instance out while an unhealthy one is in service.
+- The oVirt events get a warning while there are unhealthy instances, and the metric
+  `group_suspended_processes` is 1.
+
+After `resume-processes` the instances are checked at once. Those that work are not replaced; the
+others are, by the instance maintenance policy.
 
 ## Instance maintenance policy
 

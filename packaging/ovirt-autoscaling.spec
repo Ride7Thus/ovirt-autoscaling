@@ -264,6 +264,8 @@ fi
   different hosts or on one, soft or hard), or existing ones of the cluster
 - A VM no host is suitable for under a hard affinity rule is no longer deleted
   and made again: it waits for a host (placement_reason of the instance)
+- suspend-processes and resume-processes of a group: its unhealthy instances
+  are not replaced, or not checked, while that is suspended
 
 * Fri Jan 01 2027 Ride7Thus <dred924@gmail.com> - 2.2.0-1
 - 2.2.0: GET /v2/activities, the scaling activities of all groups

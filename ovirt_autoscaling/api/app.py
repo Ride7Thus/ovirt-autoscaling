@@ -73,12 +73,14 @@ from ovirt_autoscaling.api.schemas import (
     Policy,
     PolicyCreate,
     PolicyUpdate,
+    ResumeProcesses,
+    SuspendProcesses,
     Token,
     TokenRequest,
 )
 from ovirt_autoscaling.auth import AuthError, Forbidden, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator, make_reader_plugin
-from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
+from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController, unhealthy_event
 from ovirt_autoscaling.db import affinity_crud, crud, lb_crud, metadata_crud, network_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
@@ -577,6 +579,50 @@ async def set_desired_capacity(group_id: uuid.UUID, payload: DesiredCapacity, db
     return group
 
 
+async def change_processes(db: AsyncSession, group_id: uuid.UUID, suspend: bool, processes: list[str],
+                           reason: str | None = None):
+    try:
+        group, changed = await crud.change_processes(db, group_id, suspend=suspend, processes=processes, reason=reason)
+    except Conflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not group:
+        raise not_found("Group")
+    if changed:
+        what = f"{', '.join(changed)} {'suspended' if suspend else 'resumed'}"
+        logger.info(f"[{group.name}] {what} via the API")
+        controller.notifier.send_info(f"[{group.name}] {what} via the API" + (f": {reason}" if reason else ""))
+    return group
+
+
+@v2.post("/groups/{group_id}/suspend-processes", response_model=Group, tags=["groups"],
+         responses={**NOT_FOUND, 409: error("The group is being deleted")})
+async def suspend_processes(group_id: uuid.UUID, payload: SuspendProcesses, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS SuspendProcesses, for the processes
+
+    - `ReplaceUnhealthy`: unhealthy instances stay in service. One a health check marked is
+      healthy again once its checks are good; the mark of set-health stays. A replacement that
+      has started goes on, except one that waits for a host: it is cancelled.
+    - `HealthCheck`: the instances are not checked; only set-health changes their health.
+
+    Everything else goes on: the removal of an instance via the API and the launch of another
+    one for it, scaling, instance refresh (of the unhealthy instances too), the removal of the
+    group. Only the maximum instance lifetime waits while an unhealthy instance is kept. A
+    process suspended already stays so; a reason given replaces the former one.
+    """
+    return await change_processes(db, group_id, True, payload.processes, payload.reason)
+
+
+@v2.post("/groups/{group_id}/resume-processes", response_model=Group, tags=["groups"],
+         responses={**NOT_FOUND, 409: error("The group is being deleted")})
+async def resume_processes(group_id: uuid.UUID, payload: ResumeProcesses, db: AsyncSession = Depends(get_session)):
+    """
+    Like AWS ResumeProcesses. After ReplaceUnhealthy the instances are checked first, and only
+    those still unhealthy are replaced, by the instance maintenance policy of the group.
+    """
+    return await change_processes(db, group_id, False, payload.processes)
+
+
 @v2.get("/groups/{group_id}/instances", response_model=list[Instance], tags=["groups", "instances"],
         responses=NOT_FOUND)
 async def list_group_instances(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
@@ -961,8 +1007,8 @@ async def set_instance_health(vm_id: uuid.UUID, payload: InstanceHealth, db: Asy
     if group and instance.health_status != health_before:
         # a failed health check has its event from the controller
         if instance.health_status == lifecycle.UNHEALTHY:
-            controller.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: "
-                                             f"{instance.health_status_reason}", vm_id=str(vm_id))
+            event = unhealthy_event(group, name, instance.health_status_reason)
+            controller.notifier.send_warning(f"[{group.name}] {event}", vm_id=str(vm_id))
         else:
             controller.notifier.send_info(f"[{group.name}] Instance {name} was set healthy via the API, "
                                           f"it is not replaced", vm_id=str(vm_id))

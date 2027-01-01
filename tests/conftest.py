@@ -88,7 +88,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners",
                      vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default",
                      notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None,
-                     network_interfaces=None, affinity=None):
+                     network_interfaces=None, affinity=None, suspended=()):
     """
     notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120);
     maintenance: (min_healthy_percentage, max_healthy_percentage) or None
@@ -116,6 +116,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
             "min_healthy_percentage": maintenance[0], "max_healthy_percentage": maintenance[1]},
         "network_interfaces": network_interfaces or [],
         "affinity": affinity,
+        "suspended_processes": [{"process": process} for process in suspended],
     })
 
 
@@ -246,7 +247,7 @@ class FakeOVirt:
         for group in self.affinity_groups.values():
             # every VM of a hard "on different hosts" rule takes a host
             running = [i for i in group["members"] if i != str(ovirt_id) and i in self.vms
-                       and self.vms[i].status == "up"]
+                       and self.vms[i].status in ("up", "paused")]
             if str(ovirt_id) in group["members"] and group["positive"] is False and group["enforcing"] \
                     and len(running) >= self.hosts:
                 import ovirtsdk4 as sdk

@@ -156,7 +156,10 @@ async def create_autoscaling_group(db: AsyncSession, group_input: dict):
     """Conflict when the name is taken (also by a group being deleted)"""
     group = AutoScalingGroupCreate(**group_input)
     await _check_group_name_free(db, group.name)
-    db_group = AutoScalingGroup(**{**group.model_dump(), **group.model_dump(mode="json", include=GROUP_JSON)})
+    db_group = AutoScalingGroup(**{**group.model_dump(exclude={"suspended_processes"}),
+                                   **group.model_dump(mode="json", include=GROUP_JSON)})
+    for given in group.suspended_processes:
+        _suspend(db_group, [given.process], given.reason, datetime.now(timezone.utc))
     db.add(db_group)
     await _commit_group(db, group.name)
     await db.refresh(db_group)
@@ -536,6 +539,44 @@ async def set_desired_capacity(db: AsyncSession, group_id, desired: int, honor_c
     await db.commit()
     await db.refresh(group)
     return group
+
+def _suspend(group: AutoScalingGroup, processes, reason: str | None, now: datetime) -> None:
+    """One suspended already stays so since then; a reason given replaces the former one"""
+    suspended = {p["process"]: p for p in group.suspended_processes or ()}
+    for process in processes:
+        before = suspended.get(process, {})
+        suspended[process] = {"process": process, "reason": reason or before.get("reason"),
+                              "suspended_at": before.get("suspended_at") or now.isoformat()}
+    group.suspended_processes = [suspended[p] for p in lifecycle.PROCESSES if p in suspended] or None
+
+
+async def change_processes(db: AsyncSession, group_id, *, suspend: bool, processes: list[str],
+                           reason: str | None = None):
+    """
+    Like AWS SuspendProcesses and ResumeProcesses; no processes: all of them. Returns the group
+    and the processes that were not in that state before (None, [] if there is no such group).
+    Conflict for a group being deleted.
+    """
+    group = (await db.execute(
+        select(AutoScalingGroup)
+        .where(AutoScalingGroup.id == group_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalars().first()
+    if group is None:
+        return None, []
+    if group.marked_for_deletion:
+        raise Conflict("The group is being deleted")
+    chosen = [p for p in lifecycle.PROCESSES if not processes or p in processes]
+    changed = [p for p in chosen if (lifecycle.suspension(group, p) is None) == suspend]
+    if suspend:
+        _suspend(group, chosen, reason, datetime.now(timezone.utc))
+    else:
+        group.suspended_processes = [p for p in group.suspended_processes or () if p["process"] not in chosen] or None
+    await db.commit()
+    await db.refresh(group)
+    return group, changed
+
 
 async def get_immediate_terminations(db: AsyncSession):
     """Instances whose immediate removal was requested via API"""

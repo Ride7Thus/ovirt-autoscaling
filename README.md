@@ -528,6 +528,7 @@ from the code, the GUI is built against it); the service also serves it at `/doc
 | `/v2/info` | `GET` version, metrics source, minimum `evaluation_period`, controller state |
 | `/v2/groups`, `/v2/groups/{id}` | `GET`, `POST` (409 for a name another group has); `GET`, `PATCH`, `DELETE` (202: the controller deletes the VMs, then the group) |
 | `/v2/groups/{id}/set-desired-capacity` | `POST`, see below |
+| `/v2/groups/{id}/suspend-processes`, `.../resume-processes` | `POST`: unhealthy instances are not replaced (`ReplaceUnhealthy`), or not checked (`HealthCheck`), see [docs/load-balancing.md](docs/load-balancing.md#suspended-processes) |
 | `/v2/groups/{id}/instances` | `GET` |
 | `/v2/groups/{id}/policies`, `/v2/policies/{id}` | scaling policies (the rules of the `metrics` mode): `GET`, `POST`; `GET`, `PATCH`, `DELETE` |
 | `/v2/cluster-profiles`, `/v2/cluster-profiles/{id}` | `GET`, `POST`; `GET`, `PATCH`, `DELETE` (409 while a group uses it) |
@@ -562,7 +563,9 @@ Metadata of the instances: [docs/metadata.md](docs/metadata.md).
   given) or `$Latest`, and has to exist. `health_check_type` is `ovirt` or `lb`,
   `health_check_grace_period` 0..7200 s; `instance_maintenance_policy` is `null` or
   `{min_healthy_percentage: 0..100, max_healthy_percentage: 100..200}` (not both 100, at most 100
-  apart). `max_instance_lifetime` is `null` / `0` (no limit) or 86400..31536000 s. `PATCH`
+  apart). `max_instance_lifetime` is `null` / `0` (no limit) or 86400..31536000 s.
+  `suspended_processes` is taken by `POST` only, later suspend-processes and resume-processes
+  change it. `PATCH`
   changes the fields given; `instance_maintenance_policy: null` removes it. While an instance
   refresh is active, `launch_template_id` and `launch_template_version` cannot change (409).
 - Instances: `launch_template_id` and `launch_template_version` are the version the VM was

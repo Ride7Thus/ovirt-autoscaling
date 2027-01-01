@@ -101,6 +101,18 @@ def _status(inst) -> str:
     return (inst.status or "").lower()
 
 
+def replaced_for_health(inst) -> bool:
+    """Its replacement is that of an unhealthy instance, not one of an instance refresh or the maximum lifetime"""
+    return inst.health_status == lifecycle.UNHEALTHY and inst.rebalance_recommended_at is None
+
+
+def unhealthy_event(group, name: str, reason: str | None) -> str:
+    """The oVirt event of an instance marked unhealthy"""
+    if lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY) is None:
+        return f"Instance {name} is unhealthy and is replaced: {reason}"
+    return f"Instance {name} is unhealthy, not replaced while {lifecycle.REPLACE_UNHEALTHY} is suspended: {reason}"
+
+
 @dataclass
 class GroupState:
     """
@@ -225,7 +237,9 @@ class ScalingController:
         self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
         self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
         self._vm_unknown: dict[str, datetime] = {}                 # VM id -> 'unknown' on every health check since
+        self._vm_good: dict[str, int] = {}                         # unhealthy VM id -> good checks in a row
         self._health_checked: dict[str, datetime] = {}             # group id -> last health check
+        self._held: set[str] = set()                               # ids of groups with ReplaceUnhealthy suspended
 
         self._creating: defaultdict[str, int] = defaultdict(int)  # group id -> creations without DB row yet
         self._deleting: set[str] = set()                           # oVirt ids being deleted
@@ -339,6 +353,7 @@ class ScalingController:
                 # what it saw when it was active before says nothing about the time in between
                 self._vm_bad.clear()
                 self._vm_unknown.clear()
+                self._vm_good.clear()
             self.is_leader = True
             return True
 
@@ -853,37 +868,60 @@ class ScalingController:
         Every [CONTROLLER] health-check-interval, instances in service past the grace period of
         the group: a VM down, paused, ... on two checks in a row is unhealthy, one 'unknown' on
         all checks of [CONTROLLER] unknown-vm-timeout; with the 'lb' health check also a member
-        the pool's health monitor reports in ERROR. True when an instance was marked unhealthy.
+        the pool's health monitor reports in ERROR.
+
+        While ReplaceUnhealthy is suspended, an instance a health check marked is healthy again
+        after two good checks in a row. The first cycle after the resumption checks at once, so
+        that one that works by now is not replaced for what was wrong before. With HealthCheck
+        suspended nothing is checked. True when the health of an instance changed.
         """
         gid = str(group.id)
         now = self.clock()
+        held = lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY) is not None
+        resumed = not held and gid in self._held
+        (self._held.add if held else self._held.discard)(gid)
+        if lifecycle.suspension(group, lifecycle.HEALTH_CHECK) is not None:
+            self._health_checked.pop(gid, None)
+            self._forget_checks(state.instances)
+            return False
         last = self._health_checked.get(gid)
-        if last is not None and (now - last).total_seconds() < config.HEALTH_CHECK_INTERVAL:
+        if not resumed and last is not None and (now - last).total_seconds() < config.HEALTH_CHECK_INTERVAL:
             return False
         self._health_checked[gid] = now
         grace = timedelta(seconds=group.health_check_grace_period or 0)
-        candidates = [i for i in state.provisioned if i.health_status != lifecycle.UNHEALTHY
+        replaced = self._replacing_ids(gid, state)
+
+        def may_recover(inst) -> bool:
+            iid = str(inst.instance_id)
+            return ((held or resumed or iid in self._vm_good) and iid not in replaced and iid not in self._deleting
+                    and inst.health_status_source == lifecycle.SOURCE_HEALTH_CHECK)
+
+        candidates = [i for i in state.provisioned if (i.health_status != lifecycle.UNHEALTHY or may_recover(i))
                       and (i.provisioned_at is None or policy.ensure_aware(i.provisioned_at) + grace <= now)]
         checked = {str(i.instance_id) for i in candidates}
-        for inst in state.instances:
-            if str(inst.instance_id) not in checked:
-                self._vm_bad.pop(str(inst.instance_id), None)
-                self._vm_unknown.pop(str(inst.instance_id), None)
+        self._forget_checks([i for i in state.instances if str(i.instance_id) not in checked])
         if not candidates:
             return False
 
         errors: dict[str, list[str]] = {}
+        members_known = True
         if group.health_check_type == lifecycle.HEALTH_CHECK_LB:
             try:
                 await self.lb.check_monitors(gid, group.name)
                 errors = await self.lb.member_errors(gid)
             except Exception as e:
+                members_known = False
                 logger.warning(f"[{group.name}] Could not read the load balancer health of the members: {e}")
         vms = await asyncio.gather(*(self.ovirt.get_vm(str(i.instance_id)) for i in candidates),
                                    return_exceptions=True)
-        marked = False
+        changed = False
         for inst, vm in zip(candidates, vms):
             iid = str(inst.instance_id)
+            if inst.health_status == lifecycle.UNHEALTHY:
+                good = (vm is not None and not isinstance(vm, BaseException) and members_known and iid not in errors
+                        and vm_status(vm) not in (*BAD_VM_STATUSES, UNKNOWN))
+                changed = await self._recover(group, inst, good) or changed
+                continue
             if isinstance(vm, BaseException) or vm is None:
                 # no answer; a VM that is gone is removed by the cleanup. An engine that has just
                 # restarted does not know the VMs of its hosts yet: they get the full time again
@@ -919,24 +957,76 @@ class ScalingController:
             self._vm_unknown.pop(iid, None)
             name = await self._vm_name(inst, group.naming_template)
             logger.warning(f"[{group.name}:{name}] The instance is unhealthy: {reason}")
-            self.notifier.send_warning(f"[{group.name}] Instance {name} is unhealthy and is replaced: {reason}",
-                                       vm_id=iid)
-            marked = True
-        return marked
+            self.notifier.send_warning(f"[{group.name}] {unhealthy_event(group, name, reason)}", vm_id=iid)
+            changed = True
+        return changed
+
+    def _forget_checks(self, instances):
+        for inst in instances:
+            for checks in (self._vm_bad, self._vm_unknown, self._vm_good):
+                checks.pop(str(inst.instance_id), None)
+
+    async def _recover(self, group, inst, good: bool) -> bool:
+        """A check of an unhealthy instance: two good ones in a row take its mark back. True when they did."""
+        iid = str(inst.instance_id)
+        if not good:
+            self._vm_good.pop(iid, None)
+            return False
+        self._vm_good[iid] = self._vm_good.get(iid, 0) + 1
+        if self._vm_good[iid] < 2:
+            return False
+        async with get_db() as db:
+            if not await lb_crud.mark_healthy(db, iid):
+                return False
+        self._vm_good.pop(iid, None)
+        name = await self._vm_name(inst, group.naming_template)
+        logger.info(f"[{group.name}:{name}] The instance is healthy again (was: {inst.health_status_reason})")
+        self.notifier.send_info(f"[{group.name}] Instance {name} is healthy again, it is not replaced", vm_id=iid)
+        return True
+
+    async def _hold_replacements(self, group, state: GroupState, suspended: dict) -> bool:
+        """
+        ReplaceUnhealthy is suspended: no replacement starts. One that has started goes on,
+        except one that waits for a host: its VM has never run, and it would only get a host
+        once the unhealthy instance leaves. True when one was cancelled.
+        """
+        unhealthy = [i for i in state.provisioned if i.health_status == lifecycle.UNHEALTHY]
+        key = f"{group.id}:replace-suspended"
+        if not unhealthy:
+            self.notifier.reset(key)
+            return False
+        why = f" ({suspended['reason']})" if suspended.get("reason") else ""
+        logger.warning(f"[{group.name}] {len(unhealthy)} unhealthy instance(s) are not replaced: "
+                       f"{lifecycle.REPLACE_UNHEALTHY} is suspended{why}")
+        self.notifier.send_warning(f"[{group.name}] {len(unhealthy)} unhealthy instance(s) are not replaced: "
+                                   f"{lifecycle.REPLACE_UNHEALTHY} is suspended{why}", throttle_key=key)
+        kept = {str(i.instance_id) for i in unhealthy if replaced_for_health(i)}
+        waiting = [i for i in state.waiting if str(i.replacement_of) in kept]
+        return bool(waiting) and await self._cancel_launches(
+            group, waiting, f"{lifecycle.REPLACE_UNHEALTHY} is suspended, and no host is suitable for the "
+                            f"replacement") > 0
 
     async def _replace_unhealthy(self, db, group, state: GroupState, profile_limit: int | None) -> bool:
         """
         Unhealthy instances in service are replaced by the instance maintenance policy of the
         group: a replacement launched first (replacement_of; the instance leaves once the
         replacement is in service), or the instance terminated first (the gap is filled by the
-        reconciliation). True when something was started.
+        reconciliation). Not while ReplaceUnhealthy is suspended, nor one whose checks are good
+        again after that (_check_health). True when something was started.
         """
+        # asked again: the cycle may have read the group seconds ago
+        await db.refresh(group, attribute_names=["suspended_processes"])
+        await self._end_read(db)
+        suspended = lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY)
+        if suspended is not None:
+            return await self._hold_replacements(group, state, suspended)
+        gid = str(group.id)
+        self.notifier.reset(f"{gid}:replace-suspended")
         unhealthy = [i for i in state.provisioned if i.health_status == lifecycle.UNHEALTHY]
         if not unhealthy:
             return False
-        gid = str(group.id)
         replaced = self._replacing_ids(gid, state)
-        todo = [i for i in unhealthy if str(i.instance_id) not in replaced and str(i.instance_id) not in self._deleting]
+        todo = [i for i in unhealthy if str(i.instance_id) not in replaced | self._deleting | self._vm_good.keys()]
         if not todo:
             return False
         by_id = {str(i.instance_id): i for i in todo}
@@ -983,6 +1073,8 @@ class ScalingController:
             if old is None or str(old.instance_id) in self._deleting:
                 continue
             if busy and old.health_status != lifecycle.UNHEALTHY:
+                continue
+            if replaced_for_health(old) and lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY) is not None:
                 continue
             termination_time = self.clock() + timedelta(seconds=notice) if notice else None
             if not await terminate_replaced_first(db, new.instance_id, old.instance_id, termination_time):
@@ -1164,7 +1256,8 @@ class ScalingController:
         todo = policy.refresh_candidates(
             [i for i in state.provisioned if str(i.instance_id) not in replacing
              and str(i.instance_id) not in self._deleting],
-            remaining, refresh.scale_in_protected_instances)
+            remaining, refresh.scale_in_protected_instances,
+            unhealthy=lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY) is not None)
         if not todo:
             waiting = [i for i in state.serving if str(i.instance_id) in set(remaining)]
             protected = sum(1 for i in waiting if i.protected_from_scale_in)
@@ -1262,10 +1355,14 @@ class ScalingController:
         Instances in service longer than the maximum instance lifetime of the group are
         replaced by its instance maintenance policy (90 / 100 without one), a batch when
         nothing is launching or warming up; not while an instance refresh is active. Unhealthy
-        instances are replaced by their health check, protected ones are not replaced.
+        instances are replaced by their health check, protected ones are not replaced. While
+        unhealthy ones stay because ReplaceUnhealthy is suspended, no healthy one is taken out.
         """
         lifetime = group.max_instance_lifetime
         if not lifetime:
+            return False
+        if (lifecycle.suspension(group, lifecycle.REPLACE_UNHEALTHY) is not None
+                and any(i.health_status == lifecycle.UNHEALTHY for i in state.provisioned)):
             return False
         refreshing = await refresh_crud.active_refresh(db, group.id) is not None
         await self._end_read(db)
@@ -2454,6 +2551,7 @@ class ScalingController:
         self._launch.pop(group_id, None)
         self._group_profiles.pop(group_id, None)
         self._health_checked.pop(group_id, None)
+        self._held.discard(group_id)
         self.lb.forget(group_id)
         try:
             await self.networks.remove_unused()
@@ -2587,6 +2685,7 @@ class ScalingController:
                 "replacing": len(state.replacements) + state.replacing,
                 "waiting_for_host": len(state.waiting),
             },
+            "suspended": {p: lifecycle.suspension(group, p) is not None for p in lifecycle.PROCESSES},
             "oldest_launch": min(launching, default=None),
             "updated_at": time.time(),
         }
@@ -2647,6 +2746,9 @@ class ScalingController:
             *gauge("group_instances", "Instances of the group by state; the states overlap",
                    [({"group": stats["name"], "state": state}, count)
                     for _, stats in groups for state, count in stats["instances"].items()]),
+            *gauge("group_suspended_processes", "The process of the group is suspended (suspend-processes)",
+                   [({"group": stats["name"], "process": process}, int(suspended))
+                    for _, stats in groups for process, suspended in stats["suspended"].items()]),
             *gauge("group_oldest_launch_age_seconds", "Age of the oldest VM that is not in service yet and does not "
                    "wait for a suitable host, 0 without one",
                    [({"group": stats["name"]},
