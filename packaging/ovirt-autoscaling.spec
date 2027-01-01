@@ -259,6 +259,9 @@ fi
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/%{hvpkg}/target.conf
 
 %changelog
+* Fri Jan 01 2027 Ride7Thus <dred924@gmail.com> - 2.3.1-1
+- 2.3.1: with SQLite, a cancelled launch no longer leaves the database locked
+
 * Fri Jan 01 2027 Ride7Thus <dred924@gmail.com> - 2.3.0-1
 - 2.3.0: affinity of a group: an affinity group the service keeps (its VMs on
   different hosts or on one, soft or hard), or existing ones of the cluster
