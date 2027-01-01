@@ -19,7 +19,7 @@ Pending ──► [Pending:Wait] ──► InService
 
 | `lifecycle_state` | |
 |---|---|
-| `Pending` | the VM is created, started, and waited for until it has an IP address |
+| `Pending` | the VM is created, started, and waited for until it has an IP address; with `placement_reason` no host is suitable for it yet ([affinity.md](affinity.md#a-vm-no-host-is-suitable-for)) |
 | `Pending:Wait` | launching hooks have actions that are not completed |
 | `InService` | counts towards `desired_capacity` |
 | `InService:TerminationNotice` | warned of its termination at `termination_time`; the VM still works but no longer counts |

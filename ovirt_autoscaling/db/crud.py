@@ -148,11 +148,15 @@ async def _commit_group(db: AsyncSession, name: str) -> None:
         raise
 
 
+# The JSON columns of a group: their ids are stored as text
+GROUP_JSON = {"network_interfaces", "affinity"}
+
+
 async def create_autoscaling_group(db: AsyncSession, group_input: dict):
     """Conflict when the name is taken (also by a group being deleted)"""
     group = AutoScalingGroupCreate(**group_input)
     await _check_group_name_free(db, group.name)
-    db_group = AutoScalingGroup(**{**group.model_dump(), **group.model_dump(mode="json", include={"network_interfaces"})})
+    db_group = AutoScalingGroup(**{**group.model_dump(), **group.model_dump(mode="json", include=GROUP_JSON)})
     db.add(db_group)
     await _commit_group(db, group.name)
     await db.refresh(db_group)
@@ -179,8 +183,8 @@ async def update_autoscaling_group(db: AsyncSession, group_id, group_update_inpu
     if group_update.name is not None:
         await _check_group_name_free(db, group_update.name, own_id=db_group.id)
     values = group_update.model_dump(exclude_unset=True)
-    if values.get("network_interfaces") is not None:
-        values["network_interfaces"] = group_update.model_dump(mode="json")["network_interfaces"]
+    values.update({key: value for key, value in group_update.model_dump(mode="json", include=GROUP_JSON).items()
+                   if key in values})
     for key, value in values.items():
         setattr(db_group, key, value)
     await _commit_group(db, db_group.name)
@@ -298,6 +302,35 @@ async def mark_instance_draining(db: AsyncSession, instance_id, termination_time
         db, instance_id, Instance.status.notin_(lifecycle.NOT_SERVING),
         status="terminating", termination_requested=None, lifecycle_state=state, termination_time=termination_time
     )
+
+async def set_placement_reason(db: AsyncSession, instance_id, reason: str | None) -> bool:
+    """Why no host is suitable for the VM of an instance being launched (None: one was found); True when it changed"""
+    changed = (Instance.placement_reason.is_not(None) if reason is None
+               else Instance.placement_reason.is_(None) | (Instance.placement_reason != reason))
+    return await _update_instance_if(
+        db, instance_id, changed, placement_reason=reason, placement_changed_at=db_now()
+    )
+
+async def terminate_replaced_first(db: AsyncSession, new_id, old_id, termination_time: datetime | None) -> bool:
+    """
+    A replacement finds no host while the instance it replaces runs: that one starts its
+    termination now, and the replacement counts towards the desired capacity in its place. One
+    transaction; False when the instance was not serving any more.
+    """
+    left = await db.execute(
+        update(Instance)
+        .where(Instance.instance_id == old_id, Instance.status.notin_(lifecycle.NOT_SERVING))
+        .values(status="terminating", termination_requested=None, termination_time=termination_time,
+                lifecycle_state=lifecycle.TERMINATION_NOTICE if termination_time else lifecycle.TERMINATING)
+        .execution_options(synchronize_session="fetch")
+    )
+    if not left.rowcount:
+        await db.rollback()
+        return False
+    await db.execute(update(Instance).where(Instance.instance_id == new_id).values(replacement_of=None)
+                     .execution_options(synchronize_session="fetch"))
+    await db.commit()
+    return True
 
 async def cancel_instance_launch(db: AsyncSession, instance_id, now: datetime) -> bool:
     """
@@ -564,7 +597,8 @@ async def get_stuck_instances(db: AsyncSession, failed_minutes: int, unprovision
     """
     Failed instances older than `failed_minutes` and instances that are still
     unprovisioned after `unprovisioned_minutes` (not those waiting for lifecycle actions:
-    these have their own timeouts). Ages are computed on the DB clock.
+    these have their own timeouts; nor those waiting for a suitable host: another VM would
+    wait too, and the time starts again once one is found). Ages are computed on the DB clock.
     """
     result = await db.execute(
         select(Instance).where(
@@ -575,7 +609,8 @@ async def get_stuck_instances(db: AsyncSession, failed_minutes: int, unprovision
                 (Instance.provisioned.is_(False))
                 & (Instance.status.notin_(lifecycle.NOT_SERVING))
                 & (Instance.lifecycle_state == lifecycle.PENDING)
-                & (Instance.created_at <= db_ago(unprovisioned_minutes))
+                & (Instance.placement_reason.is_(None))
+                & (func.coalesce(Instance.placement_changed_at, Instance.created_at) <= db_ago(unprovisioned_minutes))
             )
         )
     )

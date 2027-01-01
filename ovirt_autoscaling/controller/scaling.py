@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 from ovirt_autoscaling import __version__, config, lifecycle, telemetry
+from ovirt_autoscaling.affinity import AffinityError, GroupAffinity, with_group_affinity
 from ovirt_autoscaling.controller import policy
 from ovirt_autoscaling.controller.balancing import Balancer, RegistrationPending
 from ovirt_autoscaling.db import lb_crud, refresh_crud
@@ -44,6 +45,8 @@ from ovirt_autoscaling.db.crud import (
     resolve_launch_template_version,
     set_instance_status,
     set_lifecycle_state,
+    set_placement_reason,
+    terminate_replaced_first,
     update_autoscaling_group,
     update_instance,
 )
@@ -54,7 +57,15 @@ from ovirt_autoscaling.metrics.service import MetricsAnalyzer
 from ovirt_autoscaling.networks import GroupNetworks, NetworkError, networks_current, with_group_profiles
 from ovirt_autoscaling.events import Notifier
 from ovirt_autoscaling.notifications import Dispatcher, Target, messages
-from ovirt_autoscaling.ovirt import OVirtClient, OwnDisks, VmNotFound, is_outage, new_instance_name, vm_status
+from ovirt_autoscaling.ovirt import (
+    NoSuitableHost,
+    OVirtClient,
+    OwnDisks,
+    VmNotFound,
+    is_outage,
+    new_instance_name,
+    vm_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +135,11 @@ class GroupState:
         """The instances that have not been in service yet, replacements included"""
         return [i for i in (*self.serving, *self.replacements)
                 if not i.provisioned and i.lifecycle_state in lifecycle.LAUNCH_STATES]
+
+    @property
+    def waiting(self) -> list:
+        """The instances being launched no host is suitable for now, replacements included"""
+        return [i for i in self.launching if i.placement_reason]
 
     @property
     def provisioned(self) -> list:
@@ -198,6 +214,11 @@ class ScalingController:
         # the vNIC profiles of the groups and the security groups of their ports
         self.networks = GroupNetworks(ovirt=lambda: self.ovirt, provider=lambda: self.lb.client)
         self._group_profiles: dict[str, dict] = {}                 # group id -> NIC -> vNIC profile id it launches with
+        # the affinity groups of the groups
+        self.affinity = GroupAffinity(ovirt=lambda: self.ovirt)
+        self._placements: dict[tuple, tuple] = {}                  # version -> (its cluster id, its affinity groups)
+        # a VM no host is suitable for is started again so often (s)
+        self.placement_retry_delay = 30
         self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
         self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
         self._vm_unknown: dict[str, datetime] = {}                 # VM id -> 'unknown' on every health check since
@@ -474,6 +495,7 @@ class ScalingController:
         launch = LaunchSpec.of(version) if version is not None else None
         await self._end_read(db)
         launch = await self._group_networks(group, state, launch)
+        launch = await self._group_affinity(group, state, launch)
         self._launch[str(group.id)] = launch
         profile_limit = None
         if launch is None:
@@ -501,6 +523,8 @@ class ScalingController:
         if await self._check_health(group, state):
             state = await self._state(db, group)
         if await self._replace_unhealthy(db, group, state, profile_limit):
+            state = await self._state(db, group)
+        if await self._make_way(db, group, state):
             state = await self._state(db, group)
         if await self._refresh(db, group, state, profile_limit):
             state = await self._state(db, group)
@@ -583,6 +607,50 @@ class ScalingController:
             logger.warning(f"[{group.name}] Security groups of the ports not set: {e}")
         return with_group_profiles(launch, mapping)
 
+    async def _group_affinity(self, group, state: GroupState, launch: LaunchSpec | None) -> LaunchSpec | None:
+        """
+        The affinity groups of the affinity setting of the group (affinity.py), its VMs in them;
+        the version with them, or None when they cannot be made or do not exist (no VM is
+        launched then: it would start without its rule)
+        """
+        if launch is None:
+            return None
+        gid = str(group.id)
+        try:
+            cluster_id, _ = await self._placement_of(launch)
+            targets = await self.affinity.reconcile(group, cluster_id)
+        except AffinityError as e:
+            logger.error(f"[{group.name}] No instances can be created: {e}")
+            self.notifier.send_error(f"[{group.name}] {e}", throttle_key=f"{gid}:affinity")
+            return None
+        self.notifier.reset(f"{gid}:affinity")
+        try:
+            await self.affinity.sync_members(group, [i for i in state.instances if str(i.instance_id) not in state.gone],
+                                             cluster_id, targets, self._placement_of_instance)
+            await self.affinity.remove_unused()
+        except Exception as e:
+            logger.warning(f"[{group.name}] The VMs of the group are not all in its affinity groups: {e}")
+        return with_group_affinity(launch, targets)
+
+    async def _placement_of(self, launch: LaunchSpec) -> tuple[str, frozenset[str]]:
+        """The cluster VMs of the version are launched in, and the affinity groups the version names"""
+        cluster_id = launch.cluster_id or (await self.ovirt.get_template_specs(launch.template_id))["cluster_id"]
+        named = (launch.placement or {}).get("affinity_group_ids") or ()
+        return str(cluster_id), frozenset(str(i) for i in named)
+
+    async def _placement_of_instance(self, inst) -> tuple[str | None, frozenset[str]]:
+        """_placement_of the version the VM was created with; no cluster when that is not known"""
+        key = (str(inst.launch_template_id), inst.launch_template_version)
+        if inst.launch_template_id is None:
+            return None, frozenset()
+        if key not in self._placements:
+            async with get_db() as db:
+                version = await get_launch_template_version(db, inst.launch_template_id, inst.launch_template_version)
+            if version is None:
+                return None, frozenset()
+            self._placements[key] = await self._placement_of(LaunchSpec.of(version))  # versions never change
+        return self._placements[key]
+
     async def _evaluate_rules(self, db, group, state: GroupState, capacity_limit: int, profile_limit: int | None):
         provisioned = state.provisioned
         if not provisioned:
@@ -623,6 +691,10 @@ class ScalingController:
 
     async def _rules_scale_up(self, db, group, state: GroupState, up_evals, capacity_limit: int,
                               profile_limit: int | None, now: datetime):
+        if state.waiting:
+            # one more VM would only wait as well
+            logger.info(f"[{group.name}] SCALE-UP postponed: {len(state.waiting)} instance(s) wait for a suitable host")
+            return
         ctx = policy.ScaleUpContext(
             capacity_limit=capacity_limit,
             current_count=state.serving_count,
@@ -701,8 +773,10 @@ class ScalingController:
             logger.info(f"[{group.name}] {label} paused: an instance refresh is in progress")
             return
 
-        if state.pending_count > 0:
-            logger.info(f"[{group.name}] {label} blocked: {state.pending_count} instances still provisioning")
+        # one that waits for a host may wait forever; it is the first to go
+        provisioning = state.pending_count - sum(1 for i in state.waiting if i.replacement_of is None)
+        if provisioning > 0:
+            logger.info(f"[{group.name}] {label} blocked: {provisioning} instances still provisioning")
             return
 
         cooldown = timedelta(minutes=decision.evaluation_period * self.down_cooldown_factor)
@@ -862,16 +936,22 @@ class ScalingController:
         if not todo:
             return False
         by_id = {str(i.instance_id): i for i in todo}
+        # an instance that waits for a host takes the one an unhealthy instance leaves: a
+        # replacement launched first would only wait too
+        waiting = sum(1 for i in state.waiting if i.replacement_of is None)
+        room = None if profile_limit is None else profile_limit - state.occupying_count
         plan = policy.plan_replacement(
             list(by_id), desired=group.desired_capacity, in_service=len(state.provisioned),
-            pending=state.pending_count, total=state.serving_count + len(state.replacements) + state.replacing,
+            pending=state.pending_count - waiting,
+            total=state.serving_count + len(state.replacements) + state.replacing,
             replacing=len(replaced), terminating_unhealthy=sum(
                 1 for i in state.draining
                 if i.health_status == lifecycle.UNHEALTHY and str(i.instance_id) not in state.gone),
             min_pct=group.min_healthy_percentage, max_pct=group.max_healthy_percentage,
-            room=None if profile_limit is None else profile_limit - state.occupying_count,
+            room=0 if waiting else room,
         )
-        self._warn_no_room(group, plan, "unhealthy instances")
+        if not waiting:
+            self._warn_no_room(group, plan, "unhealthy instances")
         return await self._replace_instances(
             db, group, by_id, plan,
             lambda inst, name: (f"An instance was started to replace the unhealthy instance {name} "
@@ -879,6 +959,41 @@ class ScalingController:
             lambda inst, name: (f"An unhealthy instance was taken out of service "
                                 f"({inst.health_status_reason or 'unhealthy'})"),
         )
+
+    async def _make_way(self, db, group, state: GroupState) -> bool:
+        """
+        A replacement launched first that finds no host (a hard affinity rule, every host has a
+        VM of the group) would wait forever for the instance that waits for it: that one is
+        terminated first, and the replacement starts on the host it leaves. Healthy instances
+        leave one at a time, each once nothing else waits or leaves. True when one started to.
+        """
+        waiting = [i for i in state.waiting if i.replacement_of is not None]
+        if not waiting:
+            return False
+        serving = {str(i.instance_id): i for i in state.provisioned}
+        busy = len(waiting) < len(state.waiting) or any(str(i.instance_id) not in state.gone for i in state.draining)
+        notice = group.termination_notice_seconds or 0
+        moved = False
+        for new in sorted(waiting, key=lambda i: policy.ensure_aware(i.created_at)):
+            old = serving.get(str(new.replacement_of))
+            if old is None or str(old.instance_id) in self._deleting:
+                continue
+            if busy and old.health_status != lifecycle.UNHEALTHY:
+                continue
+            termination_time = self.clock() + timedelta(seconds=notice) if notice else None
+            if not await terminate_replaced_first(db, new.instance_id, old.instance_id, termination_time):
+                continue
+            busy = moved = True
+            name = await self._vm_name(old, group.naming_template)
+            new_name = await self._vm_name(new, group.naming_template)
+            logger.warning(f"[{group.name}:{name}] No host is suitable for its replacement {new_name}: it is "
+                           f"terminated first")
+            self.notifier.send_warning(f"[{group.name}] No host is suitable for {new_name}, the replacement of "
+                                       f"{name}: {name} is terminated first", vm_id=str(old.instance_id))
+            await self._start_termination(
+                group, old, name, f"An instance was taken out of service before its replacement {new_name} is in "
+                                  f"service: no host is suitable for that one while it runs")
+        return moved
 
     def _replacing_ids(self, gid: str, state: GroupState) -> set[str]:
         """The instances of the group whose replacement is being launched"""
@@ -1024,7 +1139,9 @@ class ScalingController:
         if until is not None and now < until:
             return False
         if busy:
-            await progress(f"Waiting for {busy} instance(s) being launched or warming up")
+            waiting = len(state.waiting)
+            await progress(f"Waiting for {busy} instance(s) being launched or warming up"
+                           + (f", {waiting} of them wait for a suitable host" if waiting else ""))
             return False
         last = refresh.last_checkpoint
         checkpoint = policy.next_checkpoint(refresh.checkpoint_percentages, last, percentage)
@@ -1205,6 +1322,10 @@ class ScalingController:
 
     async def _create_instances(self, group, count: int, state: GroupState, profile_limit: int | None) -> int:
         """Schedule `count` VM creations in the background (bounded by the cluster profile)"""
+        if state.waiting:
+            logger.info(f"[{group.name}] {len(state.waiting)} instance(s) wait for a suitable host: no other is "
+                        f"created until one is found")
+            return 0
         if profile_limit is not None:
             # draining, standby instances and replacements still use cluster resources
             count = min(count, profile_limit - state.occupying_count)
@@ -1220,7 +1341,8 @@ class ScalingController:
         if launch is None:
             self.notifier.send_error(
                 f"[{group.name}] Cannot scale up: launch template version {group.launch_template_version} "
-                f"not found, or the vNIC profiles of the group not ready", throttle_key=f"{group.id}:launch"
+                f"not found, or the vNIC profiles or affinity groups of the group not ready",
+                throttle_key=f"{group.id}:launch"
             )
             telemetry.FAILURES.inc(group=group.name, operation=telemetry.CREATE)
             return 0
@@ -1305,6 +1427,8 @@ class ScalingController:
                         "replacement_of": replacement_of,
                         "vnic_profile_ids": dict(launch.group_profiles) or None,
                         "disk_ids": disk_ids,
+                        # put in them before its first start (_prepare)
+                        "affinity_group_ids": list(launch.group_affinity) or None,
                     },
                     id=db_id
                 )
@@ -1396,20 +1520,31 @@ class ScalingController:
         if info.launch is not None:
             await self._prepare(info, ovirt_id, name, ctx, token)
 
-        for attempt in range(self.start_retries):
-            if await self.ovirt.start_vm(ovirt_id, ctx):
+        attempt = 0
+        while True:
+            try:
+                started = await self.ovirt.start_vm(ovirt_id, ctx)
+            except NoSuitableHost as e:
+                if await self._waits_for_host(info, ovirt_id, name, ctx, e):
+                    await asyncio.sleep(self.placement_retry_delay)
+                    continue  # however long it takes: not one of the attempts
+                logger.error(f"{ctx} Error starting VM: {e}")
+                started = False
+            else:
+                await self._host_found(info, ovirt_id, ctx)
+            if started:
                 break
-            if attempt < self.start_retries - 1:
-                # why is logged by start_vm: an error, or only a slow start
-                logger.info(
-                    f"{ctx} The VM is not up yet, attempt {attempt + 1}/{self.start_retries}, "
-                    f"next one in {self.start_delay}s..."
-                )
-                await asyncio.sleep(self.start_delay)
-        else:
-            await self._mark_failed(ovirt_id, ctx, f"VM did not start after {self.start_retries} attempts",
-                                    info, name)
-            return
+            attempt += 1
+            if attempt >= self.start_retries:
+                await self._mark_failed(ovirt_id, ctx, f"VM did not start after {self.start_retries} attempts",
+                                        info, name)
+                return
+            # why is logged by start_vm: an error, or only a slow start
+            logger.info(
+                f"{ctx} The VM is not up yet, attempt {attempt}/{self.start_retries}, "
+                f"next one in {self.start_delay}s..."
+            )
+            await asyncio.sleep(self.start_delay)
 
         async with get_db() as db:
             await set_instance_status(db, ovirt_id, "up")
@@ -1429,6 +1564,34 @@ class ScalingController:
         if not await self._enter_service(info, ovirt_id, ctx, vm_name, vm_ip=vm_ip, announce=not resume):
             return
         logger.info(f"{ctx} VM ready at {vm_ip}, the instance is in service")
+
+    async def _waits_for_host(self, info: GroupInfo, ovirt_id: str, name: str, ctx: str, refusal: NoSuitableHost) -> bool:
+        """
+        The engine found no host for the VM. Under a hard affinity rule the instance keeps its VM
+        and waits (another VM would find none either), and goes on waiting while the engine finds
+        none for whatever reason. False: an ordinary failed start, like a cluster without memory.
+        """
+        async with get_db() as db:
+            inst = await get_instance(db, ovirt_id)
+            if inst is None or not (refusal.affinity or inst.placement_reason):
+                return False
+            first = inst.placement_reason is None
+            replacement = inst.replacement_of is not None
+            await set_placement_reason(db, ovirt_id, str(refusal))
+        if first:
+            logger.warning(f"{ctx} No host is suitable for the VM, it waits for one: {refusal}")
+            if not replacement:  # the instance a replacement is for makes way (_make_way)
+                self.notifier.send_warning(
+                    f"[{info.name}] No host is suitable for {name} under the affinity rules, it waits for one: {refusal}",
+                    vm_id=ovirt_id, throttle_key=f"{info.id}:placement")
+        return True
+
+    async def _host_found(self, info: GroupInfo, ovirt_id: str, ctx: str):
+        async with get_db() as db:
+            waited = await set_placement_reason(db, ovirt_id, None)
+        if waited:
+            logger.info(f"{ctx} A host was found for the VM")
+            self.notifier.reset(f"{info.id}:placement")
 
     async def _engine_is_back(self, ovirt_id: str) -> bool:
         """Wait until the engine answers a request about the VM; False when it does not in time"""
@@ -1646,6 +1809,7 @@ class ScalingController:
             # profiles of the group it was created with
             launch = with_group_profiles(launches.get((inst.launch_template_id, inst.launch_template_version)),
                                          inst.vnic_profile_ids)
+            launch = with_group_affinity(launch, inst.affinity_group_ids)
             self._spawn(self._bring_up(GroupInfo.of(group, launch), ovirt_id, name, resume=True,
                                        token=inst.instance_token),
                         name=f"resume:{name}")
@@ -2251,11 +2415,16 @@ class ScalingController:
             await self.networks.remove_unused()
         except Exception as e:
             logger.warning(f"[{group.name}] vNIC profiles of the group not removed yet: {e}")
+        try:
+            await self.affinity.remove_unused()
+        except Exception as e:
+            logger.warning(f"[{group.name}] Affinity group of the group not removed yet: {e}")
 
     async def check_networks(self):
         """
         The ports of the VMs of every group have its security groups (changed at the provider
-        by hand, say), and the vNIC profiles no VM of a group uses any more are removed
+        by hand, say), and the vNIC profiles and affinity groups no VM of a group uses any more
+        are removed
         """
         async with get_db() as db:
             groups = [g for g in await list_autoscaling_groups(db) if not g.marked_for_deletion]
@@ -2272,6 +2441,10 @@ class ScalingController:
             await self.networks.remove_unused()
         except Exception as e:
             logger.warning(f"[networks] vNIC profiles not removed: {e}")
+        try:
+            await self.affinity.remove_unused()
+        except Exception as e:
+            logger.warning(f"[affinity] Affinity groups not removed: {e}")
 
     async def cleanup_failed_instances(self):
         """
@@ -2351,7 +2524,8 @@ class ScalingController:
     # ------------------------------------------------------------------
 
     def _record_stats(self, group, state: GroupState, capacity_limit: int):
-        launching = [i.created_at for i in state.launching if i.created_at is not None]
+        # those waiting for a host have a state of their own: they are not stuck
+        launching = [i.created_at for i in state.launching if i.created_at is not None and not i.placement_reason]
         self.group_stats[str(group.id)] = {
             "name": group.name,
             "desired": group.desired_capacity,
@@ -2367,6 +2541,7 @@ class ScalingController:
                 "unhealthy": sum(1 for i in state.provisioned if i.health_status == lifecycle.UNHEALTHY),
                 "standby": sum(1 for i in state.instances if _status(i) == lifecycle.STANDBY_STATUS),
                 "replacing": len(state.replacements) + state.replacing,
+                "waiting_for_host": len(state.waiting),
             },
             "oldest_launch": min(launching, default=None),
             "updated_at": time.time(),
@@ -2428,7 +2603,8 @@ class ScalingController:
             *gauge("group_instances", "Instances of the group by state; the states overlap",
                    [({"group": stats["name"], "state": state}, count)
                     for _, stats in groups for state, count in stats["instances"].items()]),
-            *gauge("group_oldest_launch_age_seconds", "Age of the oldest VM that is not in service yet, 0 without one",
+            *gauge("group_oldest_launch_age_seconds", "Age of the oldest VM that is not in service yet and does not "
+                   "wait for a suitable host, 0 without one",
                    [({"group": stats["name"]},
                      max(0.0, (now - stats["oldest_launch"]).total_seconds()) if stats["oldest_launch"] else 0)
                     for _, stats in groups]),

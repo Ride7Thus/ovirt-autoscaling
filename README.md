@@ -178,6 +178,13 @@ property `SecurityGroups`. New VMs get this profile instead of the launch templa
 security groups apply to the ports of the running VMs at once. VMs on a former network are
 replaced by an instance refresh. See [docs/networks.md](docs/networks.md).
 
+### Affinity groups
+
+A group may keep its VMs on different hosts, or on one (`affinity`), like a placement group of
+AWS. The service makes the affinity group `asg-<group>` for that and removes it with the group,
+or it puts the VMs in existing affinity groups of the cluster. With a hard rule a VM no host is
+suitable for waits for one and is not replaced. See [docs/affinity.md](docs/affinity.md).
+
 ## Clients that look after their instances
 
 The service calls no API of what runs in the VMs: it scales, and it tells. A client whose
@@ -482,7 +489,7 @@ Permits of the role AutoscalingService:
 | `edit_disk_properties` | Grow a disk to `disk_size_gb` |
 | `delete_disk` | The disks of a removed VM |
 | `assign_cpu_profile` | The CPU profile of a version |
-| `manipulate_affinity_groups` | Affinity groups of a version |
+| `manipulate_affinity_groups` | Affinity groups of a version and of a group |
 | `tag_management` | Affinity labels of a version |
 | `inject_external_events` | Events of the service in the engine |
 | `consume_quota` | Data centers that enforce quota |

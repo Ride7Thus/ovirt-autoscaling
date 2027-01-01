@@ -35,6 +35,32 @@ class VmNotFound(Exception):
     """The VM no longer exists in oVirt"""
 
 
+class NoSuitableHost(Exception):
+    """
+    The engine found no host to start the VM on. affinity: a hard rule of an affinity group took
+    hosts out, so another VM in the same affinity groups would find none either.
+    """
+
+    def __init__(self, reason: str, affinity: bool):
+        super().__init__(reason)
+        self.affinity = affinity
+
+
+# SCHEDULING_ALL_HOSTS_FILTERED_OUT and SCHEDULING_NO_HOSTS of the engine; a fault has no code,
+# its text is all that tells this refusal from others
+NO_HOST_MESSAGES = ("no host that satisfies current scheduling constraints", "There are no hosts to use")
+# The policy unit of the scheduler that applies the hard rules of affinity groups
+AFFINITY_FILTER = "VmAffinityGroups"
+
+
+def no_suitable_host(e: Exception) -> NoSuitableHost | None:
+    """What the refusal of a start says when it is the scheduler's, else None"""
+    if not isinstance(e, sdk.Error) or not any(message in str(e) for message in NO_HOST_MESSAGES):
+        return None
+    detail = getattr(getattr(e, "fault", None), "detail", None) or str(e)
+    return NoSuitableHost(detail.strip().removeprefix("[").removesuffix("]"), AFFINITY_FILTER in str(e) + detail)
+
+
 @dataclass(frozen=True)
 class OwnDisks:
     """
@@ -296,10 +322,11 @@ class OVirtClient:
                     nics_service.nic_service(nic.id).update(types.Nic(vnic_profile=types.VnicProfile(id=profile_id)))
 
         placement = launch.placement or {}
-        if placement.get("affinity_group_ids"):
+        affinity_groups = [*(placement.get("affinity_group_ids") or []), *launch.group_affinity]
+        if affinity_groups:
             groups_service = system.clusters_service().cluster_service(vm.cluster.id).affinity_groups_service()
-            for group_id in placement["affinity_group_ids"]:
-                _add_member(groups_service.group_service(str(group_id)).vms_service(), ovirt_id)
+            for group_id in dict.fromkeys(str(group_id) for group_id in affinity_groups):
+                _add_member(groups_service.group_service(group_id).vms_service(), ovirt_id)
         for label_id in placement.get("affinity_label_ids") or []:
             _add_member(system.affinity_labels_service().label_service(str(label_id)).vms_service(), ovirt_id)
 
@@ -364,7 +391,8 @@ class OVirtClient:
     async def start_vm(self, ovirt_id: str, ctx: str) -> bool:
         """
         Bring the VM to 'up'. True when it is up; False when it is not yet: it may still be
-        starting (a slow guest), or it could not be started, which is logged here
+        starting (a slow guest), or it could not be started, which is logged here. Raises
+        NoSuitableHost when the engine has no host for it now.
         """
         vm = await self.get_vm(ovirt_id)
         if vm is None:
@@ -397,6 +425,9 @@ class OVirtClient:
         try:
             await self._run(lambda conn: self._vm_service(conn, ovirt_id).start())
         except Exception as e:
+            refused = no_suitable_host(e)
+            if refused is not None:
+                raise refused from e
             logger.error(f"{ctx} Error starting VM: {e}")
             return False
 
@@ -755,6 +786,106 @@ class OVirtClient:
                 pass
 
         await self._run(remove)
+
+    # ---- affinity groups (affinity.py) ----
+
+    @staticmethod
+    def _affinity_service(conn, cluster_id, affinity_group_id):
+        cluster = conn.system_service().clusters_service().cluster_service(str(cluster_id))
+        return cluster.affinity_groups_service().group_service(str(affinity_group_id))
+
+    @staticmethod
+    def _affinity_dict(group, cluster_id) -> dict:
+        rule = group.vms_rule
+        enabled = rule is not None and bool(rule.enabled)
+        return {"id": group.id, "name": group.name, "description": group.description or "",
+                "cluster_id": str(cluster_id),
+                # the rule between its VMs: True on one host, False on different ones, None without a rule
+                "positive": bool(rule.positive) if enabled else None,
+                "enforcing": enabled and bool(rule.enforcing)}
+
+    async def get_affinity_group(self, cluster_id, affinity_group_id, members: bool = True) -> dict | None:
+        """
+        id, name, description, cluster_id, positive, enforcing and members (VM ids) of an
+        affinity group of the cluster; None when the cluster has no such group
+        """
+        def read(conn):
+            service = self._affinity_service(conn, cluster_id, affinity_group_id)
+            try:
+                found = self._affinity_dict(service.get(), cluster_id)
+                if members:
+                    found["members"] = {vm.id for vm in service.vms_service().list()}
+                return found
+            except sdk.NotFoundError:
+                return None
+
+        return await self._run(read)
+
+    async def find_affinity_group(self, name: str) -> dict | None:
+        """The affinity group with the name: names are unique in the whole engine, lists are per cluster"""
+        def read(conn):
+            clusters = conn.system_service().clusters_service()
+            for cluster in clusters.list():
+                for group in clusters.cluster_service(cluster.id).affinity_groups_service().list():
+                    if group.name == name:
+                        return self._affinity_dict(group, cluster.id)
+            return None
+
+        return await self._run(read)
+
+    @staticmethod
+    def _affinity_type(name: str, description: str, positive: bool, enforcing: bool, **values):
+        return types.AffinityGroup(name=name, description=description, vms_rule=types.AffinityRule(
+            enabled=True, positive=positive, enforcing=enforcing), **values)
+
+    async def add_affinity_group(self, cluster_id, name: str, description: str, positive: bool,
+                                 enforcing: bool) -> str:
+        def add(conn):
+            groups = conn.system_service().clusters_service().cluster_service(str(cluster_id)).affinity_groups_service()
+            return groups.add(self._affinity_type(name, description, positive, enforcing,
+                                                  hosts_rule=types.AffinityRule(enabled=False))).id
+
+        # not retried blindly: the first request may have made it (the caller finds it by name)
+        return await self._run(add, retry=False)
+
+    async def update_affinity_group(self, cluster_id, affinity_group_id, name: str, description: str, positive: bool,
+                                    enforcing: bool) -> None:
+        """Its members, labels and the rule of its hosts stay"""
+        await self._run(lambda conn: self._affinity_service(conn, cluster_id, affinity_group_id).update(
+            self._affinity_type(name, description, positive, enforcing)))
+
+    async def remove_affinity_group(self, cluster_id, affinity_group_id) -> None:
+        """With its members in it, gone already is fine"""
+        def remove(conn):
+            try:
+                self._affinity_service(conn, cluster_id, affinity_group_id).remove()
+            except sdk.NotFoundError:
+                pass
+
+        await self._run(remove)
+
+    async def add_affinity_member(self, cluster_id, affinity_group_id, ovirt_id: str) -> None:
+        await self._run(lambda conn: _add_member(
+            self._affinity_service(conn, cluster_id, affinity_group_id).vms_service(), str(ovirt_id)))
+
+    async def remove_affinity_member(self, cluster_id, affinity_group_id, ovirt_id: str) -> None:
+        """Gone already (the VM, the affinity group) is fine"""
+        def remove(conn):
+            try:
+                members = self._affinity_service(conn, cluster_id, affinity_group_id).vms_service()
+                members.vm_service(str(ovirt_id)).remove()
+            except sdk.NotFoundError:
+                pass
+
+        await self._run(remove)
+
+    async def cluster_hosts(self, cluster_id) -> int:
+        """How many hosts the cluster has, those in maintenance too"""
+        def read(conn):
+            return sum(1 for host in conn.system_service().hosts_service().list()
+                       if host.cluster is not None and host.cluster.id == str(cluster_id))
+
+        return await self._run(read)
 
     async def nic_networks(self, template_id, vnic_profiles: list[dict]) -> list[str]:
         """

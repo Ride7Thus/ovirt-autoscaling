@@ -98,14 +98,15 @@ INSTANCE_METADATA = "9c4e7a2d5b18"
 NO_KUBERNETES = "4a7c9e2b6d58"
 GROUP_NETWORKS = "7e3a1c9d5f42"
 INSTANCE_DISKS = "2f8b6d4e1a73"
+GROUP_AFFINITY = "b3f1d7a95e28"
 
 
 def test_the_migrations_form_one_line_from_the_squashed_initial_one():
     script = ScriptDirectory.from_config(migrate.alembic_config())
-    assert [r.revision for r in script.walk_revisions()] == [INSTANCE_DISKS, GROUP_NETWORKS, NO_KUBERNETES,
-                                                             INSTANCE_METADATA, INSTANCE_REFRESH, LOAD_BALANCING,
-                                                             LIFECYCLE, LAUNCH_TEMPLATES, INITIAL]
-    assert _head() == INSTANCE_DISKS
+    assert [r.revision for r in script.walk_revisions()] == [GROUP_AFFINITY, INSTANCE_DISKS, GROUP_NETWORKS,
+                                                             NO_KUBERNETES, INSTANCE_METADATA, INSTANCE_REFRESH,
+                                                             LOAD_BALANCING, LIFECYCLE, LAUNCH_TEMPLATES, INITIAL]
+    assert _head() == GROUP_AFFINITY
 
 
 @requires_db

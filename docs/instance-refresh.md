@@ -90,6 +90,9 @@ The controller works on the refresh after the health checks and replacements of 
        (always one when nothing else is in flight).
    - **Cluster profile.** If it has no room to launch first, the old instance leaves first,
      with a warning in the oVirt events. `max_size` may be exceeded for the time of a batch.
+   - **No free host.** Under a hard affinity rule a new instance may find no host while the old
+     one runs: the old one then leaves first, one at a time
+     ([affinity.md](affinity.md#replacing-instances)).
    - **Order.** Oldest instances go first. Unhealthy instances are left to their health check
      replacement.
    - **Protected instances.** With `Wait`, protected instances are skipped. When only they

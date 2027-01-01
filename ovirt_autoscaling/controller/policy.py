@@ -331,12 +331,14 @@ def is_current(inst, launch) -> bool:
 
 def launching_order(launching: list, launch=None) -> list:
     """
-    Instances not in service yet, the ones to give up first: of another launch template version
-    than the group launches, then those without an open launching hook, then the newest
+    Instances not in service yet, the ones to give up first: no host is suitable for, of another
+    launch template version than the group launches, then those without an open launching hook,
+    then the newest
     """
     return sorted(
         sorted(launching, key=lambda inst: ensure_aware(inst.created_at), reverse=True),
-        key=lambda inst: (is_current(inst, launch), inst.lifecycle_state == lifecycle.PENDING_WAIT)
+        key=lambda inst: (not getattr(inst, "placement_reason", None), is_current(inst, launch),
+                          inst.lifecycle_state == lifecycle.PENDING_WAIT)
     )
 
 
