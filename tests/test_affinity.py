@@ -49,8 +49,20 @@ def controller_with(hosts=100, **kwargs):
     ovirt.specs["cluster_id"] = CLUSTER
     ovirt.hosts = hosts
     controller = make_controller(ovirt=ovirt, clock=FakeClock(), **kwargs)
-    controller.placement_retry_delay = 0.05
+    controller.placement_retry_delay = controller.placement_retry_max = 0.05
     return controller
+
+
+def pauses_of(controller) -> list:
+    """The pauses between the starts of the VMs that wait for a host"""
+    pauses, pause = [], controller._placement_news
+
+    async def recorded(gid, timeout):
+        pauses.append(timeout)
+        return await pause(gid, timeout)
+
+    controller._placement_news = recorded
+    return pauses
 
 
 async def rows_of(group):
@@ -417,6 +429,61 @@ def test_a_vm_without_a_host_waits_for_one():
             assert await crud.get_stuck_instances(db, 10, 10) == []
         await evaluate(controller, group)
         assert len(in_service(await instances_of(group))) == 5
+
+    run_with_db(scenario)
+
+
+@requires_db
+def test_a_waiting_vm_is_started_less_and_less_often():
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=2, name="web", affinity=HARD)
+        controller = controller_with(hosts=1)
+        pauses = pauses_of(controller)
+        controller.placement_retry_delay, controller.placement_retry_max = 0.01, 0.05
+        await run_cycle(controller, group)
+
+        async def five():
+            return len(pauses) >= 5
+
+        await until(five)
+        assert pauses[:5] == [0.01, 0.02, 0.04, 0.05, 0.05]
+        await stop(controller)
+
+    run_with_db(scenario)
+
+
+@requires_db
+@pytest.mark.parametrize("change", ["host", "instance", "setting"])
+def test_a_waiting_vm_is_started_at_once_when_something_changes(change):
+    async def scenario():
+        async with get_db() as db:
+            group = await make_group(db, desired=2, name="web", affinity=HARD)
+        controller = controller_with(hosts=1)
+        pauses = pauses_of(controller)
+        controller.placement_retry_delay = controller.placement_retry_max = 60
+        await run_cycle(controller, group)
+        for _ in range(3):  # the engine logs an error for every start it refuses
+            await run_cycle(controller, group)
+        assert len(pauses) == 1
+        [waiting] = [i.instance_id for i in await instances_of(group) if i.placement_reason]
+
+        if change == "host":
+            controller.ovirt.hosts = 2
+        elif change == "setting":
+            await patch(group, affinity=SPREAD)
+        else:
+            [serving] = [i.instance_id for i in in_service(await instances_of(group))]
+            async with get_db() as db:
+                await crud.delete_instance(db, serving)
+            del controller.ovirt.vms[str(serving)]
+
+        async def found():
+            await run_cycle(controller, group)
+            return waiting in [i.instance_id for i in in_service(await instances_of(group))]
+
+        await until(found)
+        await stop(controller)
 
     run_with_db(scenario)
 

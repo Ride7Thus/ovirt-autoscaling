@@ -357,7 +357,9 @@ class FakeAffinityApi:
             group_service=lambda gid: self._group(cluster, gid)))
 
     def system_service(self):
-        hosts = [types.Host(cluster=types.Cluster(id=c)) for c in ("c1", "c1", "c2")]
+        hosts = [types.Host(id=i, cluster=types.Cluster(id=c), status=s) for i, c, s in (
+            ("h1", "c1", types.HostStatus.UP), ("h2", "c1", types.HostStatus.MAINTENANCE),
+            ("h3", "c2", types.HostStatus.UP))]
         return SimpleNamespace(
             clusters_service=lambda: SimpleNamespace(list=lambda: [types.Cluster(id=c) for c in self.groups],
                                                      cluster_service=self._cluster),
@@ -393,6 +395,7 @@ def test_affinity_groups(monkeypatch):
             await client.remove_affinity_group("c1", gid)
         assert api.groups["c1"] == {} and api.members[gid] == []
         assert await client.cluster_hosts("c1") == 2
+        assert await client.up_hosts() == {"h1", "h3"}
 
     asyncio.run(scenario())
 

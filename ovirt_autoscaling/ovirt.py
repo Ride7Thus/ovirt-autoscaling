@@ -887,6 +887,11 @@ class OVirtClient:
 
         return await self._run(read)
 
+    async def up_hosts(self) -> frozenset[str]:
+        """Ids of the hosts that can run VMs now"""
+        return await self._run(lambda conn: frozenset(
+            host.id for host in conn.system_service().hosts_service().list() if host.status == types.HostStatus.UP))
+
     async def nic_networks(self, template_id, vnic_profiles: list[dict]) -> list[str]:
         """
         Names of the networks the NICs of a new VM are on: the NICs of the template, with the

@@ -217,8 +217,11 @@ class ScalingController:
         # the affinity groups of the groups
         self.affinity = GroupAffinity(ovirt=lambda: self.ovirt)
         self._placements: dict[tuple, tuple] = {}                  # version -> (its cluster id, its affinity groups)
-        # a VM no host is suitable for is started again so often (s)
+        # a VM no host is suitable for is started again after so long (s), twice as long every time
         self.placement_retry_delay = 30
+        self.placement_retry_max = 600
+        self._placement_seen: dict[str, tuple] = {}                # group id -> what may give its waiting VMs a host
+        self._placement_events: dict[str, asyncio.Event] = {}      # group id -> set when that has changed
         self._replacing: dict[str, str] = {}                       # replaced VM id -> group id, row not written yet
         self._vm_bad: dict[str, int] = {}                          # VM id -> failed health checks in a row
         self._vm_unknown: dict[str, datetime] = {}                 # VM id -> 'unknown' on every health check since
@@ -531,6 +534,7 @@ class ScalingController:
         if await self._replace_expired(db, group, state, profile_limit):
             state = await self._state(db, group)
 
+        await self._wake_waiting(group, state)
         self._record_stats(group, state, capacity_limit)
         logger.info(
             f"[{group.name}] Instances: serving={state.serving_count} "
@@ -1521,12 +1525,14 @@ class ScalingController:
             await self._prepare(info, ovirt_id, name, ctx, token)
 
         attempt = 0
+        pause = self.placement_retry_delay
         while True:
             try:
                 started = await self.ovirt.start_vm(ovirt_id, ctx)
             except NoSuitableHost as e:
                 if await self._waits_for_host(info, ovirt_id, name, ctx, e):
-                    await asyncio.sleep(self.placement_retry_delay)
+                    news = await self._placement_news(str(info.id), pause)
+                    pause = self.placement_retry_delay if news else min(2 * pause, self.placement_retry_max)
                     continue  # however long it takes: not one of the attempts
                 logger.error(f"{ctx} Error starting VM: {e}")
                 started = False
@@ -1585,6 +1591,44 @@ class ScalingController:
                     f"[{info.name}] No host is suitable for {name} under the affinity rules, it waits for one: {refusal}",
                     vm_id=ovirt_id, throttle_key=f"{info.id}:placement")
         return True
+
+    async def _placement_news(self, gid: str, timeout: float) -> bool:
+        """
+        Pause before the VM is started again: True when something changed meanwhile that may give
+        it a host (_wake_waiting), False when the time is up
+        """
+        event = self._placement_events.setdefault(gid, asyncio.Event())
+        try:
+            async with asyncio.timeout(timeout):
+                await event.wait()
+            return True
+        except TimeoutError:
+            return False
+
+    async def _wake_waiting(self, group, state: GroupState):
+        """
+        The engine logs an error for every start it refuses, so a VM that waits for a host is
+        started again less and less often. Once another instance has left, a host has come up or
+        the setting has changed it is tried at once.
+        """
+        gid = str(group.id)
+        if not state.waiting:
+            self._placement_seen.pop(gid, None)
+            return
+        try:
+            hosts = await self.ovirt.up_hosts()
+        except Exception as e:
+            logger.warning(f"[{group.name}] Could not read the hosts, the waiting VMs are tried later: {e}")
+            return
+        others = frozenset(str(i.instance_id) for i in state.instances
+                           if not i.placement_reason and str(i.instance_id) not in state.gone)
+        now = (hosts, others, repr(group.affinity))
+        before = self._placement_seen.get(gid)
+        self._placement_seen[gid] = now
+        if before is not None and before != now:
+            event = self._placement_events.pop(gid, None)
+            if event is not None:
+                event.set()
 
     async def _host_found(self, info: GroupInfo, ovirt_id: str, ctx: str):
         async with get_db() as db:

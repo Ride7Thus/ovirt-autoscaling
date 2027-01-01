@@ -440,6 +440,9 @@ class FakeOVirt:
     async def cluster_hosts(self, cluster_id):
         return self.hosts
 
+    async def up_hosts(self):
+        return frozenset(range(self.hosts))
+
     async def get_vm_nics(self, ovirt_id):
         if str(ovirt_id) not in self.vms:
             raise VmNotFound(ovirt_id)
