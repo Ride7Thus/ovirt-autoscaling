@@ -51,6 +51,8 @@ class LaunchSpec:
     tags: dict = field(default_factory=dict)
     # ((nic, vNIC profile id), ...): the profiles of the group on its NICs (networks.py), part of vnic_profiles
     group_profiles: tuple = ()
+    # the affinity groups of the affinity setting of the group (affinity.py), besides those of placement
+    group_affinity: tuple = ()
 
     @classmethod
     def of(cls, version) -> "LaunchSpec":

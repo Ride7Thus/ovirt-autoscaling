@@ -67,6 +67,15 @@ groups:
           summary: "A VM of the group {{ $labels.group }} has not got in service for {{ $value | humanizeDuration }}"
           description: "The engine does not finish creating or starting it, the guest has no IP address, or a launching hook is waiting."
 
+      - alert: OvirtAutoscalerWaitingForHost
+        expr: ovirt_autoscaler_group_instances{state="waiting_for_host"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No host is suitable for {{ $value }} VM(s) of the group {{ $labels.group }}"
+          description: "A hard affinity rule needs more hosts: see placement_reason of the instances."
+
       - alert: OvirtAutoscalerLaunchFailures
         expr: sum by (job, instance, group) (increase(ovirt_autoscaler_failures_total{operation=~"create|launch"}[30m])) > 0
         labels:

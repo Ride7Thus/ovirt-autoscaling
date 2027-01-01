@@ -10,6 +10,7 @@ import inspect
 import logging
 import secrets
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovirt_autoscaling import __version__, config, lifecycle, metadata
+from ovirt_autoscaling.affinity import affinity_name
 from ovirt_autoscaling.api.schemas import (
     Activity,
     ClusterProfile,
@@ -34,6 +36,7 @@ from ovirt_autoscaling.api.schemas import (
     EnterStandby,
     Error,
     Group,
+    GroupAffinityGroup,
     GroupCreate,
     GroupNotification,
     GroupNotificationPut,
@@ -76,7 +79,7 @@ from ovirt_autoscaling.api.schemas import (
 from ovirt_autoscaling.auth import AuthError, Forbidden, Unauthorized
 from ovirt_autoscaling.auth.authenticator import Authenticator, make_reader_plugin
 from ovirt_autoscaling.controller.scaling import DRAIN, IMMEDIATE, ScalingController
-from ovirt_autoscaling.db import crud, lb_crud, metadata_crud, network_crud, refresh_crud
+from ovirt_autoscaling.db import affinity_crud, crud, lb_crud, metadata_crud, network_crud, refresh_crud
 from ovirt_autoscaling.db import lifecycle_crud as lc
 from ovirt_autoscaling.db.crud import Conflict
 from ovirt_autoscaling.db.database import get_session
@@ -91,7 +94,7 @@ from ovirt_autoscaling.db.schemas import (
 )
 from ovirt_autoscaling.launch import InvalidVersion, LaunchSpec, check_naming_template, check_version
 from ovirt_autoscaling.lb import ProviderError
-from ovirt_autoscaling.networks import owner, profile_name
+from ovirt_autoscaling.networks import MARKER, owner, profile_name
 from ovirt_autoscaling.notifications import DeliveryError, Target, messages
 from ovirt_autoscaling.secret_box import SecretKeyError, encrypt_stored_at_start
 
@@ -367,14 +370,60 @@ async def check_networks(db: AsyncSession, interfaces: list, template_id, ref: s
             await provider(client.get_security_group(security_group_id), f"Security group {security_group_id}")
 
 
+async def check_affinity(db: AsyncSession, affinity: dict | None, template_id, ref: str, group_name: str,
+                         max_size: int, group_id=None) -> list[str]:
+    """
+    The existing affinity groups of a group are in the cluster its VMs are launched in; the name
+    of the one the service makes is free, or the group's own has it. 422, 409 for a taken name,
+    502 / 504 when the engine cannot be asked. Returns warnings: a hard rule to run the VMs on
+    different hosts, and fewer hosts than VMs.
+    """
+    if not affinity:
+        return []
+    template = await crud.get_launch_template(db, template_id)
+    version = await crud.get_launch_template_version(db, template_id, crud.version_number(template, ref))
+    await db.commit()  # do not hold the connection during the engine calls
+    cluster_id = version.cluster_id or (await engine_check(controller.ovirt.get_template_specs(
+        version.template_id)))["cluster_id"]
+    spread = []  # names of the hard "on different hosts" rules
+    if affinity.get("rule"):
+        name = affinity_name(group_name, group_id or "new")
+        taken = await engine_check(controller.ovirt.find_affinity_group(name))
+        if taken is not None and (group_id is None or taken["description"] != owner(group_id)):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail=f"The engine has an affinity group {name} that is not the group's: rename it, "
+                                       f"or the group")
+        if affinity["rule"] == "spread" and affinity.get("enforcing"):
+            spread.append(name)
+    for affinity_group_id in affinity.get("affinity_group_ids") or []:
+        found = await engine_check(controller.ovirt.get_affinity_group(cluster_id, affinity_group_id, members=False))
+        if found is None:
+            raise unprocessable(f"The cluster {cluster_id} the VMs are launched in has no affinity group "
+                                f"{affinity_group_id}")
+        if found["description"].startswith(MARKER):
+            # the service takes every other VM out of it
+            raise unprocessable(f"Affinity group {found['name']} is the one the service keeps for an autoscaling "
+                                f"group: only the VMs of that group may be in it")
+        if found["positive"] is False and found["enforcing"]:
+            spread.append(found["name"])
+    if not spread:
+        return []
+    hosts = await engine_check(controller.ovirt.cluster_hosts(cluster_id))
+    if hosts >= max_size:
+        return []
+    return [f"Affinity group {', '.join(spread)} runs every VM on a host of its own, and the cluster has {hosts} "
+            f"host(s) for a max_size of {max_size}: the VMs beyond {hosts} wait until a host is free"]
+
+
 @v2.get("/groups", response_model=list[Group], tags=["groups"])
 async def list_groups(db: AsyncSession = Depends(get_session)):
     return await crud.list_autoscaling_groups(db)
 
 
 @v2.post("/groups", response_model=Group, status_code=status.HTTP_201_CREATED, tags=["groups"],
-         responses={409: error("An autoscaling group has the name (also one being deleted), or a vNIC profile "
-                               "of its name is on a network of the group"),
+         responses={409: error("An autoscaling group has the name (also one being deleted), a vNIC profile "
+                               "of its name is on a network of the group, or the engine has an affinity group "
+                               "of its name"),
                     502: error("The engine or ovirt-provider-ovn could not be asked")})
 async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_session)):
     """The name is unique: a repeated request gets 409 instead of making a second group"""
@@ -382,10 +431,13 @@ async def create_group(payload: GroupCreate, db: AsyncSession = Depends(get_sess
     await check_launch(db, payload.launch_template_id, payload.launch_template_version, payload.naming_template)
     await check_networks(db, payload.model_dump(mode="json")["network_interfaces"], payload.launch_template_id,
                          payload.launch_template_version, payload.name)
+    warnings = await check_affinity(db, payload.model_dump(mode="json")["affinity"], payload.launch_template_id,
+                                    payload.launch_template_version, payload.name, payload.max_size)
     try:
-        return await crud.create_autoscaling_group(db, payload.model_dump())
+        group = await crud.create_autoscaling_group(db, payload.model_dump())
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return Group.model_validate(group).model_copy(update={"warnings": warnings})
 
 
 @v2.get("/groups/{group_id}", response_model=Group, tags=["groups"], responses=NOT_FOUND)
@@ -404,6 +456,8 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
         data["instance_maintenance_policy"] = data.get("instance_maintenance_policy")
     if "max_instance_lifetime" in payload.model_fields_set:
         data["max_instance_lifetime"] = data.get("max_instance_lifetime") or None  # 0 or null: no limit
+    if "affinity" in payload.model_fields_set:
+        data["affinity"] = payload.model_dump(mode="json")["affinity"]  # null: none
     if (data.keys() & {"launch_template_id", "launch_template_version"}
             and await refresh_crud.active_refresh(db, group_id) is not None):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
@@ -428,10 +482,40 @@ async def update_group(group_id: uuid.UUID, payload: GroupUpdate, db: AsyncSessi
         await check_networks(db, interfaces or [], data.get("launch_template_id", current.launch_template_id),
                              data.get("launch_template_version", current.launch_template_version),
                              data.get("name", current.name), group_id)
+    warnings = []
+    checked = data.keys() & {"affinity", "name", "launch_template_id", "launch_template_version"}
+    if checked or "max_size" in data:
+        try:
+            warnings = await check_affinity(
+                db, data["affinity"] if "affinity" in data else current.affinity,
+                data.get("launch_template_id", current.launch_template_id),
+                data.get("launch_template_version", current.launch_template_version),
+                data.get("name", current.name), data.get("max_size", current.max_size), group_id)
+        except HTTPException:
+            if checked:
+                raise
+            # a new size alone needs no engine: only its warning is lost
     try:
-        return await crud.update_autoscaling_group(db, group_id, data)
+        group = await crud.update_autoscaling_group(db, group_id, data)
     except Conflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return Group.model_validate(group).model_copy(update={"warnings": warnings})
+
+
+@v2.get("/groups/{group_id}/affinity-groups", response_model=list[GroupAffinityGroup], tags=["groups"],
+        responses=NOT_FOUND)
+async def list_group_affinity_groups(group_id: uuid.UUID, db: AsyncSession = Depends(get_session)):
+    """
+    The affinity groups the service keeps for the group (affinity with a rule): the current one,
+    and those of a former cluster VMs are still in. Existing ones the group uses are not listed
+    """
+    group = await crud.get_autoscaling_group(db, group_id, with_instances=True)
+    if group is None:
+        raise not_found("Group")
+    counts = Counter(str(i) for inst in group.instances for i in inst.affinity_group_ids or [])
+    return [GroupAffinityGroup.model_validate(row).model_copy(
+                update={"instances": counts.get(str(row.affinity_group_id), 0)})
+            for row in await affinity_crud.group_rows(db, group_id)]
 
 
 @v2.get("/groups/{group_id}/vnic-profiles", response_model=list[GroupVnicProfile], tags=["groups"],

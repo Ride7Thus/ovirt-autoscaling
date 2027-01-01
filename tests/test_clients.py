@@ -313,6 +313,93 @@ def runner(conn):
     return run
 
 
+class FakeAffinityApi:
+    """The affinity groups of two clusters in the SDK's types"""
+
+    def __init__(self):
+        self.groups = {"c1": {}, "c2": {"far": types.AffinityGroup(id="far", name="asg-far")}}
+        self.members = {}
+        self.sent = []
+
+    def _group(self, cluster, gid):
+        def get():
+            if gid not in self.groups[cluster]:
+                raise sdk.NotFoundError("Entity not found")
+            return self.groups[cluster][gid]
+
+        def update(group):
+            self.sent.append(group)
+            get().vms_rule, get().name = group.vms_rule, group.name
+
+        def remove():
+            get()
+            del self.groups[cluster][gid]
+
+        def remove_member(vm_id):
+            if vm_id not in self.members[gid]:
+                raise sdk.NotFoundError("Entity not found")
+            self.members[gid].remove(vm_id)
+
+        return SimpleNamespace(get=get, update=update, remove=remove, vms_service=lambda: SimpleNamespace(
+            list=lambda: [types.Vm(id=i) for i in self.members[gid]],
+            add=lambda vm: self.members[gid].append(vm.id),
+            vm_service=lambda vm_id: SimpleNamespace(remove=lambda: remove_member(vm_id))))
+
+    def _cluster(self, cluster):
+        def add(group):
+            self.sent.append(group)
+            group.id = f"ag-{len(self.sent)}"
+            self.groups[cluster][group.id], self.members[group.id] = group, []
+            return group
+
+        return SimpleNamespace(affinity_groups_service=lambda: SimpleNamespace(
+            add=add, list=lambda: list(self.groups[cluster].values()),
+            group_service=lambda gid: self._group(cluster, gid)))
+
+    def system_service(self):
+        hosts = [types.Host(id=i, cluster=types.Cluster(id=c), status=s) for i, c, s in (
+            ("h1", "c1", types.HostStatus.UP), ("h2", "c1", types.HostStatus.MAINTENANCE),
+            ("h3", "c2", types.HostStatus.UP))]
+        return SimpleNamespace(
+            clusters_service=lambda: SimpleNamespace(list=lambda: [types.Cluster(id=c) for c in self.groups],
+                                                     cluster_service=self._cluster),
+            hosts_service=lambda: SimpleNamespace(list=lambda: hosts))
+
+
+def test_affinity_groups(monkeypatch):
+    client, api = OVirtClient(), FakeAffinityApi()
+    monkeypatch.setattr(client, "_run", runner(api))
+
+    async def scenario():
+        gid = await client.add_affinity_group("c1", "asg-web", "managed", False, True)
+        [made] = api.sent
+        assert (made.vms_rule.enabled, made.vms_rule.positive, made.vms_rule.enforcing) == (True, False, True)
+        assert made.hosts_rule.enabled is False
+        await client.add_affinity_member("c1", gid, "vm-1")
+        await client.add_affinity_member("c1", gid, "vm-1")  # once
+        assert await client.get_affinity_group("c1", gid) == {
+            "id": gid, "name": "asg-web", "description": "managed", "cluster_id": "c1", "positive": False,
+            "enforcing": True, "members": {"vm-1"}}
+        await client.update_affinity_group("c1", gid, "asg-shop", "managed", True, False)
+        assert api.sent[-1].hosts_rule is None and api.sent[-1].vms is None  # these stay
+        found = await client.find_affinity_group("asg-shop")
+        assert (found["id"], found["positive"], found["enforcing"]) == (gid, True, False)
+        # the names are unique over the clusters; no rule between its VMs
+        far = await client.find_affinity_group("asg-far")
+        assert (far["cluster_id"], far["positive"], far["enforcing"]) == ("c2", None, False)
+        assert await client.find_affinity_group("other") is None
+        assert await client.get_affinity_group("c1", "far") is None
+
+        for _ in range(2):  # gone already is fine
+            await client.remove_affinity_member("c1", gid, "vm-1")
+            await client.remove_affinity_group("c1", gid)
+        assert api.groups["c1"] == {} and api.members[gid] == []
+        assert await client.cluster_hosts("c1") == 2
+        assert await client.up_hosts() == {"h1", "h3"}
+
+    asyncio.run(scenario())
+
+
 def test_prepare_vm_applies_what_needs_the_vm_before_its_first_start(monkeypatch):
     client = OVirtClient()
     api = FakeVmApi()
@@ -321,6 +408,7 @@ def test_prepare_vm_applies_what_needs_the_vm_before_its_first_start(monkeypatch
         LAUNCH, disk_size_gb=20,
         vnic_profiles=({"nic": "nic1", "vnic_profile_id": "new"}, {"nic": "nic2", "vnic_profile_id": "p2"}),
         placement={"affinity_group_ids": ["ag1", "ag2"], "affinity_label_ids": ["l1"]},
+        group_affinity=("ag1",),  # the setting of the group may name one of the version's
     )
     asyncio.run(client.prepare_vm("vm-1", launch, {"custom_script": "id: vm-1"}, "[test]"))
 

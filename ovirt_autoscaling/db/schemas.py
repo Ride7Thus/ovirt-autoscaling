@@ -399,6 +399,35 @@ def check_network_interfaces(interfaces: list | None) -> None:
         raise ValueError("network_interfaces: every NIC may be given once")
 
 
+class GroupAffinity(BaseModel):
+    """
+    The affinity group of the VMs of a group, like a placement group in AWS: one the service
+    makes and keeps (rule), or existing ones of the cluster (affinity_group_ids)
+    """
+    rule: Optional[Literal["spread", "together"]] = Field(
+        default=None, description="The service makes the affinity group asg-<group>. spread: the VMs run on "
+                                  "different hosts; together: on the same host"
+    )
+    enforcing: bool = Field(
+        default=False, description="With rule. False: a VM starts anyway when no host satisfies the rule; True: it "
+                                   "waits (Pending) for a host that does"
+    )
+    affinity_group_ids: list[uuid.UUID] = Field(
+        default_factory=list, description="Existing affinity groups of the cluster the VMs are launched in: the "
+                                          "service only adds and removes the VMs of the group"
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        if (self.rule is None) == (not self.affinity_group_ids):
+            raise ValueError("affinity: either rule or affinity_group_ids")
+        if self.enforcing and self.rule is None:
+            raise ValueError("affinity: enforcing goes with rule; an existing affinity group has its own")
+        if len(set(self.affinity_group_ids)) != len(self.affinity_group_ids):
+            raise ValueError("affinity_group_ids: every affinity group may be given once")
+        return self
+
+
 class AutoScalingGroupBase(BaseModel):
     name: str
     launch_template_id: uuid.UUID
@@ -432,6 +461,10 @@ class AutoScalingGroupBase(BaseModel):
                     "groups, and new VMs get it instead of the vNIC profile of the launch template. Security "
                     "groups changed here apply to the running VMs at once; VMs on a former network are replaced "
                     "by an instance refresh",
+    )
+    affinity: Optional[GroupAffinity] = Field(
+        default=None, description="The affinity group of the VMs; a change applies to the running VMs at once. "
+                                  "null: none (those of the launch template stay)"
     )
 
 
@@ -475,6 +508,10 @@ class AutoScalingGroupUpdate(BaseModel):
     max_instance_lifetime: Optional[InstanceLifetime] = Field(default=None, description="0 or null: no limit")
     network_interfaces: Optional[list[NetworkInterface]] = Field(
         default=None, description="All of them ([]: none; the vNIC profiles of the launch template again)"
+    )
+    affinity: Optional[GroupAffinity] = Field(
+        default=None, description="null: the VMs leave the affinity groups of this setting, and the one the "
+                                  "service made is removed"
     )
 
     @model_validator(mode="after")
@@ -526,6 +563,7 @@ class InstanceCreate(InstanceBase):
     replacement_of: Optional[uuid.UUID] = None
     vnic_profile_ids: Optional[dict[str, str]] = None
     disk_ids: Optional[list[str]] = None
+    affinity_group_ids: Optional[list[str]] = None
 
 
 class InstanceUpdate(BaseModel):
@@ -561,6 +599,14 @@ class InstanceResponse(InstanceBase):
     vnic_profile_ids: Optional[dict[str, uuid.UUID]] = Field(
         default=None, description="NIC name -> the vNIC profile of the group it was launched with (null: the group "
                                   "named no NICs); a profile no longer current means a former network"
+    )
+    affinity_group_ids: Optional[list[uuid.UUID]] = Field(
+        default=None, description="The affinity groups the affinity setting of the group put the VM in (not those "
+                                  "of its launch template)"
+    )
+    placement_reason: Optional[str] = Field(
+        default=None, description="Why no host is suitable for the VM under its hard affinity rule: the instance "
+                                  "stays Pending and starts once a host is"
     )
     created_at: datetime
     updated_at: datetime

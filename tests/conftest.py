@@ -44,8 +44,14 @@ from ovirt_autoscaling.db import crud  # noqa: E402
 from ovirt_autoscaling.db.models import Instance  # noqa: E402
 from ovirt_autoscaling.db.types import db_ago  # noqa: E402
 from ovirt_autoscaling.lifecycle import initial_state  # noqa: E402
-from ovirt_autoscaling.ovirt import VmNotFound  # noqa: E402
+from ovirt_autoscaling.ovirt import VmNotFound, no_suitable_host  # noqa: E402
 from ovirt_autoscaling.controller.policy import RuleEval  # noqa: E402
+
+# How the engine refuses to start a VM for which a hard rule leaves no host
+AFFINITY_REFUSAL = (
+    'Fault reason is "Operation Failed". Fault detail is "[Cannot run VM. There is no host that satisfies current '
+    "scheduling constraints. See below for details:, The host host1 did not satisfy internal filter VmAffinityGroups "
+    "because it matched negative affinity rules 1 'asg-web'.]\". HTTP response code is 409.")
 
 requires_db = pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL is not set")
 
@@ -82,7 +88,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
                      soft=True, cpu_max=1000, ram_max=10000, name="runners",
                      vm_cpu=None, vm_ram=None, scaling_mode="metrics", launch_template=None, version="$Default",
                      notice=0, protect_new=False, health_check="ovirt", grace=300, maintenance=None,
-                     network_interfaces=None):
+                     network_interfaces=None, affinity=None):
     """
     notice: termination_notice_seconds (0 here, so scale in goes on right away; the API's default is 120);
     maintenance: (min_healthy_percentage, max_healthy_percentage) or None
@@ -109,6 +115,7 @@ async def make_group(db, *, min_size=1, max_size=10, desired=2, naming="web",
         "instance_maintenance_policy": None if maintenance is None else {
             "min_healthy_percentage": maintenance[0], "max_healthy_percentage": maintenance[1]},
         "network_interfaces": network_interfaces or [],
+        "affinity": affinity,
     })
 
 
@@ -182,6 +189,9 @@ class FakeOVirt:
         self.ready = True
         self.start_ok = True
         self.ip = "10.0.0.10"
+        self.affinity_groups: dict[str, dict] = {}    # id -> like OVirtClient.get_affinity_group
+        self.affinity_calls: list[tuple] = []         # (operation, affinity group name, VM id or rule)
+        self.hosts = 100                              # of the cluster, all up
 
     def add_vm(self, ovirt_id, name, status="up"):
         self.vms[str(ovirt_id)] = SimpleNamespace(id=str(ovirt_id), name=name, status=status)
@@ -215,6 +225,8 @@ class FakeOVirt:
         if str(ovirt_id) not in self.vms:
             raise VmNotFound(ovirt_id)
         self.prepared.append((str(ovirt_id), launch, initialization))
+        for group_id in launch.group_affinity:
+            self.affinity_groups[group_id]["members"].add(str(ovirt_id))
 
     async def get_vm(self, ovirt_id):
         return self.vms.get(str(ovirt_id))
@@ -231,6 +243,15 @@ class FakeOVirt:
     async def start_vm(self, ovirt_id, ctx):
         if str(ovirt_id) not in self.vms:
             raise VmNotFound(ovirt_id)
+        for group in self.affinity_groups.values():
+            # every VM of a hard "on different hosts" rule takes a host
+            running = [i for i in group["members"] if i != str(ovirt_id) and i in self.vms
+                       and self.vms[i].status == "up"]
+            if str(ovirt_id) in group["members"] and group["positive"] is False and group["enforcing"] \
+                    and len(running) >= self.hosts:
+                import ovirtsdk4 as sdk
+
+                raise no_suitable_host(sdk.Error(AFFINITY_REFUSAL, 409))
         if self.start_ok:
             self.vms[str(ovirt_id)].status = "up"
         return self.start_ok
@@ -361,6 +382,66 @@ class FakeOVirt:
             raise sdk.Error("Cannot remove VM network interface profile. It is in use by 1 VM")
         removed = self._profiles.pop(str(profile_id), None)
         self.profile_calls.append(("remove", removed["name"] if removed else profile_id, None))
+
+    # ---- affinity groups (affinity.py) ----
+
+    def add_group(self, name, cluster_id, positive=False, enforcing=False, description="", members=()) -> str:
+        group_id = str(uuid.uuid4())
+        self.affinity_groups[group_id] = {
+            "id": group_id, "name": name, "description": description, "cluster_id": str(cluster_id),
+            "positive": positive, "enforcing": enforcing, "members": set(members)}
+        return group_id
+
+    def _affinity(self, cluster_id, group_id):
+        import ovirtsdk4 as sdk
+
+        group = self.affinity_groups.get(str(group_id))
+        if group is None or group["cluster_id"] != str(cluster_id):
+            raise sdk.NotFoundError("Entity not found")
+        return group
+
+    async def get_affinity_group(self, cluster_id, affinity_group_id, members=True):
+        group = self.affinity_groups.get(str(affinity_group_id))
+        if group is None or group["cluster_id"] != str(cluster_id):
+            return None
+        return {**group, "members": set(group["members"])}
+
+    async def find_affinity_group(self, name):
+        return next((dict(g) for g in self.affinity_groups.values() if g["name"] == name), None)
+
+    async def add_affinity_group(self, cluster_id, name, description, positive, enforcing):
+        import ovirtsdk4 as sdk
+
+        if await self.find_affinity_group(name) is not None:
+            raise sdk.Error("Affinity Group name already exists", 409)
+        self.affinity_calls.append(("add", name, (positive, enforcing)))
+        return self.add_group(name, cluster_id, positive, enforcing, description)
+
+    async def update_affinity_group(self, cluster_id, affinity_group_id, name, description, positive, enforcing):
+        group = self._affinity(cluster_id, affinity_group_id)
+        group.update(name=name, description=description, positive=positive, enforcing=enforcing)
+        self.affinity_calls.append(("update", name, (positive, enforcing)))
+
+    async def remove_affinity_group(self, cluster_id, affinity_group_id):
+        removed = self.affinity_groups.pop(str(affinity_group_id), None)
+        self.affinity_calls.append(("remove", removed["name"] if removed else None, None))
+
+    async def add_affinity_member(self, cluster_id, affinity_group_id, ovirt_id):
+        group = self._affinity(cluster_id, affinity_group_id)
+        group["members"].add(str(ovirt_id))
+        self.affinity_calls.append(("join", group["name"], str(ovirt_id)))
+
+    async def remove_affinity_member(self, cluster_id, affinity_group_id, ovirt_id):
+        group = self.affinity_groups.get(str(affinity_group_id))
+        if group is not None:
+            group["members"].discard(str(ovirt_id))
+            self.affinity_calls.append(("leave", group["name"], str(ovirt_id)))
+
+    async def cluster_hosts(self, cluster_id):
+        return self.hosts
+
+    async def up_hosts(self):
+        return frozenset(range(self.hosts))
 
     async def get_vm_nics(self, ovirt_id):
         if str(ovirt_id) not in self.vms:

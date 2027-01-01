@@ -30,7 +30,10 @@ from ovirt_autoscaling.db.schemas import InstanceRefreshCreate as InstanceRefres
 
 
 class Group(AutoScalingGroupResponse):
-    pass
+    warnings: list[str] = Field(
+        default_factory=list, description="Only in the answer to its creation or change: what may not work as "
+                                          "expected (a hard affinity rule in a cluster with fewer hosts than max_size)"
+    )
 
 
 class GroupCreate(AutoScalingGroupCreate):
@@ -56,6 +59,17 @@ class GroupVnicProfile(BaseModel):
                                   "their next start, the service changes them at once)")
     current: bool = Field(description="False: of a former network or NIC; removed once no VM uses it")
     instances: int = Field(default=0, description="Instances of the group launched with it")
+
+
+class GroupAffinityGroup(BaseModel):
+    """An affinity group the service keeps for a group"""
+    model_config = ConfigDict(from_attributes=True)
+
+    cluster_id: uuid.UUID
+    affinity_group_id: Optional[uuid.UUID] = Field(default=None, description="null until it is made in the engine")
+    name: Optional[str] = Field(default=None, description="asg-<group>")
+    current: bool = Field(description="False: of a former cluster or setting; removed once no VM is in it")
+    instances: int = Field(default=0, description="Instances of the group in it")
 
 
 class LaunchTemplate(LaunchTemplateResponse):

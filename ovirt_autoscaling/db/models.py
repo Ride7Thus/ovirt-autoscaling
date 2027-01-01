@@ -153,6 +153,9 @@ class AutoScalingGroup(Base):
     # group on these networks instead of the profiles of the launch template (networks.py);
     # null as [] (a JSON column has no server default on MariaDB)
     network_interfaces = Column(JSON, nullable=True, default=list)
+    # {rule, enforcing}: an affinity group the service makes, or {affinity_group_ids}: existing
+    # ones (affinity.py); null: none
+    affinity = Column(JSON(none_as_null=True), nullable=True)
     created_at = created_at()
     updated_at = updated_at()
 
@@ -237,9 +240,36 @@ class Instance(Base):
     # [disk id]: the disks the VM was created with, the ones deleted with it (ovirt.OwnDisks);
     # null: created before 2.1.1
     disk_ids = Column(JSON, nullable=True)
+    # [affinity group id]: those the setting of the group put the VM in (affinity.py), not the
+    # ones of its launch template version
+    affinity_group_ids = Column(JSON(none_as_null=True), nullable=True)
+    # Why no host is suitable for the VM: it waits for one and is not replaced meanwhile
+    placement_reason = Column(Text, nullable=True)
+    # When placement_reason last changed (the DB clock): a launch is stuck only so long after it
+    placement_changed_at = Column(Timestamp(), nullable=True)
     created_at = created_at()
     updated_at = updated_at()
     autoscaling_group = relationship("AutoScalingGroup", back_populates="instances")
+
+
+class GroupAffinityGroup(Base):
+    """
+    An affinity group the service made for an autoscaling group in a cluster (affinity.py). No
+    foreign key: the row outlives its group until the affinity group is removed in the engine.
+    """
+    __tablename__ = "group_affinity_group"
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    autoscaling_group_id = Column(Uuid, nullable=False, index=True)
+    cluster_id = Column(Uuid, nullable=False)
+    # null until it is made in the engine
+    affinity_group_id = Column(Uuid, nullable=True)
+    # asg-<group> (follows a rename of the group)
+    name = Column(Str(), nullable=True)
+    # False: of a former cluster or setting; removed once no instance is in it
+    current = Column(Boolean, nullable=False, default=True, server_default=sa_true())
+    created_at = created_at()
+    updated_at = updated_at()
 
 
 class GroupVnicProfile(Base):
